@@ -25,6 +25,7 @@ import (
 	"github.com/omec-project/openapi/v2/nfConfigApi"
 	nrfCache "github.com/omec-project/openapi/v2/nrfcache"
 	"github.com/omec-project/smf/callback"
+	"github.com/omec-project/smf/charging"
 	"github.com/omec-project/smf/consumer"
 	smfContext "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/eventexposure"
@@ -209,6 +210,11 @@ func (smf *SMF) Start() {
 			// is surfaced only non-attributably here.
 			declineOptionalSubsystem()
 		}
+	}
+
+	if factory.SmfConfig.Configuration.ChargingEnabled() {
+		smfCtxt.CHF = charging.NewCHF(consumer.DiscoverCHF, consumer.StatusSubscribed)
+		logger.InitLog.Infoln("converged charging enabled; the CHF is found through NRF discovery")
 	}
 
 	// Init Kafka stream before spawning goroutines that may publish metric events.

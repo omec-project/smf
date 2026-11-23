@@ -281,6 +281,8 @@ func getSvcMsgType(nfType models.NFType) svcmsgtypes.SmfMsgType {
 		svcMsgType = svcmsgtypes.NnrfNFDiscoveryPcf
 	case models.NFTYPE_UDM:
 		svcMsgType = svcmsgtypes.NnrfNFDiscoveryUdm
+	case models.NFTYPE_CHF:
+		svcMsgType = svcmsgtypes.NnrfNFDiscoveryChf
 	}
 	return svcMsgType
 }
@@ -364,6 +366,30 @@ func SendNrfForNfInstance(ctx context.Context, nrfUri string, targetNfType, requ
 		}
 	}
 	return result, localErr
+}
+
+// StatusSubscribed reports whether the SMF holds an NRF status subscription for the NF instance
+// nfInstanceID, and so will be told when it deregisters.
+func StatusSubscribed(nfInstanceID string) bool {
+	_, ok := smfContext.SMF_Self().NfStatusSubscriptions.Load(nfInstanceID)
+	return ok
+}
+
+// DiscoverCHF asks the NRF for CHF instances, through the NRF cache when it is enabled and
+// directly when the cache fails or has none, as UDM discovery does.
+func DiscoverCHF(ctx context.Context) (*models.SearchResult, error) {
+	var params Nnrf_NFDiscovery.ApiSearchNFInstancesRequest
+	smfSelf := smfContext.SMF_Self()
+
+	if smfSelf.EnableNrfCaching {
+		result, err := nrfCache.SearchNFInstances(ctx, smfSelf.NrfUri, models.NFTYPE_CHF, models.NFTYPE_SMF, params)
+		if err == nil && len(result.GetNfInstances()) > 0 {
+			return result, nil
+		}
+		logger.ConsumerLog.Warnf("CHF discovery via NRF cache found none (err: %v), retrying direct NRF query", err)
+	}
+
+	return SendNrfForNfInstance(ctx, smfSelf.NrfUri, models.NFTYPE_CHF, models.NFTYPE_SMF, params)
 }
 
 func SendNFDiscoveryUDM() (*models.ProblemDetails, error) {
