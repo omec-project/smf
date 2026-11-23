@@ -32,6 +32,7 @@ var (
 	PollConfigLog      = component.Category("PollConfig")
 	NrfRegistrationLog = component.Category("NrfRegistration")
 	EventExposureLog   = component.Category("EventExposure")
+	ChargingLog        = component.Category("Charging")
 )
 
 // SetLogLevel: set the log level (panic|fatal|error|warn|info|debug)

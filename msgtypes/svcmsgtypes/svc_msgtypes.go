@@ -27,6 +27,7 @@ const (
 	NnrfNFDiscoveryUdm       SmfMsgType = "NfDiscoveryUdm"
 	NnrfNFDiscoveryPcf       SmfMsgType = "NfDiscoveryPcf"
 	NnrfNFDiscoveryAmf       SmfMsgType = "NfDiscoveryAmf"
+	NnrfNFDiscoveryChf       SmfMsgType = "NfDiscoveryChf"
 
 	// NUDM_
 	SmSubscriptionDataRetrieval SmfMsgType = "SmSubscriptionDataRetrieval"
