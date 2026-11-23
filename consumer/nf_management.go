@@ -281,6 +281,8 @@ func getSvcMsgType(nfType models.NFType) svcmsgtypes.SmfMsgType {
 		svcMsgType = svcmsgtypes.NnrfNFDiscoveryPcf
 	case models.NFTYPE_UDM:
 		svcMsgType = svcmsgtypes.NnrfNFDiscoveryUdm
+	case models.NFTYPE_CHF:
+		svcMsgType = svcmsgtypes.NnrfNFDiscoveryChf
 	}
 	return svcMsgType
 }
@@ -346,11 +348,16 @@ func SendNrfForNfInstance(ctx context.Context, nrfUri string, targetNfType, requ
 			nrfSubscriptionData.SetSubscrCond(models.SubscrCond{NfInstanceIdCond: nfInstanceIdCond})
 			nrfSubscriptionData.SetReqNfType(requestNfType)
 			logger.ConsumerLog.Debugf("Preparing NRF Subscription to %s with payload: %+v", nrfUri, nrfSubscriptionData)
-			nrfSubData, problemDetails, err := SendCreateSubscription(nrfUri, *nrfSubscriptionData)
+			nrfSubData, problemDetails, err := SendCreateSubscription(ctx, nrfUri, *nrfSubscriptionData)
+			// Not recorded unless it was made: a recorded instance is not subscribed to again, so a
+			// failed subscription recorded once -- one that ran out of the discovery's time, say --
+			// left the SMF never told when that instance deregisters.
 			if problemDetails != nil {
 				logger.ConsumerLog.Errorf("SendCreateSubscription to NRF, Problem[%+v]", problemDetails)
+				continue
 			} else if err != nil {
 				logger.ConsumerLog.Errorf("SendCreateSubscription error[%+v]", err)
+				continue
 			} else if nrfSubData == nil {
 				logger.ConsumerLog.Warnln("SendCreateSubscription returned nil subscription data")
 				continue
@@ -359,6 +366,23 @@ func SendNrfForNfInstance(ctx context.Context, nrfUri string, targetNfType, requ
 		}
 	}
 	return result, localErr
+}
+
+// DiscoverCHF asks the NRF for CHF instances, through the NRF cache when it is enabled and
+// directly when the cache fails or has none, as UDM discovery does.
+func DiscoverCHF(ctx context.Context) (*models.SearchResult, error) {
+	var params Nnrf_NFDiscovery.ApiSearchNFInstancesRequest
+	smfSelf := smfContext.SMF_Self()
+
+	if smfSelf.EnableNrfCaching {
+		result, err := nrfCache.SearchNFInstances(ctx, smfSelf.NrfUri, models.NFTYPE_CHF, models.NFTYPE_SMF, params)
+		if err == nil && len(result.GetNfInstances()) > 0 {
+			return result, nil
+		}
+		logger.ConsumerLog.Warnf("CHF discovery via NRF cache found none (err: %v), retrying direct NRF query", err)
+	}
+
+	return SendNrfForNfInstance(ctx, smfSelf.NrfUri, models.NFTYPE_CHF, models.NFTYPE_SMF, params)
 }
 
 func SendNFDiscoveryUDM() (*models.ProblemDetails, error) {
@@ -710,10 +734,12 @@ func selectAmfFromNrf(ctx context.Context, smContext *smfContext.SMContext) erro
 	return useAmfProfile(smContext, candidates[0])
 }
 
-func SendCreateSubscription(nrfUri string, nrfSubscriptionData models.SubscriptionData) (nrfSubData *models.SubscriptionData, problemDetails *models.ProblemDetails, err error) {
+// SendCreateSubscription subscribes to an NF instance's status at the NRF, within ctx: the
+// discovery that found the instance waits for it.
+func SendCreateSubscription(ctx context.Context, nrfUri string, nrfSubscriptionData models.SubscriptionData) (nrfSubData *models.SubscriptionData, problemDetails *models.ProblemDetails, err error) {
 	logger.ConsumerLog.Debugln("send Create Subscription")
 
-	nrfSubData, problemDetails, err = newNrfClient(nrfUri).CreateSubscription(context.TODO(), nrfSubscriptionData)
+	nrfSubData, problemDetails, err = newNrfClient(nrfUri).CreateSubscription(ctx, nrfSubscriptionData)
 	if problemDetails != nil {
 		// a decoded ProblemDetails is reported as a problem, not as an error
 		return nrfSubData, problemDetails, nil

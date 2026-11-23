@@ -892,6 +892,10 @@ func NfSubscriptionStatusNotifyProcedure(notificationData models.NotificationDat
 			ok := NRFCacheRemoveNfProfileFromNrfCache(nfInstanceId)
 			logger.ProducerLog.Debugf("nfinstance %v deleted from cache: %v", nfInstanceId, ok)
 		}
+		// After the cache removal, so the discovery this prompts cannot find the CHF there.
+		if chf := smfContext.SMF_Self().CHF; chf != nil && nfInstanceId != "" {
+			chf.Forget(nfInstanceId)
+		}
 		if subscriptionId, ok := smfContext.SMF_Self().NfStatusSubscriptions.Load(nfInstanceId); ok {
 			logger.ConsumerLog.Debugf("SubscriptionId of nfInstance %v is %v", nfInstanceId, subscriptionId.(string))
 			problemDetails, err := SendRemoveSubscription(subscriptionId.(string))

@@ -60,6 +60,7 @@ type Configuration struct {
 	Sbi                      *Sbi              `yaml:"sbi,omitempty"`
 	NrfUri                   string            `yaml:"nrfUri,omitempty"`
 	WebuiUri                 string            `yaml:"webuiUri"`
+	Charging                 *Charging         `yaml:"charging,omitempty"`
 	SmfName                  string            `yaml:"smfName,omitempty"`
 	SmfDbName                string            `yaml:"smfDBName,omitempty"`
 	StaticIpInfo             []StaticIpInfo    `yaml:"staticIpInfo"`
@@ -104,6 +105,17 @@ type Sbi struct {
 	// IPv6Addr string `yaml:"ipv6Addr,omitempty"`
 	BindingIPv4 string `yaml:"bindingIPv4,omitempty"` // IP used to run the server in the node.
 	Port        int    `yaml:"port,omitempty"`
+}
+
+// Charging configures converged charging over Nchf_ConvergedCharging (TS 32.291). The CHF is
+// found through NRF discovery; there is no configured CHF endpoint.
+type Charging struct {
+	Enable bool `yaml:"enable"`
+}
+
+// ChargingEnabled reports whether converged charging is configured on.
+func (c *Configuration) ChargingEnabled() bool {
+	return c != nil && c.Charging != nil && c.Charging.Enable
 }
 
 type TLS struct {
