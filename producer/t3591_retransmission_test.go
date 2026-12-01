@@ -348,7 +348,7 @@ func TestTheFirstCommandIsSentExpectingTheRadioAnswer(t *testing.T) {
 		smContext.SMLock.Unlock()
 	})
 
-	if err := ApplyModification(smContext, &qos.PolicyUpdate{}); err != nil {
+	if err := ApplyModification(smContext, changingUpdate()); err != nil {
 		t.Fatalf("applying the modification: %v", err)
 	}
 	if !sent {

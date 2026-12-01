@@ -958,6 +958,28 @@ var errSessionNotModifiable = errors.New("session not modifiable")
 // applyModificationLocked is ApplyModification for a caller that holds SMLock and has just checked
 // that no modification is pending. It releases the lock: what follows blocks on the user plane.
 func applyModificationLocked(smContext *smfContext.SMContext, update *qos.PolicyUpdate) error {
+	// A decision that repeats what the session already has is recorded, not sent. Run as a
+	// procedure, it programmed the user plane with nothing new and sent the UE a Command whose
+	// QoS IEs were empty -- an Authorized QoS flow descriptions IE of length zero, which TS 24.501
+	// subclause 9.11.4.12 does not allow. A UE discards such a Command without answering, so
+	// T3591 ran out its retransmissions, every decision behind it was held for as long, and the
+	// IMS call whose re-authorization it was failed.
+	if update.ChangesNothing() {
+		smContext.SubPduSessLog.Infof("the policy decision changes nothing the session carries; recording it without a modification procedure")
+		// A procedure the caller reserved is released, as ApplyModification's refusal releases it:
+		// nothing will run it now.
+		smContext.NwModificationPending = false
+		smContext.NwModificationUnsent = false
+		smContext.SmPolicyUpdates = append(smContext.SmPolicyUpdates[:0], update)
+		if err := smContext.CommitSmPolicyDecisionLocked(true); err != nil {
+			smContext.SubPduSessLog.Errorf("recording the unchanged policy decision failed: %v", err)
+		}
+		startDeferredModificationLocked(smContext)
+		smContext.SMLock.Unlock()
+
+		return nil
+	}
+
 	smContext.NwModificationGen++
 	gen := smContext.NwModificationGen
 	smContext.NwModificationQuietFor = 0

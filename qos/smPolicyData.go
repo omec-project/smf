@@ -74,6 +74,47 @@ func (obj *SmCtxtPolicyData) Initialize() {
 	obj.SmCtxtTCData.TrafficControlData = make(map[string]*models.TrafficControlData)
 }
 
+// ChangesNothing reports whether the update, computed against the committed policy, leaves
+// everything the UE, the radio and the user plane carry as it is: no PCC rule, QoS flow, traffic
+// control or condition data added, modified or deleted, no session rule added or deleted, and no
+// change to the session rule in force.
+//
+// A PCF can repeat what the session already has. The IMS AF does it on every re-authorization of a
+// call, re-sending the voice PCC rule and its QoS data unchanged. Before an acknowledged
+// modification was committed, every repeat compared against the establishment's policy and came out
+// as an addition; once committed, it comes out as nothing, and a Modification Command built from it
+// carries nothing the UE can apply.
+//
+// Session rules repeated unchanged land in mod (GetSessionRulesUpdate does not compare them), so
+// for those only a change to the active rule counts, as it is the only one the UE is told about.
+func (u *PolicyUpdate) ChangesNothing() bool {
+	if u == nil {
+		return true
+	}
+
+	if p := u.PccRuleUpdate; p != nil && len(p.add)+len(p.mod)+len(p.del) > 0 {
+		return false
+	}
+
+	if q := u.QosFlowUpdate; q != nil && len(q.add)+len(q.mod)+len(q.del) > 0 {
+		return false
+	}
+
+	if s := u.SessRuleUpdate; s != nil && (len(s.add)+len(s.del) > 0 || s.ActiveSessRule != nil) {
+		return false
+	}
+
+	if t := u.TCUpdate; t != nil && len(t.add)+len(t.mod)+len(t.del) > 0 {
+		return false
+	}
+
+	if c := u.CondDataUpdate; c != nil && len(c.add)+len(c.mod)+len(c.del) > 0 {
+		return false
+	}
+
+	return true
+}
+
 func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *models.SmPolicyDecision) *PolicyUpdate {
 	update := &PolicyUpdate{}
 
