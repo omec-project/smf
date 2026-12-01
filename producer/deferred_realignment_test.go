@@ -102,7 +102,7 @@ func TestACorrectionGoesAheadOfHeldDecisions(t *testing.T) {
 	// The UE completes; the radio had refused part of the update.
 	s.sm.SMLock.Lock()
 	s.sm.StopT3591()
-	realignSession(s.sm, &smf_context.PendingRealignment{RefusedQFIs: []int64{2}}, &qos.PolicyUpdate{})
+	realignSession(s.sm, &smf_context.PendingRealignment{RefusedQFIs: []int64{2}}, changingUpdate())
 	s.sm.SMLock.Unlock()
 
 	s.notify(t)
@@ -149,7 +149,7 @@ func TestACorrectionIsQueuedBehindTheCompletion(t *testing.T) {
 
 	s.sm.SMLock.Lock()
 	s.sm.StopT3591()
-	realignSession(s.sm, &smf_context.PendingRealignment{RefusedQFIs: []int64{2}}, &qos.PolicyUpdate{})
+	realignSession(s.sm, &smf_context.PendingRealignment{RefusedQFIs: []int64{2}}, changingUpdate())
 	s.sm.SMLock.Unlock()
 
 	select {
@@ -297,7 +297,7 @@ func TestACorrectionForAReleasedSessionIsDropped(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		correct(sm, &qos.PolicyUpdate{}, []int64{2})()
+		correct(sm, changingUpdate(), []int64{2})()
 		close(done)
 	}()
 	select {

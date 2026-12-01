@@ -81,7 +81,7 @@ func TestAPolicyUpdateThatFailedLeavesTheSessionActive(t *testing.T) {
 		t.Run(outcome.name, func(t *testing.T) {
 			smContext := sessionWhoseModificationEnds(t, outcome)
 
-			txn := &transaction.Transaction{Req: models.SmPolicyNotification{}, Ctxt: smContext}
+			txn := &transaction.Transaction{Req: models.SmPolicyNotification{SmPolicyDecision: changingDecision()}, Ctxt: smContext}
 
 			if err := HandleSMPolicyUpdateNotify(txn); err == nil {
 				t.Fatal("a policy update that was not applied was reported as applied")
@@ -161,7 +161,7 @@ func TestAPolicyUpdateForASessionWithNoTunnelIsRefusedAndLeavesItUnlocked(t *tes
 		PDUAddress:     &smf_context.UeIpAddr{Ip: net.ParseIP("10.1.0.9")},
 	}
 
-	txn := &transaction.Transaction{Req: models.SmPolicyNotification{}, Ctxt: smContext}
+	txn := &transaction.Transaction{Req: models.SmPolicyNotification{SmPolicyDecision: changingDecision()}, Ctxt: smContext}
 
 	if err := HandleSMPolicyUpdateNotify(txn); err == nil {
 		t.Error("a policy update for a session with no tunnel was accepted")

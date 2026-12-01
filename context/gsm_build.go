@@ -288,6 +288,9 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr != nil {
 		modAmbr := sessionAmbrForNas(smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr)
 		pDUSessionModificationCommand.SessionAMBR = &modAmbr
+		// Optional here, so it carries its IEI; the converter builds the establishment accept's
+		// mandatory one, which has none, and the IE went out unidentified.
+		pDUSessionModificationCommand.SessionAMBR.SetIei(nasMessage.PDUSessionModificationCommandSessionAMBRType)
 		pDUSessionModificationCommand.SessionAMBR.SetLen(uint8(len(pDUSessionModificationCommand.SessionAMBR.Octet)))
 
 		smContext.SubGsmLog.Infof("Session-AMBR set for PDU Session Modification Command")
@@ -296,14 +299,20 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 	// ===============================
 	// Build Authorized QoS Flow Descriptions
 	// ===============================
+	// Only when there is one to describe. The IE has a minimum length (TS 24.501 subclause
+	// 9.11.4.12), and a Command carrying it empty is one a UE discards without answering.
 	if len(smContext.SmPolicyUpdates) > 0 {
 		authQfd := qos.BuildAuthorizedQosFlowDescriptions(smContext.SmPolicyUpdates[0])
-		if pDUSessionModificationCommand.AuthorizedQosFlowDescriptions == nil {
-			pDUSessionModificationCommand.AuthorizedQosFlowDescriptions = nasType.NewAuthorizedQosFlowDescriptions(
-				nasMessage.PDUSessionModificationCommandAuthorizedQosFlowDescriptionsType)
+		if authQfd.IsEmpty() {
+			smContext.SubGsmLog.Infof("no QoS flow descriptions to authorize; leaving the IE out")
+		} else {
+			if pDUSessionModificationCommand.AuthorizedQosFlowDescriptions == nil {
+				pDUSessionModificationCommand.AuthorizedQosFlowDescriptions = nasType.NewAuthorizedQosFlowDescriptions(
+					nasMessage.PDUSessionModificationCommandAuthorizedQosFlowDescriptionsType)
+			}
+			pDUSessionModificationCommand.AuthorizedQosFlowDescriptions.SetLen(authQfd.IeLen)
+			pDUSessionModificationCommand.SetQoSFlowDescriptions(authQfd.Content)
 		}
-		pDUSessionModificationCommand.AuthorizedQosFlowDescriptions.SetLen(authQfd.IeLen)
-		pDUSessionModificationCommand.SetQoSFlowDescriptions(authQfd.Content)
 	}
 
 	// ===============================

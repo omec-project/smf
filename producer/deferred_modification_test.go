@@ -74,7 +74,7 @@ func (s *deferralSession) notify(t *testing.T) {
 	t.Helper()
 
 	txn := &transaction.Transaction{
-		Req:  models.SmPolicyNotification{SmPolicyDecision: &models.SmPolicyDecision{}},
+		Req:  models.SmPolicyNotification{SmPolicyDecision: changingDecision()},
 		Ctxt: s.sm,
 	}
 	if err := HandleSMPolicyUpdateNotify(txn); err != nil {
@@ -334,7 +334,7 @@ func TestAHeldDecisionWaitsForTheRevertBeforeIt(t *testing.T) {
 
 	s := programmedRateChange(t)
 	s.sm.SMLock.Lock()
-	s.sm.DeferredPolicyDecisions = append(s.sm.DeferredPolicyDecisions, &models.SmPolicyDecision{})
+	s.sm.DeferredPolicyDecisions = append(s.sm.DeferredPolicyDecisions, changingDecision())
 	s.sm.SMLock.Unlock()
 	t.Cleanup(func() {
 		s.sm.SMLock.Lock()

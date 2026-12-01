@@ -165,7 +165,7 @@ func TestAnUndeliverableModificationIsNotLeftPending(t *testing.T) {
 
 	sm := withTunnel(modifyingSession())
 
-	if err := ApplyModification(sm, &qos.PolicyUpdate{}); err == nil {
+	if err := ApplyModification(sm, changingUpdate()); err == nil {
 		t.Fatal("a modification that could not be delivered must be reported")
 	}
 
@@ -204,7 +204,7 @@ func TestTheUeIsNotToldWhenTheUserPlaneCannotBeProgrammed(t *testing.T) {
 
 	sm := withTunnel(modifyingSession())
 
-	err := ApplyModification(sm, &qos.PolicyUpdate{})
+	err := ApplyModification(sm, changingUpdate())
 
 	if err == nil {
 		t.Fatal("a user plane that could not be programmed must be reported")
@@ -238,7 +238,7 @@ func TestAFailedUserPlaneProgrammingLeavesTheSessionAsItWasFound(t *testing.T) {
 	}
 	t.Cleanup(func() { sendPfcpSessionModifyReq = originalSend })
 
-	err := ApplyModification(smContext, &qos.PolicyUpdate{})
+	err := ApplyModification(smContext, changingUpdate())
 	if err == nil || !errors.Is(err, ErrPfcpModifyFailed) {
 		t.Fatalf("error = %v, want ErrPfcpModifyFailed", err)
 	}

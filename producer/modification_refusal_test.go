@@ -247,7 +247,7 @@ func TestNetworkInitiatedModificationSendsTheCommandAndArmsT3591(t *testing.T) {
 	t.Cleanup(func() { smContext.StopT3591() })
 
 	txn := &transaction.Transaction{
-		Req:  models.SmPolicyNotification{SmPolicyDecision: &models.SmPolicyDecision{}},
+		Req:  models.SmPolicyNotification{SmPolicyDecision: changingDecision()},
 		Ctxt: smContext,
 	}
 	if err := HandleSMPolicyUpdateNotify(txn); err != nil {
@@ -340,7 +340,7 @@ func TestFailedNetworkModificationDoesNotLeaveTheSessionLookingBusy(t *testing.T
 	smContext.Identifier = testSupi
 
 	txn := &transaction.Transaction{
-		Req:  models.SmPolicyNotification{SmPolicyDecision: &models.SmPolicyDecision{}},
+		Req:  models.SmPolicyNotification{SmPolicyDecision: changingDecision()},
 		Ctxt: smContext,
 	}
 	if err := HandleSMPolicyUpdateNotify(txn); err == nil {
@@ -378,7 +378,7 @@ func TestNetworkProcedureMarksTheSessionSoAUeRequestCollides(t *testing.T) {
 	t.Cleanup(func() { smContext.StopT3591() })
 
 	txn := &transaction.Transaction{
-		Req:  models.SmPolicyNotification{SmPolicyDecision: &models.SmPolicyDecision{}},
+		Req:  models.SmPolicyNotification{SmPolicyDecision: changingDecision()},
 		Ctxt: smContext,
 	}
 	if err := HandleSMPolicyUpdateNotify(txn); err != nil {
@@ -428,7 +428,7 @@ func TestUeRequestDuringThePfcpRoundTripIsAlreadyACollision(t *testing.T) {
 	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return nil }
 
 	txn := &transaction.Transaction{
-		Req:  models.SmPolicyNotification{SmPolicyDecision: &models.SmPolicyDecision{}},
+		Req:  models.SmPolicyNotification{SmPolicyDecision: changingDecision()},
 		Ctxt: smContext,
 	}
 	if err := HandleSMPolicyUpdateNotify(txn); err != nil {

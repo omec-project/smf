@@ -143,7 +143,7 @@ func TestAPolicyUpdateTheUserPlaneDidNotApplyLeavesTheSessionActive(t *testing.T
 				return nil
 			}
 
-			txn := &transaction.Transaction{Req: models.SmPolicyNotification{}, Ctxt: smContext}
+			txn := &transaction.Transaction{Req: models.SmPolicyNotification{SmPolicyDecision: changingDecision()}, Ctxt: smContext}
 
 			awaitHandler(t, func() {
 				if err := HandleSMPolicyUpdateNotify(txn); err == nil {
