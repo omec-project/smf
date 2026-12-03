@@ -20,19 +20,16 @@ import (
 	"github.com/omec-project/smf/util"
 )
 
-const (
-	DefaultNonGBR5QI         = 9
-	DefaultGBRQosFlowBitRate = 128000
-)
+const DefaultNonGBR5QI = 9
 
 func buildGBRQosInformation(qosFlow *models.QosData) *ngapType.GBRQosInformation {
-	if qosFlow == nil || int64(qosFlow.GetVar5qi()) > 4 {
+	if qosFlow == nil {
 		return nil
 	}
 	toBitRate := func(rate string) ngapType.BitRate {
 		bps, err := StringToBitRate(rate)
 		if err != nil || bps > 4000000000000 {
-			return ngapType.BitRate{Value: int64(DefaultGBRQosFlowBitRate)}
+			return ngapType.BitRate{}
 		}
 		return ngapType.BitRate{Value: int64(bps)}
 	}
