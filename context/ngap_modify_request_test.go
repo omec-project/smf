@@ -176,6 +176,7 @@ func TestModifyRequestUsesConfiguredGBRForDefaultFlow(t *testing.T) {
 		t.Fatalf("flows in the request = %v, want exactly the default flow", list)
 	}
 	assertGBR(t, list.List[0], &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 50000000},
 		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 128000},
 		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 64000},
 	})
@@ -203,6 +204,7 @@ func TestModifyRequestUsesModifiedFlowGBR(t *testing.T) {
 		t.Fatalf("flows in the request = %v, want modified flow 2", list)
 	}
 	assertGBR(t, list.List[0], &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 50000000},
 		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 64000},
 		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 64000},
 	})
@@ -214,12 +216,12 @@ func TestBuildGBRQosInformationTreatsUnusableRatesAsZero(t *testing.T) {
 	flow.SetMaxbrDl("invalid")
 	flow.SetGbrUl("-1 Kbps")
 	flow.SetGbrDl("0 Kbps")
-	if got := buildGBRQosInformation(flow); got != nil {
+	if got := buildGBRQosInformation(flow, nil); got != nil {
 		t.Errorf("GBR information = %+v, want nil when all rates resolve to zero", got)
 	}
 	flow.SetMaxbrDl("128 Kbps")
 	flow.SetGbrDl("128 Kbps")
-	got := buildGBRQosInformation(flow)
+	got := buildGBRQosInformation(flow, nil)
 	if got == nil || got.GuaranteedFlowBitRateDL.Value != 128000 || got.MaximumFlowBitRateDL.Value != 128000 ||
 		got.MaximumFlowBitRateUL.Value != 0 || got.GuaranteedFlowBitRateUL.Value != 0 {
 		t.Errorf("GBR information = %+v, want only the valid 128000 bps downlink rates", got)
@@ -251,7 +253,7 @@ func TestBuildGBRQosInformationConvertsBitRates(t *testing.T) {
 			flow.SetMaxbrDl("0 bps")
 			flow.SetGbrDl("0 bps")
 			flow.SetGbrUl(test.rate)
-			got := buildGBRQosInformation(flow)
+			got := buildGBRQosInformation(flow, nil)
 			if test.want == 0 {
 				if got != nil {
 					t.Errorf("GBR information = %+v, want nil", got)
@@ -266,7 +268,7 @@ func TestBuildGBRQosInformationConvertsBitRates(t *testing.T) {
 }
 
 func TestBuildGBRQosInformationNilFlow(t *testing.T) {
-	if got := buildGBRQosInformation(nil); got != nil {
+	if got := buildGBRQosInformation(nil, nil); got != nil {
 		t.Errorf("GBR information = %+v, want nil for nil flow", got)
 	}
 }
@@ -277,7 +279,7 @@ func TestBuildGBRQosInformationDoesNotGateOn5QI(t *testing.T) {
 		flow.SetVar5qi(fiveQI)
 		flow.SetMaxbrUl("1 Mbps")
 		flow.SetGbrUl("500 Kbps")
-		got := buildGBRQosInformation(flow)
+		got := buildGBRQosInformation(flow, nil)
 		if got == nil || got.MaximumFlowBitRateUL.Value != 1000000 || got.GuaranteedFlowBitRateUL.Value != 500000 {
 			t.Errorf("5QI %d GBR information = %+v, want configured UL rates", fiveQI, got)
 		}
@@ -291,14 +293,38 @@ func TestBuildGBRQosInformationRejectsGuaranteedRateAboveMaximum(t *testing.T) {
 	flow.SetGbrUl("11 Kbps")
 	flow.SetMaxbrDl("20 Kbps")
 	flow.SetGbrDl("10 Kbps")
-	if got := buildGBRQosInformation(flow); got != nil {
+	if got := buildGBRQosInformation(flow, nil); got != nil {
 		t.Errorf("GBR information = %+v, want nil when uplink GFBR exceeds MFBR", got)
 	}
 
 	flow.SetMaxbrUl("11 Kbps")
-	if got := buildGBRQosInformation(flow); got == nil || got.MaximumFlowBitRateUL.Value != 11000 ||
+	if got := buildGBRQosInformation(flow, nil); got == nil || got.MaximumFlowBitRateUL.Value != 11000 ||
 		got.GuaranteedFlowBitRateUL.Value != 11000 {
 		t.Errorf("GBR information = %+v, want UL MFBR and GFBR both 11000 bps", got)
+	}
+}
+
+func TestBuildGBRQosInformationFallsBackToSessionAMBR(t *testing.T) {
+	flow := models.NewQosData("2")
+	flow.SetGbrUl("10 Mbps")
+	sessionRule := models.NewSessionRule(testRuleID1)
+	sessionRule.SetAuthSessAmbr(*models.NewAmbr("25 Mbps", "50 Mbps"))
+
+	got := buildGBRQosInformation(flow, sessionRule)
+	want := &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 50000000},
+		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 25000000},
+		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 10000000},
+	}
+	if got == nil || *got != *want {
+		t.Errorf("GBR information = %+v, want %+v", got, want)
+	}
+
+	flow.SetMaxbrUl("12 Mbps")
+	got = buildGBRQosInformation(flow, sessionRule)
+	want.MaximumFlowBitRateUL.Value = 12000000
+	if got == nil || *got != *want {
+		t.Errorf("GBR information with explicit UL MBR = %+v, want %+v", got, want)
 	}
 }
 

@@ -22,9 +22,18 @@ import (
 
 const DefaultNonGBR5QI = 9
 
-func buildGBRQosInformation(qosFlow *models.QosData) *ngapType.GBRQosInformation {
+func buildGBRQosInformation(qosFlow *models.QosData, sessRule *models.SessionRule) *ngapType.GBRQosInformation {
 	if qosFlow == nil {
 		return nil
+	}
+	maxbrDl, maxbrUl := qosFlow.GetMaxbrDl(), qosFlow.GetMaxbrUl()
+	if sessRule != nil && sessRule.AuthSessAmbr != nil {
+		if maxbrDl == "" {
+			maxbrDl = sessRule.AuthSessAmbr.Downlink
+		}
+		if maxbrUl == "" {
+			maxbrUl = sessRule.AuthSessAmbr.Uplink
+		}
 	}
 	toBitRate := func(rate string) ngapType.BitRate {
 		bps, err := StringToBitRate(rate)
@@ -34,13 +43,12 @@ func buildGBRQosInformation(qosFlow *models.QosData) *ngapType.GBRQosInformation
 		return ngapType.BitRate{Value: int64(bps)}
 	}
 	gbr := &ngapType.GBRQosInformation{
-		MaximumFlowBitRateDL:    toBitRate(qosFlow.GetMaxbrDl()),
-		MaximumFlowBitRateUL:    toBitRate(qosFlow.GetMaxbrUl()),
+		MaximumFlowBitRateDL:    toBitRate(maxbrDl),
+		MaximumFlowBitRateUL:    toBitRate(maxbrUl),
 		GuaranteedFlowBitRateDL: toBitRate(qosFlow.GetGbrDl()),
 		GuaranteedFlowBitRateUL: toBitRate(qosFlow.GetGbrUl()),
 	}
-	if gbr.MaximumFlowBitRateDL.Value == 0 && gbr.MaximumFlowBitRateUL.Value == 0 &&
-		gbr.GuaranteedFlowBitRateDL.Value == 0 && gbr.GuaranteedFlowBitRateUL.Value == 0 {
+	if gbr.GuaranteedFlowBitRateDL.Value == 0 && gbr.GuaranteedFlowBitRateUL.Value == 0 {
 		return nil
 	}
 
@@ -676,7 +684,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 							},
 						},
 						AllocationAndRetentionPriority: buildAllocationAndRetentionPriority(qosFlow, sessRule),
-						GBRQosInformation:              buildGBRQosInformation(qosFlow),
+						GBRQosInformation:              buildGBRQosInformation(qosFlow, sessRule),
 					},
 				})
 			}
@@ -719,7 +727,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 					PreEmptionCapability:    ngapType.PreEmptionCapability{Value: arpPreemptCap},
 					PreEmptionVulnerability: ngapType.PreEmptionVulnerability{Value: arpPreemptVul},
 				},
-				GBRQosInformation: buildGBRQosInformation(defaultFlow),
+				GBRQosInformation: buildGBRQosInformation(defaultFlow, sessRule),
 			},
 		}}
 	}
