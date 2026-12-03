@@ -110,7 +110,7 @@ func TestCreatePccRuleQerProgramsTheGuaranteedRate(t *testing.T) {
 	qosData.SetGbrDl("20 Mbps")
 	smPolicyDecision.SetQosDecs(map[string]*models.QosData{qosID: qosData})
 	smContext := &SMContext{
-		Supi: "imsi-208930000000001",
+		Supi: testSupi,
 		SmPolicyUpdates: []*qos.PolicyUpdate{{
 			SmPolicyDecision: smPolicyDecision,
 		}},
@@ -155,7 +155,7 @@ func TestCreatePccRuleQerLeavesAnUnconfiguredGuaranteeUnset(t *testing.T) {
 	qosData.SetMaxbrDl("200 Mbps")
 	smPolicyDecision.SetQosDecs(map[string]*models.QosData{qosID: qosData})
 	smContext := &SMContext{
-		Supi: "imsi-208930000000001",
+		Supi: testSupi,
 		SmPolicyUpdates: []*qos.PolicyUpdate{{
 			SmPolicyDecision: smPolicyDecision,
 		}},
@@ -200,6 +200,7 @@ func TestARateWithNoUnitDoesNotEndTheProcess(t *testing.T) {
 func TestTheUserPlaneIsToldTheRateTheRadioIsTold(t *testing.T) {
 	for _, rate := range []string{
 		"100 Mbps", "100 Mbps ", "100 Mbps junk", "100Mbps", " 100 Mbps", "100\tMbps", "2 Gbps", "10", "",
+		"1.5 Mbps",
 	} {
 		if upf, gnb := int64(util.BitRateTokbps(rate))*1000, sessionAmbrToBps(rate); upf != gnb {
 			t.Errorf("%q: the user plane enforces %d bps and the gNB is told %d", rate, upf, gnb)

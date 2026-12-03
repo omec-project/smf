@@ -590,11 +590,14 @@ func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData strin
 			logger.PduSessLog.Warnf("no session-level AMBR for UE [%s]; the flow's own rates are the only bound",
 				smContext.Supi)
 		}
-		if maxbrUl, ok := refQos.GetMaxbrUlOk(); ok && maxbrUl != nil && *maxbrUl != "" {
-			ulMbr = *maxbrUl
+		// Trimmed, as BuildGBR trims the guaranteed rates: a value that is only whitespace is
+		// unconfigured and falls back to the session AMBR, as the gNB's maximum rate does, rather
+		// than normalizing to nothing and capping the flow at 0 kbps.
+		if maxbrUl := strings.TrimSpace(refQos.GetMaxbrUl()); maxbrUl != "" {
+			ulMbr = maxbrUl
 		}
-		if maxbrDl, ok := refQos.GetMaxbrDlOk(); ok && maxbrDl != nil && *maxbrDl != "" {
-			dlMbr = *maxbrDl
+		if maxbrDl := strings.TrimSpace(refQos.GetMaxbrDl()); maxbrDl != "" {
+			dlMbr = maxbrDl
 		}
 
 		// Rates, normalized as the guaranteed ones are: a policy's "10.0 Mbps" or "10Mbps" read

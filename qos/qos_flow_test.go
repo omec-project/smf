@@ -86,11 +86,10 @@ func TestBuildAuthorizedQosFlowDescriptionsSkipsZeroRates(t *testing.T) {
 	}
 }
 
-// Rate strings that GetBitRate cannot turn into a valid 16-bit positive rate
-// must also be omitted: a missing unit ("10") is encoded as 0, a negative value
-// ("-1 Mbps") wraps to a bogus uint16, and an oversized value ("100000 Mbps")
-// overflows the 16-bit rate field. All would otherwise reintroduce the invalid
-// rate parameter that this guard prevents.
+// Rate strings that GetBitRate cannot turn into a valid positive rate must also
+// be omitted: a missing unit ("10") and a negative value ("-1 Mbps") cannot be
+// read. Either would otherwise reintroduce the invalid rate parameter that this
+// guard prevents.
 func TestBuildAuthorizedQosFlowDescriptionsSkipsMalformedRates(t *testing.T) {
 	qosData := models.NewQosData("9")
 	qosData.SetVar5qi(9)
@@ -107,7 +106,7 @@ func TestBuildAuthorizedQosFlowDescriptionsSkipsMalformedRates(t *testing.T) {
 	smPolicyUpdates := qos.BuildSmPolicyUpdate(smCtxtPolData, smPolicyDecision)
 
 	authorizedQosFlow := qos.BuildAuthorizedQosFlowDescriptions(smPolicyUpdates)
-	// Only the 5QI parameter remains; all three malformed rate parameters are omitted.
+	// Only the 5QI parameter remains; both malformed rate parameters are omitted.
 	expectedBytes := []byte{0x9, 0x20, 0x41, 0x1, 0x1, 0x9}
 
 	if !bytes.Equal(authorizedQosFlow.Content, expectedBytes) {

@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,16 @@ const (
 
 // n2SmInformationContentID names the N2 SM information part of a multipart N1N2 transfer.
 const n2SmInformationContentID = "N2SmInformation"
+
+// sendEstablishmentTransfer is the N1N2 transfer SendPduSessN1N2Transfer makes, a variable so a
+// test can observe what is sent without an AMF.
+var sendEstablishmentTransfer = consumer.SendN1N2TransferWithRediscovery
+
+// ErrEstablishmentNotBuilt reports that the Establishment Accept or its N2 setup transfer could
+// not be built, so nothing was sent. An Accept the radio is not asked to set up, or a setup the UE
+// is not told about, leaves the UE and the RAN disagreeing about the session; the caller rejects
+// the establishment and rolls it back instead.
+var ErrEstablishmentNotBuilt = errors.New("establishment accept not built")
 
 // sendAssociationSetupRequest is the association send ensureDataPathUpfAssociated makes, a variable
 // so a test can observe the lock it is made under.
@@ -953,33 +964,34 @@ func SendPduSessN1N2Transfer(smContext *smf_context.SMContext, success bool) err
 	n1n2Request.SetJsonData(*jsonData)
 
 	if success {
-		if smNasBuf, err := smf_context.BuildGSMPDUSessionEstablishmentAccept(smContext); err != nil {
-			logger.PduSessLog.Errorf("build GSM PDUSessionEstablishmentAccept failed: %s", err)
-		} else {
-			tmpFile, err := util.CreatePayloadTempFile(smNasBuf)
-			if err != nil {
-				smContext.SubPduSessLog.Errorln(err)
-			} else {
-				n1n2Request.SetBinaryDataN1Message(tmpFile)
-				jsonData := n1n2Request.GetJsonData()
-				jsonData.SetN1MessageContainer(*n1MsgContainer)
-				n1n2Request.SetJsonData(jsonData)
-			}
+		// Both halves or neither: an Accept is sent only with the setup that tells the radio about
+		// the session. A setup that failed to build -- a GBR flow with invalid rates, a session with
+		// no N3 interface -- used to be logged while the Accept went alone, and the policy was then
+		// committed as though the session had been established.
+		smNasBuf, err := smf_context.BuildGSMPDUSessionEstablishmentAccept(smContext)
+		if err != nil {
+			return fmt.Errorf("%w: PDU Session Establishment Accept: %v", ErrEstablishmentNotBuilt, err)
+		}
+		n2Pdu, err := smf_context.BuildPDUSessionResourceSetupRequestTransfer(smContext)
+		if err != nil {
+			return fmt.Errorf("%w: PDU Session Resource Setup Request Transfer: %v", ErrEstablishmentNotBuilt, err)
 		}
 
-		if n2Pdu, err := smf_context.BuildPDUSessionResourceSetupRequestTransfer(smContext); err != nil {
-			logger.PduSessLog.Errorf("build PDUSessionResourceSetupRequestTransfer failed: %s", err)
-		} else {
-			tmpFile, err := util.CreatePayloadTempFile(n2Pdu)
-			if err != nil {
-				smContext.SubPduSessLog.Errorln(err)
-			} else {
-				n1n2Request.SetBinaryDataN2Information(tmpFile)
-				jsonData := n1n2Request.GetJsonData()
-				jsonData.SetN2InfoContainer(*n2InfoContainer)
-				n1n2Request.SetJsonData(jsonData)
-			}
+		n1File, err := util.CreatePayloadTempFile(smNasBuf)
+		if err != nil {
+			return fmt.Errorf("%w: N1 payload: %v", ErrEstablishmentNotBuilt, err)
 		}
+		n1n2Request.SetBinaryDataN1Message(n1File)
+		n2File, err := util.CreatePayloadTempFile(n2Pdu)
+		if err != nil {
+			return fmt.Errorf("%w: N2 payload: %v", ErrEstablishmentNotBuilt, err)
+		}
+		n1n2Request.SetBinaryDataN2Information(n2File)
+
+		jsonData := n1n2Request.GetJsonData()
+		jsonData.SetN1MessageContainer(*n1MsgContainer)
+		jsonData.SetN2InfoContainer(*n2InfoContainer)
+		n1n2Request.SetJsonData(jsonData)
 	} else {
 		if smNasBuf, err := smf_context.BuildGSMPDUSessionEstablishmentReject(smContext,
 			nasMessage.Cause5GSMRequestRejectedUnspecified); err != nil {
@@ -1002,7 +1014,7 @@ func SendPduSessN1N2Transfer(smContext *smf_context.SMContext, success bool) err
 	// AMFProfile/ServingNfId/CommunicationClient, which must not race with other
 	// SMContext users. Released before CommitSmPolicyDecision, which locks itself.
 	smContext.SMLock.Lock()
-	rspData, err := consumer.SendN1N2TransferWithRediscovery(context.Background(), smContext, n1n2Request)
+	rspData, err := sendEstablishmentTransfer(context.Background(), smContext, n1n2Request)
 	smContext.SMLock.Unlock()
 	if err != nil {
 		smContext.SubPfcpLog.Warnf("send N1N2Transfer failed, %v ", err.Error())
@@ -1021,7 +1033,9 @@ func SendPduSessN1N2Transfer(smContext *smf_context.SMContext, success bool) err
 		return fmt.Errorf("N1N2MessageTransfer failure, %v", rspData.GetCause())
 	}
 
-	err = smContext.CommitSmPolicyDecision(true)
+	// Committed as what was sent: a delivered Reject does not establish the session, so its
+	// decision is not committed as though it had.
+	err = smContext.CommitSmPolicyDecision(success)
 	if err != nil {
 		smContext.SubPfcpLog.Errorf("CommitSmPolicyDecision failed, %v", err)
 	}

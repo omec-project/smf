@@ -4,8 +4,10 @@
 package context
 
 import (
+	"net"
 	"testing"
 
+	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/ngap/v2/aper"
 	"github.com/omec-project/ngap/v2/ngapType"
 	"github.com/omec-project/openapi/v2/models"
@@ -128,6 +130,13 @@ func TestModifyRequestCarriesEveryFlowTheModificationConcerns(t *testing.T) {
 				GuaranteedFlowBitRateDL: ngapType.BitRate{Value: 96000},
 				GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 64000},
 			}
+		} else {
+			// 5QI 2 is GBR with no configured rates: the IE is still required, guaranteeing zero
+			// under the session AMBR.
+			want = &ngapType.GBRQosInformation{
+				MaximumFlowBitRateDL: ngapType.BitRate{Value: 50000000},
+				MaximumFlowBitRateUL: ngapType.BitRate{Value: 50000000},
+			}
 		}
 		assertGBR(t, item, want)
 	}
@@ -163,6 +172,8 @@ func TestModifyRequestFallsBackToTheDefaultFlowWhenNoFlowsAreNamed(t *testing.T)
 
 func TestModifyRequestUsesConfiguredGBRForDefaultFlow(t *testing.T) {
 	ctx := modifyingContext(t, nil)
+	// A GBR default flow, as a DNN configuration may set up (TS 23.501 clause 5.7.2.7).
+	ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule.AuthDefQos.SetVar5qi(1)
 	defaultFlow := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
 	defaultFlow.SetMaxbrUl("128 Kbps")
 	defaultFlow.SetGbrUl("64 Kbps")
@@ -210,42 +221,121 @@ func TestModifyRequestUsesModifiedFlowGBR(t *testing.T) {
 	})
 }
 
-func TestBuildGBRQosInformationTreatsUnusableRatesAsZero(t *testing.T) {
-	flow := models.NewQosData("2")
-	flow.SetMaxbrUl("4001 Tbps")
-	flow.SetMaxbrDl("invalid")
-	flow.SetGbrUl("-1 Kbps")
-	flow.SetGbrDl("0 Kbps")
-	if got := buildGBRQosInformation(flow, nil); got != nil {
-		t.Errorf("GBR information = %+v, want nil when all rates resolve to zero", got)
+func TestModifyRequestUsesDecisionGBRForDefaultFlow(t *testing.T) {
+	ctx := modifyingContext(t, nil)
+	committed := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
+	committed.SetGbrUl("32 Kbps")
+	decided := models.NewQosData("1")
+	decided.SetVar5qi(1)
+	decided.SetDefQosFlowIndication(true)
+	decided.SetMaxbrUl("256 Kbps")
+	decided.SetGbrUl("128 Kbps")
+	decision := models.NewSmPolicyDecision()
+	decision.SetQosDecs(map[string]*models.QosData{"1": decided})
+	ctx.SmPolicyUpdates[0].SmPolicyDecision = decision
+
+	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
 	}
-	flow.SetMaxbrDl("128 Kbps")
-	flow.SetGbrDl("128 Kbps")
-	got := buildGBRQosInformation(flow, nil)
-	if got == nil || got.GuaranteedFlowBitRateDL.Value != 128000 || got.MaximumFlowBitRateDL.Value != 128000 ||
-		got.MaximumFlowBitRateUL.Value != 0 || got.GuaranteedFlowBitRateUL.Value != 0 {
-		t.Errorf("GBR information = %+v, want only the valid 128000 bps downlink rates", got)
+	list := decodeModifyRequest(t, encoded)
+	if list == nil || len(list.List) != 1 {
+		t.Fatalf("flows in the request = %v, want exactly the default flow", list)
+	}
+	assertGBR(t, list.List[0], &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 50000000},
+		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 256000},
+		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 128000},
+	})
+}
+
+// An invalid GBR flow must fail the build: dropping only its GBR QoS Flow Information would still
+// send the flow, without the admission parameters TS 38.413 requires for a GBR QoS flow.
+func TestModifyRequestRejectsInvalidGBRFlow(t *testing.T) {
+	invalid := models.NewQosData("2")
+	invalid.SetVar5qi(1)
+	invalid.SetMaxbrUl("64 Kbps")
+	invalid.SetGbrUl("128 Kbps")
+	ctx := modifyingContext(t, map[string]*models.QosData{"2": invalid})
+
+	if encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx); err == nil {
+		t.Fatalf("build succeeded with %d bytes, want an error for GFBR above MFBR", len(encoded))
+	}
+}
+
+// TS 38.413 clause 8.2.3.4: the radio fails a GBR flow that arrives without GBR QoS Flow
+// Information, so a GBR 5QI with no configured guarantee still carries the IE, guaranteeing zero.
+func TestModifyRequestCarriesGBRInformationForGBRFlowWithoutGuaranteedRate(t *testing.T) {
+	flow := models.NewQosData("2")
+	flow.SetVar5qi(1)
+	flow.SetMaxbrUl("64 Kbps")
+	ctx := modifyingContext(t, map[string]*models.QosData{"2": flow})
+
+	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	list := decodeModifyRequest(t, encoded)
+	if list == nil || len(list.List) != 1 {
+		t.Fatalf("flows in the request = %v, want flow 2", list)
+	}
+	assertGBR(t, list.List[0], &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL: ngapType.BitRate{Value: 50000000},
+		MaximumFlowBitRateUL: ngapType.BitRate{Value: 64000},
+	})
+}
+
+func TestModifyRequestRejectsInvalidDefaultFlowGBR(t *testing.T) {
+	ctx := modifyingContext(t, nil)
+	ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule.AuthDefQos.SetVar5qi(1)
+	defaultFlow := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
+	defaultFlow.SetMaxbrDl("1 Mbps")
+	defaultFlow.SetGbrDl("2 Mbps")
+
+	if _, err := BuildPDUSessionResourceModifyRequestTransfer(ctx); err == nil {
+		t.Fatal("build succeeded, want an error for default flow GFBR above MFBR")
+	}
+}
+
+func TestBuildGBRQosInformationRejectsUnusableRates(t *testing.T) {
+	for name, set := range map[string]func(*models.QosData){
+		"MFBR above NGAP range": func(f *models.QosData) { f.SetMaxbrUl("4001 Tbps") },
+		"unparsable MFBR":       func(f *models.QosData) { f.SetMaxbrDl("invalid") },
+		"negative GFBR":         func(f *models.QosData) { f.SetGbrUl("-1 Kbps") },
+		"unparsable GFBR":       func(f *models.QosData) { f.SetGbrDl("fast") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			flow := models.NewQosData("2")
+			flow.SetMaxbrUl("1 Mbps")
+			flow.SetMaxbrDl("1 Mbps")
+			flow.SetGbrUl("128 Kbps")
+			flow.SetGbrDl("128 Kbps")
+			set(flow)
+			if got, err := buildGBRQosInformation(1, flow, nil); err == nil {
+				t.Errorf("GBR information = %+v, want an error", got)
+			}
+		})
 	}
 }
 
 func TestBuildGBRQosInformationConvertsBitRates(t *testing.T) {
 	for _, test := range []struct {
-		rate string
-		want int64
+		rate    string
+		want    int64
+		wantErr bool
 	}{
-		{"128 kbps", 128000},
-		{"128Kbps", 128000},
-		{"1.5 Mbps", 1500000},
-		{" 2mbps ", 2000000},
-		{"1500 bps", 1500},
-		{"4 Tbps", 4000000000000},
-		{"4.1 Tbps", 0},
-		{"18446744073709551616 bps", 0},
-		{"NaN Mbps", 0},
-		{"Inf Mbps", 0},
-		{"invalid", 0},
-		{"", 0},
-		{"0 bps", 0},
+		{rate: "128 kbps", want: 128000},
+		{rate: "128Kbps", want: 128000},
+		{rate: "1.5 Mbps", want: 1500000},
+		{rate: " 2mbps ", want: 2000000},
+		{rate: "1500 bps", want: 1500},
+		{rate: "4 Tbps", want: 4000000000000},
+		{rate: "0 bps", want: 0},
+		{rate: "4.1 Tbps", wantErr: true},
+		{rate: "18446744073709551616 bps", wantErr: true},
+		{rate: "NaN Mbps", wantErr: true},
+		{rate: "Inf Mbps", wantErr: true},
+		{rate: "invalid", wantErr: true},
 	} {
 		t.Run(test.rate, func(t *testing.T) {
 			flow := models.NewQosData("2")
@@ -253,36 +343,70 @@ func TestBuildGBRQosInformationConvertsBitRates(t *testing.T) {
 			flow.SetMaxbrDl("0 bps")
 			flow.SetGbrDl("0 bps")
 			flow.SetGbrUl(test.rate)
-			got := buildGBRQosInformation(flow, nil)
-			if test.want == 0 {
-				if got != nil {
-					t.Errorf("GBR information = %+v, want nil", got)
+			got, err := buildGBRQosInformation(1, flow, nil)
+			if test.wantErr {
+				if err == nil {
+					t.Errorf("GBR information = %+v, want an error", got)
 				}
 				return
 			}
-			if got == nil || got.GuaranteedFlowBitRateUL.Value != test.want {
-				t.Errorf("GBR information = %+v, want %d bps", got, test.want)
+			if err != nil || got == nil || got.GuaranteedFlowBitRateUL.Value != test.want ||
+				got.MaximumFlowBitRateUL.Value != test.want {
+				t.Errorf("GBR information = %+v, err = %v, want %d bps", got, err, test.want)
 			}
 		})
 	}
 }
 
 func TestBuildGBRQosInformationNilFlow(t *testing.T) {
-	if got := buildGBRQosInformation(nil, nil); got != nil {
-		t.Errorf("GBR information = %+v, want nil for nil flow", got)
+	if got, err := buildGBRQosInformation(9, nil, nil); got != nil || err != nil {
+		t.Errorf("GBR information = %+v, err = %v, want neither for a non-GBR flow with no data", got, err)
+	}
+	if got, err := buildGBRQosInformation(200, nil, nil); got != nil || err != nil {
+		t.Errorf("GBR information = %+v, err = %v, want neither for an unknown 5QI with no data", got, err)
+	}
+	if got, err := buildGBRQosInformation(1, nil, nil); err != nil || got == nil || *got != (ngapType.GBRQosInformation{}) {
+		t.Errorf("GBR information = %+v, err = %v, want an all-zero IE for a GBR 5QI with no data", got, err)
 	}
 }
 
-func TestBuildGBRQosInformationDoesNotGateOn5QI(t *testing.T) {
-	for _, fiveQI := range []int32{5, 9, 255} {
+// TS 38.413 clause 9.3.1.12: the IE is required for GBR QoS flows and ignored otherwise.
+func TestBuildGBRQosInformationGatesOnResourceType(t *testing.T) {
+	for _, test := range []struct {
+		fiveQI int32
+		want   bool
+	}{
+		{1, true}, {65, true}, {82, true}, // standardized GBR and delay-critical GBR
+		{5, false}, {9, false}, {80, false}, // standardized non-GBR
+		{200, true}, // not standardized: the configured guarantee decides
+	} {
 		flow := models.NewQosData("2")
-		flow.SetVar5qi(fiveQI)
+		flow.SetVar5qi(test.fiveQI)
 		flow.SetMaxbrUl("1 Mbps")
 		flow.SetGbrUl("500 Kbps")
-		got := buildGBRQosInformation(flow, nil)
-		if got == nil || got.MaximumFlowBitRateUL.Value != 1000000 || got.GuaranteedFlowBitRateUL.Value != 500000 {
-			t.Errorf("5QI %d GBR information = %+v, want configured UL rates", fiveQI, got)
+		got, err := buildGBRQosInformation(test.fiveQI, flow, nil)
+		if err != nil {
+			t.Errorf("5QI %d: unexpected error %v", test.fiveQI, err)
+			continue
 		}
+		if !test.want {
+			if got != nil {
+				t.Errorf("5QI %d GBR information = %+v, want none for a non-GBR 5QI", test.fiveQI, got)
+			}
+			continue
+		}
+		if got == nil || got.MaximumFlowBitRateUL.Value != 1000000 || got.GuaranteedFlowBitRateUL.Value != 500000 {
+			t.Errorf("5QI %d GBR information = %+v, want configured UL rates", test.fiveQI, got)
+		}
+	}
+}
+
+// A rate cap alone does not make a flow GBR.
+func TestBuildGBRQosInformationOmitsIEWithoutGuaranteedRate(t *testing.T) {
+	flow := models.NewQosData("2")
+	flow.SetMaxbrUl("1 Mbps")
+	if got, err := buildGBRQosInformation(200, flow, nil); got != nil || err != nil {
+		t.Errorf("GBR information = %+v, err = %v, want neither when only a maximum rate is configured", got, err)
 	}
 }
 
@@ -293,38 +417,51 @@ func TestBuildGBRQosInformationRejectsGuaranteedRateAboveMaximum(t *testing.T) {
 	flow.SetGbrUl("11 Kbps")
 	flow.SetMaxbrDl("20 Kbps")
 	flow.SetGbrDl("10 Kbps")
-	if got := buildGBRQosInformation(flow, nil); got != nil {
-		t.Errorf("GBR information = %+v, want nil when uplink GFBR exceeds MFBR", got)
+	if got, err := buildGBRQosInformation(1, flow, nil); err == nil {
+		t.Errorf("GBR information = %+v, want an error when uplink GFBR exceeds MFBR", got)
 	}
 
 	flow.SetMaxbrUl("11 Kbps")
-	if got := buildGBRQosInformation(flow, nil); got == nil || got.MaximumFlowBitRateUL.Value != 11000 ||
-		got.GuaranteedFlowBitRateUL.Value != 11000 {
-		t.Errorf("GBR information = %+v, want UL MFBR and GFBR both 11000 bps", got)
+	if got, err := buildGBRQosInformation(1, flow, nil); err != nil || got == nil ||
+		got.MaximumFlowBitRateUL.Value != 11000 || got.GuaranteedFlowBitRateUL.Value != 11000 {
+		t.Errorf("GBR information = %+v, err = %v, want UL MFBR and GFBR both 11000 bps", got, err)
+	}
+
+	flow.SetGbrDl("21 Kbps")
+	if got, err := buildGBRQosInformation(1, flow, nil); err == nil {
+		t.Errorf("GBR information = %+v, want an error when downlink GFBR exceeds MFBR", got)
 	}
 }
 
+// A guarantee with no maximum rate takes the session AMBR as its maximum, as the user plane does,
+// rather than being rejected against a zero maximum.
 func TestBuildGBRQosInformationFallsBackToSessionAMBR(t *testing.T) {
 	flow := models.NewQosData("2")
 	flow.SetGbrUl("10 Mbps")
 	sessionRule := models.NewSessionRule(testRuleID1)
 	sessionRule.SetAuthSessAmbr(*models.NewAmbr("25 Mbps", "50 Mbps"))
 
-	got := buildGBRQosInformation(flow, sessionRule)
+	got, err := buildGBRQosInformation(1, flow, sessionRule)
 	want := &ngapType.GBRQosInformation{
 		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 50000000},
 		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 25000000},
 		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 10000000},
 	}
-	if got == nil || *got != *want {
-		t.Errorf("GBR information = %+v, want %+v", got, want)
+	if err != nil || got == nil || *got != *want {
+		t.Errorf("GBR information = %+v, err = %v, want %+v", got, err, want)
 	}
 
 	flow.SetMaxbrUl("12 Mbps")
-	got = buildGBRQosInformation(flow, sessionRule)
+	got, err = buildGBRQosInformation(1, flow, sessionRule)
 	want.MaximumFlowBitRateUL.Value = 12000000
-	if got == nil || *got != *want {
-		t.Errorf("GBR information with explicit UL MBR = %+v, want %+v", got, want)
+	if err != nil || got == nil || *got != *want {
+		t.Errorf("GBR information with explicit UL MBR = %+v, err = %v, want %+v", got, err, want)
+	}
+
+	flow.SetGbrUl("30 Mbps")
+	flow.SetMaxbrUl("")
+	if got, err := buildGBRQosInformation(1, flow, sessionRule); err == nil {
+		t.Errorf("GBR information = %+v, want an error when GFBR exceeds the AMBR fallback", got)
 	}
 }
 
@@ -701,5 +838,206 @@ func TestAPccOnlyDeletionIsAlsoReleasedAtTheRadio(t *testing.T) {
 
 	if !seen[5] {
 		t.Errorf("QFI 5 is not released (released: %v)", seen)
+	}
+}
+
+// settingUpContext is a session ready for its setup transfer, with the given flows to set up.
+func settingUpContext(t *testing.T, flows map[string]*models.QosData) *SMContext {
+	t.Helper()
+
+	node := NewDataPathNode()
+	node.UPF = &UPF{N3Interfaces: []UPFInterfaceInfo{{IPv4EndPointAddresses: []net.IP{net.ParseIP("10.0.0.1")}}}}
+	node.UpLinkTunnel = &GTPTunnel{TEID: 1}
+	ctx := &SMContext{
+		Supi:                   "imsi-208930100007487",
+		PDUSessionID:           10,
+		SelectedPDUSessionType: nasMessage.PDUSessionTypeIPv4,
+		Tunnel: &UPTunnel{DataPathPool: DataPathPool{
+			1: &DataPath{IsDefaultPath: true, FirstDPNode: node},
+		}},
+	}
+	sessionRule := models.NewSessionRule(testRuleID1)
+	sessionRule.SetAuthSessAmbr(*models.NewAmbr(testSessionAmbr, testSessionAmbr))
+	ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule = sessionRule
+	ctx.SmPolicyData.SmCtxtQosData.QosData = flows
+	return ctx
+}
+
+func decodeSetupRequest(t *testing.T, encoded []byte) *ngapType.QosFlowSetupRequestList {
+	t.Helper()
+
+	transfer := ngapType.PDUSessionResourceSetupRequestTransfer{}
+	if err := aper.UnmarshalWithParams(encoded, &transfer, "valueExt"); err != nil {
+		t.Fatalf("the transfer this SMF produced does not decode: %v", err)
+	}
+	for _, ie := range transfer.ProtocolIEs.List {
+		if ie.Id.Value == ngapType.ProtocolIEIDQosFlowSetupRequestList {
+			return ie.Value.QosFlowSetupRequestList
+		}
+	}
+	return nil
+}
+
+// TS 38.413 clause 8.2.1.4: the radio fails a GBR flow set up without GBR QoS Flow Information.
+func TestSetupRequestCarriesGBRInformationForGBRFlows(t *testing.T) {
+	defaultFlow := models.NewQosData("1")
+	defaultFlow.SetVar5qi(9)
+	defaultFlow.SetDefQosFlowIndication(true)
+	gbrFlow := models.NewQosData("2")
+	gbrFlow.SetVar5qi(1)
+	gbrFlow.SetMaxbrDl("1 Mbps")
+	gbrFlow.SetGbrDl("512 Kbps")
+	ctx := settingUpContext(t, map[string]*models.QosData{"1": defaultFlow, "2": gbrFlow})
+
+	encoded, err := BuildPDUSessionResourceSetupRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	list := decodeSetupRequest(t, encoded)
+	if list == nil || len(list.List) != 2 {
+		t.Fatalf("flows in the request = %v, want 2", list)
+	}
+	for _, item := range list.List {
+		gbr := item.QosFlowLevelQosParameters.GBRQosInformation
+		switch item.QosFlowIdentifier.Value {
+		case 1:
+			if gbr != nil {
+				t.Errorf("non-GBR default flow carries GBR QoS information %+v", gbr)
+			}
+		case 2:
+			want := ngapType.GBRQosInformation{
+				MaximumFlowBitRateDL:    ngapType.BitRate{Value: 1000000},
+				MaximumFlowBitRateUL:    ngapType.BitRate{Value: 50000000},
+				GuaranteedFlowBitRateDL: ngapType.BitRate{Value: 512000},
+			}
+			if gbr == nil || *gbr != want {
+				t.Errorf("GBR flow GBR QoS information = %+v, want %+v", gbr, want)
+			}
+		default:
+			t.Errorf("unexpected QFI %d", item.QosFlowIdentifier.Value)
+		}
+	}
+}
+
+func TestSetupRequestRejectsInvalidGBRFlow(t *testing.T) {
+	gbrFlow := models.NewQosData("2")
+	gbrFlow.SetVar5qi(1)
+	gbrFlow.SetMaxbrDl("256 Kbps")
+	gbrFlow.SetGbrDl("512 Kbps")
+	ctx := settingUpContext(t, map[string]*models.QosData{"2": gbrFlow})
+
+	if _, err := BuildPDUSessionResourceSetupRequestTransfer(ctx); err == nil {
+		t.Fatal("build succeeded, want an error for GFBR above MFBR")
+	}
+}
+
+// The gNB and the UPF are given the same rate for the same string. Fractional rates used to reach
+// the gNB as written and the user plane as nothing, because the two read them with different
+// parsers; they now share util.ParseBitRate. The user plane carries whole kbps (TS 29.244), so
+// the rates here are whole kbps for the comparison to be exact.
+func TestGNBAndUserPlaneAgreeOnFractionalRates(t *testing.T) {
+	const qosID = "2"
+	flow := models.NewQosData(qosID)
+	flow.SetVar5qi(1)
+	flow.SetMaxbrUl("1.5 Mbps")
+	flow.SetMaxbrDl("2.25Mbps")
+	flow.SetGbrUl("0.5 Mbps")
+	flow.SetGbrDl(" 1.25 mbps ")
+	decision := models.NewSmPolicyDecision()
+	decision.SetQosDecs(map[string]*models.QosData{qosID: flow})
+	smContext := &SMContext{
+		Supi:            testSupi,
+		SmPolicyUpdates: []*qos.PolicyUpdate{{SmPolicyDecision: decision}},
+	}
+	withSessionAmbr(smContext)
+
+	qer, err := (&DataPathNode{UPF: qerCapableUPF()}).CreatePccRuleQer(smContext, qosID, "")
+	if err != nil || qer == nil || qer.MBR == nil || qer.GBR == nil {
+		t.Fatalf("CreatePccRuleQer = %+v, %v; want a QER with MBR and GBR", qer, err)
+	}
+	gnb, err := buildGBRQosInformation(flow.GetVar5qi(), flow, smContext.SelectedSessionRule())
+	if err != nil || gnb == nil {
+		t.Fatalf("buildGBRQosInformation = %+v, %v; want GBR QoS information", gnb, err)
+	}
+
+	for _, rate := range []struct {
+		name     string
+		upfKbps  uint64
+		gnbBps   int64
+		wantKbps uint64
+	}{
+		{"UL MBR", qer.MBR.ULMBR, gnb.MaximumFlowBitRateUL.Value, 1500},
+		{"DL MBR", qer.MBR.DLMBR, gnb.MaximumFlowBitRateDL.Value, 2250},
+		{"UL GBR", qer.GBR.ULGBR, gnb.GuaranteedFlowBitRateUL.Value, 500},
+		{"DL GBR", qer.GBR.DLGBR, gnb.GuaranteedFlowBitRateDL.Value, 1250},
+	} {
+		if rate.upfKbps != rate.wantKbps || rate.gnbBps != int64(rate.wantKbps)*1000 {
+			t.Errorf("%s: UPF %d kbps, gNB %d bps; want %d kbps at both", rate.name, rate.upfKbps, rate.gnbBps, rate.wantKbps)
+		}
+	}
+}
+
+// A rate that is only whitespace is unconfigured, as BuildGBR treats it for the user plane, not a
+// rate that fails to parse and aborts the whole setup or modification.
+func TestBuildGBRQosInformationTreatsWhitespaceRatesAsUnconfigured(t *testing.T) {
+	sessionRule := models.NewSessionRule(testRuleID1)
+	sessionRule.SetAuthSessAmbr(*models.NewAmbr("25 Mbps", "50 Mbps"))
+
+	flow := models.NewQosData("2")
+	flow.SetGbrUl(" ")
+	flow.SetGbrDl(testGbrDownlink)
+	flow.SetMaxbrUl("  ")
+	got, err := buildGBRQosInformation(1, flow, sessionRule)
+	want := ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 50000000},
+		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 25000000},
+		GuaranteedFlowBitRateDL: ngapType.BitRate{Value: 2000000},
+	}
+	if err != nil || got == nil || *got != want {
+		t.Errorf("GBR information = %+v, err = %v, want %+v", got, err, want)
+	}
+
+	// Whitespace in both guaranteed directions of a non-standardized 5QI is no guarantee at all.
+	flow.SetGbrDl("\t")
+	if got, err := buildGBRQosInformation(200, flow, sessionRule); got != nil || err != nil {
+		t.Errorf("GBR information = %+v, err = %v, want neither when no guarantee is configured", got, err)
+	}
+}
+
+// A maximum rate that is only whitespace falls back to the session AMBR at the user plane, as it
+// does at the gNB, instead of normalizing to nothing and capping the flow at 0 kbps.
+func TestCreatePccRuleQerTreatsWhitespaceMaximumRateAsUnconfigured(t *testing.T) {
+	const qosID = "2"
+	flow := models.NewQosData(qosID)
+	flow.SetMaxbrUl(" ")
+	flow.SetMaxbrDl("10 Mbps")
+	decision := models.NewSmPolicyDecision()
+	decision.SetQosDecs(map[string]*models.QosData{qosID: flow})
+	smContext := &SMContext{
+		Supi:            testSupi,
+		SmPolicyUpdates: []*qos.PolicyUpdate{{SmPolicyDecision: decision}},
+	}
+	withSessionAmbr(smContext)
+
+	qer, err := (&DataPathNode{UPF: qerCapableUPF()}).CreatePccRuleQer(smContext, qosID, "")
+	if err != nil || qer == nil || qer.MBR == nil {
+		t.Fatalf("CreatePccRuleQer = %+v, %v; want a QER with an MBR", qer, err)
+	}
+	if qer.MBR.ULMBR != 50000 || qer.MBR.DLMBR != 10000 {
+		t.Errorf("MBR = UL %d / DL %d kbps, want the 50000 kbps session AMBR for UL and 10000 for DL",
+			qer.MBR.ULMBR, qer.MBR.DLMBR)
+	}
+}
+
+// Decimal rates are scaled exactly before the guaranteed rate is checked against the maximum. A
+// float reads "0.5005 Kbps" as 500.49999999999994 bps, rounds it to 500, and rejected a valid flow
+// whose 501 bps guarantee equals that maximum.
+func TestBuildGBRQosInformationComparesDecimalRatesExactly(t *testing.T) {
+	flow := models.NewQosData("2")
+	flow.SetMaxbrUl("0.5005 Kbps")
+	flow.SetGbrUl("501 bps")
+	got, err := buildGBRQosInformation(1, flow, nil)
+	if err != nil || got == nil || got.MaximumFlowBitRateUL.Value != 501 || got.GuaranteedFlowBitRateUL.Value != 501 {
+		t.Errorf("GBR information = %+v, err = %v, want UL MFBR and GFBR both 501 bps", got, err)
 	}
 }
