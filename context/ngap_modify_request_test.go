@@ -163,15 +163,10 @@ func TestModifyRequestFallsBackToTheDefaultFlowWhenNoFlowsAreNamed(t *testing.T)
 	if got := list.List[0].QosFlowIdentifier.Value; got != 1 {
 		t.Errorf("QFI = %d, want the default flow 1", got)
 	}
-	assertGBR(t, list.List[0], &ngapType.GBRQosInformation{
-		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 128000},
-		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 128000},
-		GuaranteedFlowBitRateDL: ngapType.BitRate{Value: 128000},
-		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 128000},
-	})
+	assertGBR(t, list.List[0], nil)
 }
 
-func TestModifyRequestUsesDefaultFlowGBR(t *testing.T) {
+func TestModifyRequestOmitsGBRForNonGBRDefaultFlow(t *testing.T) {
 	ctx := modifyingContext(t, nil)
 	defaultFlow := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
 	defaultFlow.SetMaxbrUl("128 Kbps")
@@ -185,12 +180,7 @@ func TestModifyRequestUsesDefaultFlowGBR(t *testing.T) {
 	if list == nil || len(list.List) != 1 {
 		t.Fatalf("flows in the request = %v, want exactly the default flow", list)
 	}
-	assertGBR(t, list.List[0], &ngapType.GBRQosInformation{
-		MaximumFlowBitRateDL:    ngapType.BitRate{Value: 128000},
-		MaximumFlowBitRateUL:    ngapType.BitRate{Value: 128000},
-		GuaranteedFlowBitRateDL: ngapType.BitRate{Value: 128000},
-		GuaranteedFlowBitRateUL: ngapType.BitRate{Value: 64000},
-	})
+	assertGBR(t, list.List[0], nil)
 }
 
 func TestModifyRequestUsesModifiedFlowGBR(t *testing.T) {
@@ -261,7 +251,7 @@ func TestBuildGBRQosInformationConvertsBitRates(t *testing.T) {
 	} {
 		t.Run(test.rate, func(t *testing.T) {
 			flow := models.NewQosData("2")
-			flow.SetMaxbrUl("0 bps")
+			flow.SetMaxbrUl(test.rate)
 			flow.SetMaxbrDl("0 bps")
 			flow.SetGbrDl("0 bps")
 			flow.SetGbrUl(test.rate)
@@ -282,6 +272,36 @@ func TestBuildGBRQosInformationConvertsBitRates(t *testing.T) {
 func TestBuildGBRQosInformationNilFlow(t *testing.T) {
 	if got := buildGBRQosInformation(nil); got != nil {
 		t.Errorf("GBR information = %+v, want nil for nil flow", got)
+	}
+}
+
+func TestBuildGBRQosInformationOmitsNonGBR5QI(t *testing.T) {
+	for _, fiveQI := range []int32{5, 9, 255} {
+		flow := models.NewQosData("2")
+		flow.SetVar5qi(fiveQI)
+		flow.SetMaxbrUl("1 Mbps")
+		flow.SetGbrUl("500 Kbps")
+		if got := buildGBRQosInformation(flow); got != nil {
+			t.Errorf("5QI %d GBR information = %+v, want nil", fiveQI, got)
+		}
+	}
+}
+
+func TestBuildGBRQosInformationRejectsGuaranteedRateAboveMaximum(t *testing.T) {
+	flow := models.NewQosData("2")
+	flow.SetVar5qi(1)
+	flow.SetMaxbrUl("10 Kbps")
+	flow.SetGbrUl("11 Kbps")
+	flow.SetMaxbrDl("20 Kbps")
+	flow.SetGbrDl("10 Kbps")
+	if got := buildGBRQosInformation(flow); got != nil {
+		t.Errorf("GBR information = %+v, want nil when uplink GFBR exceeds MFBR", got)
+	}
+
+	flow.SetMaxbrUl("11 Kbps")
+	if got := buildGBRQosInformation(flow); got == nil || got.MaximumFlowBitRateUL.Value != 11000 ||
+		got.GuaranteedFlowBitRateUL.Value != 11000 {
+		t.Errorf("GBR information = %+v, want UL MFBR and GFBR both 11000 bps", got)
 	}
 }
 

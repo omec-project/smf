@@ -26,7 +26,7 @@ const (
 )
 
 func buildGBRQosInformation(qosFlow *models.QosData) *ngapType.GBRQosInformation {
-	if qosFlow == nil {
+	if qosFlow == nil || int64(qosFlow.GetVar5qi()) > 4 {
 		return nil
 	}
 	toBitRate := func(rate string) ngapType.BitRate {
@@ -44,6 +44,11 @@ func buildGBRQosInformation(qosFlow *models.QosData) *ngapType.GBRQosInformation
 	}
 	if gbr.MaximumFlowBitRateDL.Value == 0 && gbr.MaximumFlowBitRateUL.Value == 0 &&
 		gbr.GuaranteedFlowBitRateDL.Value == 0 && gbr.GuaranteedFlowBitRateUL.Value == 0 {
+		return nil
+	}
+
+	if gbr.MaximumFlowBitRateDL.Value < gbr.GuaranteedFlowBitRateDL.Value ||
+		gbr.MaximumFlowBitRateUL.Value < gbr.GuaranteedFlowBitRateUL.Value {
 		return nil
 	}
 	return gbr
