@@ -20,7 +20,34 @@ import (
 	"github.com/omec-project/smf/util"
 )
 
-const DefaultNonGBR5QI = 9
+const (
+	DefaultNonGBR5QI         = 9
+	DefaultGBRQosFlowBitRate = 128000
+)
+
+func buildGBRQosInformation(qosFlow *models.QosData) *ngapType.GBRQosInformation {
+	if qosFlow == nil {
+		return nil
+	}
+	toBitRate := func(rate string) ngapType.BitRate {
+		bps, err := StringToBitRate(rate)
+		if err != nil || bps > 4000000000000 {
+			return ngapType.BitRate{Value: int64(DefaultGBRQosFlowBitRate)}
+		}
+		return ngapType.BitRate{Value: int64(bps)}
+	}
+	gbr := &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    toBitRate(qosFlow.GetMaxbrDl()),
+		MaximumFlowBitRateUL:    toBitRate(qosFlow.GetMaxbrUl()),
+		GuaranteedFlowBitRateDL: toBitRate(qosFlow.GetGbrDl()),
+		GuaranteedFlowBitRateUL: toBitRate(qosFlow.GetGbrUl()),
+	}
+	if gbr.MaximumFlowBitRateDL.Value == 0 && gbr.MaximumFlowBitRateUL.Value == 0 &&
+		gbr.GuaranteedFlowBitRateDL.Value == 0 && gbr.GuaranteedFlowBitRateUL.Value == 0 {
+		return nil
+	}
+	return gbr
+}
 
 func buildAllocationAndRetentionPriority(qosFlow *models.QosData, sessRule *models.SessionRule) ngapType.AllocationAndRetentionPriority {
 	priorityLevel := int64(8)
@@ -419,6 +446,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	// Default QoS params
 	var qfi int32
 	var qi int32
+	var defaultFlow *models.QosData
 	priority := int32(8)
 
 	// Prefer deriving QFI from existing SM context QoS data (QosId carries the QFI)
@@ -434,6 +462,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 			}
 
 			qfi = int32(defaultID)
+			defaultFlow = qd
 			break
 		}
 	}
@@ -645,6 +674,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 							},
 						},
 						AllocationAndRetentionPriority: buildAllocationAndRetentionPriority(qosFlow, sessRule),
+						GBRQosInformation:              buildGBRQosInformation(qosFlow),
 					},
 				})
 			}
@@ -687,6 +717,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 					PreEmptionCapability:    ngapType.PreEmptionCapability{Value: arpPreemptCap},
 					PreEmptionVulnerability: ngapType.PreEmptionVulnerability{Value: arpPreemptVul},
 				},
+				GBRQosInformation: buildGBRQosInformation(defaultFlow),
 			},
 		}}
 	}
@@ -768,10 +799,11 @@ func StringToBitRate(s string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if val < 0 {
-		return 0, fmt.Errorf("negative bitrate: %q", strings.TrimSpace(s))
+	bps := math.Round(val * mult)
+	if val < 0 || math.IsNaN(bps) || math.IsInf(bps, 0) || bps >= math.Exp2(64) {
+		return 0, fmt.Errorf("invalid bitrate: %q", strings.TrimSpace(s))
 	}
-	return uint64(val*mult + 0.5), nil
+	return uint64(bps), nil
 }
 
 func BuildPDUSessionResourceReleaseCommandTransfer(ctx *SMContext) (buf []byte, err error) {
