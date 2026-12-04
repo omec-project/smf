@@ -14,6 +14,7 @@ import (
 	"github.com/omec-project/openapi/v2"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/logger"
+	"github.com/omec-project/smf/util"
 )
 
 // TS 24.501 Table 9.11.4.12
@@ -437,8 +438,10 @@ func getNullableString(value openapi.NullableString) (string, bool) {
 // isZeroBitRate reports whether a bit rate string (e.g. "0 Mbps") must not be
 // encoded as a QoS flow description rate parameter. It returns true for an
 // explicit zero rate as well as for any value GetBitRate would otherwise turn
-// into a zero or nonsensical rate: fewer than two fields (a missing unit, e.g.
-// "10", which GetBitRate encodes as 0) and a negative value.
+// into a zero or nonsensical rate: one util.ParseBitRate cannot read (a missing
+// unit, e.g. "10", a negative value or an unknown unit) and one below the
+// protocol's 1 Kbps granularity (e.g. "500 bps"). It reads the rate as
+// GetBitRate does, so the two cannot disagree about what is encodable.
 //
 // A zero rate is not a valid GFBR/MFBR parameter per 3GPP TS 24.501: these are
 // meaningful only for GBR flows, so a non-GBR flow (such as the default 5QI 9
@@ -447,41 +450,32 @@ func getNullableString(value openapi.NullableString) (string, bool) {
 // Establishment Accept with 5GSM cause 0x22 (Service option temporarily out of
 // order), so such parameters are omitted.
 func isZeroBitRate(sBitRate string) bool {
-	fields := strings.Fields(sBitRate)
-	if len(fields) < 2 {
-		logger.QosLog.Errorf("bitrate is zero [%v]", sBitRate)
+	bps, err := util.ParseBitRate(util.NormalizeBitRate(sBitRate))
+	if err != nil {
+		logger.QosLog.Errorf("bitrate is unusable [%v]: %v", sBitRate, err)
 		return true
 	}
-	rate, err := strconv.ParseFloat(fields[0], 64)
-	return err != nil || rate <= 0
+	return bps < 1000
 }
 
-func GetBitRate(sBitRate string) (val uint16, unit uint8) {
-	sl := strings.Fields(sBitRate)
-	if len(sl) < 2 {
-		logger.QosLog.Errorf("invalid bit rate [%v]", sBitRate)
+// GetBitRate encodes a GFBR/MFBR for a QoS flow description: a unit from TS 24.501 Table
+// 9.11.4.13.1 and a 16-bit value in that unit, by util.EncodeNasBitRate -- the encoder the
+// Session-AMBR shares -- so the UE is told the rate the gNB and the user plane are. Reading it
+// here with its own float truncation and unit switch told the UE 1 Mbps for "1.5 Mbps", Mbps for
+// "500 bps" or "128 kbps", and wrapped values above 65535.
+//
+// A rate that cannot be carried exactly is rounded down, or up when roundUp is set. Callers round
+// a GFBR down and an MFBR up, so whichever units the two end up in, the encoded GFBR is at most the
+// configured GFBR, which is at most the configured MFBR, which is at most the encoded MFBR: the UE
+// is never told a guarantee above the maximum. Rounding both down did that for MFBR "263.001 Mbps"
+// and GFBR "263 Mbps", the first landing on 16437 x 16 Kbps = 262.992 Mbps.
+func GetBitRate(sBitRate string, roundUp bool) (val uint16, unit uint8) {
+	val, unit, err := util.EncodeNasBitRate(sBitRate, roundUp)
+	if err != nil {
+		logger.QosLog.Errorf("invalid bit rate [%v]: %v", sBitRate, err)
 		return 0, QFBitRate1Mbps
 	}
-
-	// rate
-	if rate, err := strconv.ParseFloat(sl[0], 64); err != nil {
-		logger.QosLog.Errorf("invalid bit rate [%v]", sBitRate)
-	} else {
-		val = uint16(rate)
-	}
-
-	// Unit
-	switch sl[1] {
-	case "Kbps":
-		unit = QFBitRate1Kbps
-	case "Mbps":
-		unit = QFBitRate1Mbps
-	case "Gbps":
-		unit = QFBitRate1Gbps
-	default:
-		unit = QFBitRate1Mbps
-	}
-	return
+	return val, unit
 }
 
 // bits 6 to 1 of octet(00xxxxxx)
@@ -568,7 +562,9 @@ func (q *QoSFlowDescription) AddQosFlowParam5Qi(val uint8) {
 
 func (qfd *QoSFlowDescription) addQosFlowRateParam(rate string, rateType uint8) {
 	flowParam := QosFlowParameter{}
-	bitRate, unit := GetBitRate(rate)
+	// An MFBR is rounded up and a GFBR down, so their encodings keep the order the rates have.
+	roundUp := rateType == QFDParameterIdMfbrUl || rateType == QFDParameterIdMfbrDl
+	bitRate, unit := GetBitRate(rate, roundUp)
 	flowParam.SetQosFlowParamBitRate(rateType, unit, bitRate)
 	// Add to QosFlowDescription
 	qfd.NumOfParam += 1

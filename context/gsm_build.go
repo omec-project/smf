@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
-	"strings"
 
 	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/nas/v2/nasConvert"
@@ -27,28 +26,15 @@ const (
 	PTI uint8 = 0 // indicates that the request is initiated by the core network.
 )
 
-// sessionAmbrForNas encodes a session AMBR for the UE. nasconv.ModelsToSessionAMBR reads each
-// direction's unit from the second token without looking, so a rate with no unit -- "10", which a
-// policy can carry -- indexed past the end and took the SMF down building the UE's establishment
-// accept or modification command: the defect this change fixed in the user plane's converter and
-// the gNB's, on the third path the same string travels.
-//
-// A direction with no unit is encoded as a rate of zero -- byte for byte what the function already
-// produces when a direction's number cannot be read -- and zero is what the user plane and the gNB
-// are given for the same string, so the three ends still agree. Refusing the message instead would be worse: the Session-AMBR is
-// mandatory in the accept, and its caller logs a build failure and sends the transfer without it.
+// sessionAmbrForNas encodes a session AMBR for the UE. nasconv.ModelsToSessionAMBR reads it with
+// the parser the user plane's and the gNB's converters use, so a direction it cannot read -- "10",
+// with no unit, which a policy can carry -- is encoded as a rate of zero, which is what the user
+// plane and the gNB are given for the same string, and a fractional one such as "1.5 Mbps" is
+// encoded as the rate they are given. Refusing the message instead would be worse: the
+// Session-AMBR is mandatory in the accept, and its caller logs a build failure and sends the
+// transfer without it.
 func sessionAmbrForNas(ambr *models.Ambr) nasType.SessionAMBR {
-	readable := *ambr
-
-	if len(strings.Split(readable.Uplink, " ")) < 2 {
-		readable.Uplink = "0 Kbps"
-	}
-
-	if len(strings.Split(readable.Downlink, " ")) < 2 {
-		readable.Downlink = "0 Kbps"
-	}
-
-	return nasconv.ModelsToSessionAMBR(&readable)
+	return nasconv.ModelsToSessionAMBR(ambr)
 }
 
 func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error) {

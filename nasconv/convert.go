@@ -11,13 +11,12 @@ package nasconv
 
 import (
 	"encoding/binary"
-	"strconv"
-	"strings"
 
 	"github.com/omec-project/nas/v2/logger"
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/nas/v2/nasType"
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/smf/util"
 )
 
 func PDUSessionTypeToModels(nasPDUSessionType uint8) models.PduSessionType {
@@ -63,33 +62,23 @@ func ModelsToSessionAMBR(ambr *models.Ambr) nasType.SessionAMBR {
 	return result
 }
 
+// encodeSessionAMBR encodes one direction of the Session-AMBR (TS 24.501 clause 9.11.4.14) with
+// util.EncodeNasBitRate, the encoder the QoS flow descriptions' rates use, so the UE is told the
+// rate the gNB and the user plane enforce. Its own 16-bit integer read gave a fractional AMBR such
+// as "1.5 Mbps" no magnitude at all while the gNB was told 1500000 bps and the user plane 1500
+// kbps. A rate that cannot be carried exactly is rounded down: the UE is not told it may send
+// more than the network enforces.
+//
+// A rate that cannot be read is encoded as zero in units of 1 Kbps, which is what the gNB and the
+// user plane are given for it too.
 func encodeSessionAMBR(value string, setRate func([2]byte), setUnit func(uint8), direction string) {
-	parts := strings.Split(value, " ")
-	if bitRate, err := strconv.ParseUint(parts[0], 10, 16); err != nil {
+	rate, unit, err := util.EncodeNasBitRate(value, false)
+	if err != nil {
 		logger.ConvertLog.Warnf("%s AMBR parse failed: %+v", direction, err)
-	} else {
-		var bitRateBytes [2]byte
-		binary.BigEndian.PutUint16(bitRateBytes[:], uint16(bitRate))
-		setRate(bitRateBytes)
+		rate, unit = 0, nasMessage.SessionAMBRUnit1Kbps
 	}
-	setUnit(ambrUnit(parts[1]))
-}
-
-func ambrUnit(unit string) uint8 {
-	switch unit {
-	case "bps":
-		return nasMessage.SessionAMBRUnitNotUsed
-	case "Kbps":
-		return nasMessage.SessionAMBRUnit1Kbps
-	case "Mbps":
-		return nasMessage.SessionAMBRUnit1Mbps
-	case "Gbps":
-		return nasMessage.SessionAMBRUnit1Gbps
-	case "Tbps":
-		return nasMessage.SessionAMBRUnit1Tbps
-	case "Pbps":
-		return nasMessage.SessionAMBRUnit1Pbps
-	default:
-		return nasMessage.SessionAMBRUnitNotUsed
-	}
+	var bitRateBytes [2]byte
+	binary.BigEndian.PutUint16(bitRateBytes[:], rate)
+	setRate(bitRateBytes)
+	setUnit(unit)
 }

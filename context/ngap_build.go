@@ -22,6 +22,87 @@ import (
 
 const DefaultNonGBR5QI = 9
 
+// maxNgapBitRate is the upper bound of the NGAP Bit Rate IE (TS 38.413 clause 9.3.1.4).
+const maxNgapBitRate = 4000000000000
+
+// buildGBRQosInformation builds the GBR QoS Flow Information IE for a flow with the given 5QI.
+//
+// The resource type comes from qos.StandardizedResourceType (TS 23.501 Table 5.7.4-1).
+// TS 38.413 clause 9.3.1.12 requires the IE for GBR QoS flows and has the NG-RAN node ignore it
+// otherwise, and clause 8.2.3.4 has the node fail a GBR flow that arrives without it. So:
+//   - a standardized non-GBR 5QI gets no IE, whatever rates are configured;
+//   - a standardized GBR or delay-critical GBR 5QI always gets the IE, with a zero guarantee in
+//     any direction that configures none, so the radio admits the flow rather than failing it;
+//   - a 5QI whose resource type is not standardized gets the IE only when a guaranteed rate is
+//     configured, as BuildGBR does for the user plane.
+//
+// A missing maximum rate falls back to the session AMBR, as CreatePccRuleQer does for the user
+// plane, and an unconfigured guaranteed direction stays zero. An unusable rate, or a guaranteed
+// rate above its maximum, is an error rather than a silently omitted IE: omitting it would still
+// send the flow, without the admission parameters a GBR flow needs.
+func buildGBRQosInformation(fiveQI int32, qosFlow *models.QosData, sessRule *models.SessionRule) (*ngapType.GBRQosInformation, error) {
+	resourceType, standardized := qos.StandardizedResourceType(fiveQI)
+	if standardized && !qos.IsGBRResourceType(resourceType) {
+		return nil, nil
+	}
+	standardizedGBR := standardized && qos.IsGBRResourceType(resourceType)
+
+	// Trimmed as they are read, as BuildGBR and CreatePccRuleQer read them for the user plane, so a
+	// value that is only whitespace counts as unconfigured rather than failing to parse.
+	var gbrDl, gbrUl, maxbrDl, maxbrUl string
+	if qosFlow != nil {
+		gbrDl, gbrUl = strings.TrimSpace(qosFlow.GetGbrDl()), strings.TrimSpace(qosFlow.GetGbrUl())
+		maxbrDl, maxbrUl = strings.TrimSpace(qosFlow.GetMaxbrDl()), strings.TrimSpace(qosFlow.GetMaxbrUl())
+	}
+	if gbrDl == "" && gbrUl == "" && !standardizedGBR {
+		return nil, nil
+	}
+
+	if sessRule != nil && sessRule.AuthSessAmbr != nil {
+		if maxbrDl == "" {
+			maxbrDl = sessRule.AuthSessAmbr.Downlink
+		}
+		if maxbrUl == "" {
+			maxbrUl = sessRule.AuthSessAmbr.Uplink
+		}
+	}
+
+	var err error
+	toBitRate := func(name, rate string) ngapType.BitRate {
+		if rate == "" || err != nil {
+			return ngapType.BitRate{}
+		}
+		bps, parseErr := StringToBitRate(rate)
+		if parseErr != nil {
+			err = fmt.Errorf("%s: %w", name, parseErr)
+			return ngapType.BitRate{}
+		}
+		if bps > maxNgapBitRate {
+			err = fmt.Errorf("%s %q exceeds the NGAP maximum of %d bps", name, rate, uint64(maxNgapBitRate))
+			return ngapType.BitRate{}
+		}
+		return ngapType.BitRate{Value: int64(bps)}
+	}
+	gbr := &ngapType.GBRQosInformation{
+		MaximumFlowBitRateDL:    toBitRate("maximum DL flow bit rate", maxbrDl),
+		MaximumFlowBitRateUL:    toBitRate("maximum UL flow bit rate", maxbrUl),
+		GuaranteedFlowBitRateDL: toBitRate("guaranteed DL flow bit rate", gbrDl),
+		GuaranteedFlowBitRateUL: toBitRate("guaranteed UL flow bit rate", gbrUl),
+	}
+	if err != nil {
+		return nil, err
+	}
+	if gbr.MaximumFlowBitRateDL.Value < gbr.GuaranteedFlowBitRateDL.Value {
+		return nil, fmt.Errorf("guaranteed DL flow bit rate %d bps exceeds the maximum %d bps",
+			gbr.GuaranteedFlowBitRateDL.Value, gbr.MaximumFlowBitRateDL.Value)
+	}
+	if gbr.MaximumFlowBitRateUL.Value < gbr.GuaranteedFlowBitRateUL.Value {
+		return nil, fmt.Errorf("guaranteed UL flow bit rate %d bps exceeds the maximum %d bps",
+			gbr.GuaranteedFlowBitRateUL.Value, gbr.MaximumFlowBitRateUL.Value)
+	}
+	return gbr, nil
+}
+
 func buildAllocationAndRetentionPriority(qosFlow *models.QosData, sessRule *models.SessionRule) ngapType.AllocationAndRetentionPriority {
 	priorityLevel := int64(8)
 	preemptCap := ngapType.PreEmptionCapabilityPresentMayTriggerPreEmption
@@ -193,6 +274,12 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 		var qosFlowsList []ngapType.QosFlowSetupRequestItem
 		for _, qosFlow := range qosAddFlows {
 			allocationAndRetentionPriority := buildAllocationAndRetentionPriority(qosFlow, sessRule)
+			// TS 38.413 clause 8.2.1.4: a GBR flow set up without its GBR QoS Flow Information
+			// is failed by the radio.
+			gbrInfo, err := buildGBRQosInformation(qosFlow.GetVar5qi(), qosFlow, sessRule)
+			if err != nil {
+				return nil, fmt.Errorf("QoS flow %q: invalid GBR QoS parameters: %w", qosFlow.GetQosId(), err)
+			}
 
 			qosFlowItem := ngapType.QosFlowSetupRequestItem{
 				QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qos.GetQosFlowIdFromQosId(qosFlow.GetQosId()))},
@@ -206,6 +293,7 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 						},
 					},
 					AllocationAndRetentionPriority: allocationAndRetentionPriority,
+					GBRQosInformation:              gbrInfo,
 				},
 			}
 			qosFlowsList = append(qosFlowsList, qosFlowItem)
@@ -419,6 +507,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	// Default QoS params
 	var qfi int32
 	var qi int32
+	var defaultFlow *models.QosData
 	priority := int32(8)
 
 	// Prefer deriving QFI from existing SM context QoS data (QosId carries the QFI)
@@ -434,6 +523,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 			}
 
 			qfi = int32(defaultID)
+			defaultFlow = qd
 			break
 		}
 	}
@@ -480,6 +570,9 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 					}
 				}
 				qi = qos.GetVar5qi()
+				// The decision's 5QI is the one sent for the default flow, so its rates are the
+				// ones that describe that flow, not the committed rates the SM context still holds.
+				defaultFlow = qos
 				break
 			}
 		}
@@ -633,6 +726,11 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 
 					continue
 				}
+				gbrInfo, err := buildGBRQosInformation(qosFlow.GetVar5qi(), qosFlow, sessRule)
+				if err != nil {
+					ctx.SubPduSessLog.Errorf("QoS flow %d has invalid GBR QoS parameters: %v", flowID, err)
+					return nil, fmt.Errorf("QoS flow %d: invalid GBR QoS parameters: %w", flowID, err)
+				}
 				modifyFlows = append(modifyFlows, ngapType.QosFlowAddOrModifyRequestItem{
 					QosFlowIdentifier: ngapType.QosFlowIdentifier{
 						Value: int64(flowID),
@@ -645,6 +743,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 							},
 						},
 						AllocationAndRetentionPriority: buildAllocationAndRetentionPriority(qosFlow, sessRule),
+						GBRQosInformation:              gbrInfo,
 					},
 				})
 			}
@@ -673,6 +772,11 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 
 	if len(modifyFlows) == 0 && !deleteOnly {
 		ctx.SubPduSessLog.Infof("modification names no QoS flows; asking the radio about the default flow %d", qfi)
+		gbrInfo, err := buildGBRQosInformation(qi, defaultFlow, sessRule)
+		if err != nil {
+			ctx.SubPduSessLog.Errorf("default QoS flow %d has invalid GBR QoS parameters: %v", qfi, err)
+			return nil, fmt.Errorf("default QoS flow %d: invalid GBR QoS parameters: %w", qfi, err)
+		}
 		modifyFlows = []ngapType.QosFlowAddOrModifyRequestItem{{
 			QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qfi)},
 			QosFlowLevelQosParameters: &ngapType.QosFlowLevelQosParameters{
@@ -687,6 +791,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 					PreEmptionCapability:    ngapType.PreEmptionCapability{Value: arpPreemptCap},
 					PreEmptionVulnerability: ngapType.PreEmptionVulnerability{Value: arpPreemptVul},
 				},
+				GBRQosInformation: gbrInfo,
 			},
 		}}
 	}
@@ -730,48 +835,13 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 }
 
-// This function is needed because QoS parameters in 3GPP specifications (e.g., GBR, MBR)
-// are often provisioned or configured as strings with units (kbps/mbps),
-// but internally the SMF/UPF and PFCP signaling require numeric values in bps.
-//
-// Supported units:
-//   - "bps"  → bits per second (multiplied by 1)
-//   - "kbps" → kilobits per second (multiplied by 1,000)
-//   - "mbps" → megabits per second (multiplied by 1,000,000)
-//   - "gbps" → gigabits per second (multiplied by 1,000,000,000)
-//   - "tbps" → terabits per second (multiplied by 1,000,000,000,000)
+// StringToBitRate converts a provisioned QoS rate such as "1.5 Mbps", "128Kbps" or " 2 mbps " to
+// bps. It canonicalizes the spelling with util.NormalizeBitRate and parses with util.ParseBitRate,
+// the same pair the user plane's rates go through (BuildGBR, CreatePccRuleQer), so the gNB and
+// the UPF are given the same rate for the same string. Units: bps, Kbps, Mbps, Gbps, Tbps, in any
+// case.
 func StringToBitRate(s string) (uint64, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-
-	mult := float64(0)
-	switch {
-	case strings.HasSuffix(s, "tbps"):
-		mult = 1e12
-		s = strings.TrimSuffix(s, "tbps")
-	case strings.HasSuffix(s, "gbps"):
-		mult = 1e9
-		s = strings.TrimSuffix(s, "gbps")
-	case strings.HasSuffix(s, "mbps"):
-		mult = 1e6
-		s = strings.TrimSuffix(s, "mbps")
-	case strings.HasSuffix(s, "kbps"):
-		mult = 1e3
-		s = strings.TrimSuffix(s, "kbps")
-	case strings.HasSuffix(s, "bps"):
-		mult = 1
-		s = strings.TrimSuffix(s, "bps")
-	default:
-		return 0, fmt.Errorf("unsupported bitrate format: %q", s)
-	}
-
-	val, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return 0, err
-	}
-	if val < 0 {
-		return 0, fmt.Errorf("negative bitrate: %q", strings.TrimSpace(s))
-	}
-	return uint64(val*mult + 0.5), nil
+	return util.ParseBitRate(util.NormalizeBitRate(s))
 }
 
 func BuildPDUSessionResourceReleaseCommandTransfer(ctx *SMContext) (buf []byte, err error) {

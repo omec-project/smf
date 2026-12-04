@@ -5,6 +5,7 @@
 package fsm
 
 import (
+	"errors"
 	"fmt"
 
 	smf_context "github.com/omec-project/smf/context"
@@ -152,6 +153,13 @@ func HandleStateN1N2TransferPendingEventN1N2Transfer(event SmEvent, eventData *S
 	smCtxt := txn.Ctxt.(*smf_context.SMContext)
 
 	if err := producer.SendPduSessN1N2Transfer(smCtxt, true); err != nil {
+		if errors.Is(err, producer.ErrEstablishmentNotBuilt) {
+			// Nothing was sent, and the user plane already holds the session. Reject it and roll
+			// it back as a failed create is, rather than leave it parked here with rules installed
+			// that no UE or radio will use.
+			smCtxt.SubFsmLog.Errorf("rejecting the establishment: %v", err)
+			return rejectFailedEstablishment(smCtxt)
+		}
 		smCtxt.SubFsmLog.Errorf("N1N2 transfer failure error, %v ", err.Error())
 		return smf_context.SmStateN1N2TransferPending, fmt.Errorf("N1N2 Transfer failure error, %v ", err.Error())
 	}
@@ -162,6 +170,13 @@ func HandleStatePfcpCreatePendingEventPfcpSessCreateFailure(event SmEvent, event
 	txn := eventData.Txn.(*transaction.Transaction)
 	smCtxt := txn.Ctxt.(*smf_context.SMContext)
 
+	return rejectFailedEstablishment(smCtxt)
+}
+
+// rejectFailedEstablishment ends an establishment that cannot complete: it sends the UE a PDU
+// Session Establishment Reject, commits the pending policy as failed, releases whatever the user
+// plane holds and removes the context.
+func rejectFailedEstablishment(smCtxt *smf_context.SMContext) (smf_context.SMContextState, error) {
 	// The create never finished establishing, so remove the context instead of leaving it parked in
 	// SmStatePfcpCreatePending or SmStateN1N2TransferPending forever with no terminal Kafka event.
 	// Deferred so the removal runs whether the N1N2 transfer failure notification to the AMF succeeds
