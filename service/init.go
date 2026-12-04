@@ -424,7 +424,7 @@ func liConfig(li *factory.Li, blockErr error) lawfulintercept.Config {
 	return lawfulintercept.Config{
 		BlockError: blockErr,
 		X1Listen:   li.X1Listen, MDF2: li.MDF2, NEID: li.NEID,
-		Cert: li.Cert, Key: li.Key, CACert: li.CACert,
+		Cert: li.Cert, Key: li.Key, CACert: li.CACert, TLSMinVersion: li.TLSMinVersion,
 		MDF3: li.MDF3, UPFTriggers: triggers,
 		Destinations: dests,
 		AdmfURL:      li.AdmfURL, AdmfID: li.AdmfID, KeepaliveTimeout: li.KeepaliveTimeout,

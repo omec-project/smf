@@ -86,6 +86,9 @@ type Li struct {
 	Cert     string `yaml:"cert"`     // X0 LI PKI: this NE's certificate
 	Key      string `yaml:"key"`      // its private key
 	CACert   string `yaml:"caCert"`   // the LI CA trust anchor
+	// TLSMinVersion is the lowest TLS version X1, LI_T3 and X2 accept, in both roles: "1.3" (the
+	// default when unset) or "1.2", for a peer that cannot do TLS 1.3.
+	TLSMinVersion string `yaml:"tlsMinVersion"`
 
 	// MDF3 is the X3 destination this SMF, as CC Triggering Function, provisions at
 	// each UPF it triggers. The UPF is told where to deliver content over LI_T3 and

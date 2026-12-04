@@ -350,3 +350,21 @@ configuration:
 		}
 	})
 }
+
+// TestLiTLSMinVersionIsAKeyOfTheLiBlock: the strict decode refuses a key it does not model,
+// which stops interception, so tlsMinVersion has to be one it models and carries as written.
+// Whether the value is a TLS version is the interception subsystem's to judge, at start.
+func TestLiTLSMinVersionIsAKeyOfTheLiBlock(t *testing.T) {
+	block, err := strictLiBlock([]byte(`configuration:
+  li:
+    x1Listen: ":8443"
+    neId: smf-1
+    tlsMinVersion: "1.2"
+`))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got := block.TLSMinVersion; got != "1.2" {
+		t.Errorf("tlsMinVersion = %q, want \"1.2\"", got)
+	}
+}
