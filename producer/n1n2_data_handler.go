@@ -33,6 +33,11 @@ type pfcpAction struct {
 	// Started earlier, a slow PFCP deletion would use up the first interval before the Command had
 	// even left, and the first retransmission would follow it at once.
 	armT3592 bool
+	// handover marks the PFCP modification as a handover's (an Xn path switch, or an N2
+	// handover's preparation), which TS 33.128 clause 6.2.3.2.3 counts as a PDU session
+	// modification. The other modifications this path sends activate or deactivate the user plane
+	// or complete an establishment, and are not reported as one.
+	handover bool
 }
 
 type pfcpParam struct {
@@ -252,6 +257,9 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 						// its timer expires. State stays SmStateInit: there is nothing to clean up.
 						smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, rejecting PDU Session Release Request for a never-established session: SM context state[%v]",
 							smContext.SMContextState.String())
+						// Lawful Interception IRI-POI: a refused release, as on the mismatched
+						// identity below, reported with the cause the reject carries.
+						liReportReleaseReject(smContext, pduSessIDRelReq, smferrors.ErrorCause["InvalidPDUSessionIdentity"])
 						buildPDUSessionReleaseReject(smContext, response, pduSessIDRelReq, "InvalidPDUSessionIdentity")
 						break
 					}
@@ -295,6 +303,9 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 				}
 			} else {
 				smContext.SubPduSessLog.Errorf("Invalid PDU Session ID")
+				// Same cause key the reject is built from, so the record and the
+				// wire cannot disagree.
+				liReportReleaseReject(smContext, pduSessIDRelReq, smferrors.ErrorCause["InvalidPDUSessionIdentity"])
 				buildPDUSessionReleaseReject(smContext, response, pduSessIDRelReq, "InvalidPDUSessionIdentity")
 				// A session being released keeps its state: SmStateModify would have the update end
 				// with it marked active, though its release and T3592 go on.
@@ -413,6 +424,9 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			// SMLock is already held by HandlePDUSessionSMContextUpdate for the whole of this
 			// function, so nothing here may take it. Everything below is therefore one atomic
 			// section by construction rather than by locking.
+			// Read before StopT3591, which ends the modification: a Complete with none pending answers a
+			// Command whose procedure is over, and reports nothing.
+			modified := smContext.NwModificationPending
 			smContext.StopT3591()
 			realign := smContext.Realign
 			smContext.Realign = nil
@@ -446,6 +460,11 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 
 			if err := smContext.CommitSmPolicyDecisionLocked(true); err != nil {
 				smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, committing the modification failed: %v", err)
+			}
+			// Lawful Interception IRI-POI: the UE has completed a network-requested modification and
+			// the session is back to PDU SESSION ACTIVE (TS 33.128 clause 6.2.3.2.3).
+			if modified {
+				liReportModification(smContext)
 			}
 
 			// A radio that refused part of the modification needs the UE corrected first, and the
@@ -490,6 +509,8 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			}
 			cause := m.PDUSessionModificationCommandReject.GetCauseValue()
 			smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, N1 Msg PDU Session Modification Command Reject received, 5GSM cause %d", cause)
+			// Lawful Interception IRI-POI: the UE refused the modification (TS 33.128 clause 6.2.3.2.6).
+			liReportModificationCommandReject(smContext, cause)
 			smContext.StopT3591()
 			// The UE will not apply the parameters it was given. This is an abandonment with its
 			// own cause rather than a timeout, and it is reported on the same path as one, so that
@@ -543,7 +564,8 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			// canonicalRef entries and publishes the terminal Kafka event via its own
 			// ChangeState(SmStateRelease). RemoveSMContextLocked, not RemoveSMContext, since
 			// HandlePDUSessionSMContextUpdate already holds smContext.SMLock and it is not
-			// reentrant.
+			// reentrant. releaseSessionLocallyLocked has reported the release to Lawful Interception
+			// and withdrawn the session's triggers, before the user plane.
 			context.RemoveSMContextLocked(smContext)
 			// And the AMF is told that the SM context is released (TS 23.502 clause 4.3.4.2 step 11),
 			// which upCnxState DEACTIVATED in the answer does not say. Sent on its own goroutine.
@@ -875,6 +897,7 @@ func HandleUpdateHoState(txn *transaction.Transaction, response *models.UpdateSm
 		if len(pendingUPF) > 0 {
 			smContext.MergePendingUPF(pendingUPF)
 			pfcpAction.sendPfcpModify = true
+			pfcpAction.handover = true
 			smContext.ChangeState(context.SmStatePfcpModify)
 			smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, SMContextState Change State:", smContext.SMContextState.String())
 		}
@@ -1095,6 +1118,14 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			response.SetJsonData(jd)
 
 			smContext.PDUSessionRelease_DUE_TO_DUP_PDU_ID = false
+
+			// Lawful Interception IRI-POI: a duplicate PDU session identifier ends
+			// this session, so it owes the release record and the withdrawal of the
+			// triggers it held — a trigger left installed here keeps the CC-TF
+			// keeping its POI alive, which is what disables that POI's fail-safe.
+			// Before RemoveSMContextLocked, while the session can still be read. Silent
+			// no-op unless LI is configured.
+			reportAndUntask(smContext)
 			// RemoveSMContextLocked, not RemoveSMContext, since HandlePDUSessionSMContextUpdate
 			// already holds smContext.SMLock and it is not reentrant.
 			context.RemoveSMContextLocked(smContext)
@@ -1199,6 +1230,7 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 		pfcpParam.farList = append(pfcpParam.farList, farList...)
 
 		pfcpAction.sendPfcpModify = true
+		pfcpAction.handover = true
 		smContext.ChangeState(context.SmStatePfcpModify)
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, SMContextState Change State:", smContext.SMContextState.String())
 	case models.N2SMINFOTYPE_PATH_SWITCH_SETUP_FAIL:
@@ -1637,6 +1669,10 @@ func refuseUeRequestedModification(smContext *context.SMContext,
 	jsonData := response.GetJsonData()
 	jsonData.SetN1SmMsg(models.RefToBinaryData{ContentId: "PDUSessionModificationReject"})
 	response.SetJsonData(jsonData)
+
+	// Lawful Interception IRI-POI: the SMF refuses the UE's modification (TS 33.128 clause
+	// 6.2.3.2.6), naming the session the request named, with the cause the reject carries.
+	liReportModificationReject(smContext, pduSessionID, smferrors.ErrorCause[cause])
 
 	return nil
 }

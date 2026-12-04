@@ -195,3 +195,27 @@ func TestAnAssociatedUPFOutsideTheConfigurationIsStillHeartbeated(t *testing.T) 
 		t.Errorf("NHeartBeat = %d for a UPF that is not associated, want 0", idle.NHeartBeat)
 	}
 }
+
+// A user plane that has stopped answering is lost once, however many heartbeat intervals pass
+// before it answers again: Lawful Interception is told once. Told on every interval, it discarded
+// the triggers its keepalive had re-installed meanwhile, once a minute, at a POI whose X1 still
+// answered.
+func TestALostUserPlaneIsReportedToLIOnce(t *testing.T) {
+	configureForNativeDatapath(t)
+	var told int
+	prev := poiRestarted
+	poiRestarted = func(context.NodeID) { told++ }
+	t.Cleanup(func() { poiRestarted = prev })
+
+	upf := context.NewUPF(context.NewNodeID("127.0.0.1"), nil)
+	upf.UPFStatus = context.AssociatedSetUpSuccess
+	upf.Port = 1234
+
+	for range maxHeartbeatRetry + 5 {
+		heartbeatUpf(upf)
+	}
+
+	if told != 1 {
+		t.Errorf("LI was told of the loss %d times over %d intervals, want once", told, maxHeartbeatRetry+5)
+	}
+}
