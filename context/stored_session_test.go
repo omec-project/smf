@@ -594,6 +594,33 @@ func TestALoneStoredSessionIsRestored(t *testing.T) {
 	}
 }
 
+// Lawful Interception asks the pool, by local SEID, whether a session it knew of is still live. A
+// session restored from the datastore is in the pool but was never entered in the SEID index, and is
+// live all the same: answering that it is gone would have LI drop a modification it still owes.
+func TestTheInPoolSEIDLookupFindsARestoredSession(t *testing.T) {
+	db := withStore(t)
+	const seid = uint64(9506)
+	a := stored(t, db, "imsi-208930018809007", storedOpts{seid: seid})
+	t.Cleanup(func() { context.RemoveSMContext(a.Ref) })
+
+	restored := context.GetSMContext(a.Ref)
+	if restored == nil {
+		t.Fatalf("precondition: the stored session was not restored")
+	}
+	if context.SEIDHeldBy(seid) != nil {
+		t.Fatalf("precondition: the restore entered the session in the SEID index, so this test " +
+			"no longer covers a session found only through the pool")
+	}
+
+	if got := context.GetSMContextBySEIDInPool(seid); got != restored {
+		t.Errorf("the in-pool SEID lookup did not find a session restored from the datastore: got %p, want %p",
+			got, restored)
+	}
+	if got := context.GetSMContextBySEIDInPool(seid + 1); got != nil {
+		t.Errorf("the in-pool SEID lookup found a session for a SEID nothing holds")
+	}
+}
+
 // peers stands up the peers a release informs, recording what each was asked.
 type peers struct {
 	srv          *httptest.Server
@@ -1910,5 +1937,37 @@ func TestAPolicyUpdateNotificationForASupersededSessionIsAnsweredNotFound(t *tes
 	}
 	if _, ok := rsp.Body.(*models.ProblemDetails); !ok {
 		t.Errorf("the notification was answered with a %T body, want ProblemDetails", rsp.Body)
+	}
+}
+
+// A session the datastore serves back is announced to SessionRestored once, when a lookup puts it
+// in the pool: Lawful Interception applies the warrants it holds then, which no warrant's scan could
+// have done while the session was only stored. A later lookup finds it in the pool and announces
+// nothing; a read for a release does not announce at all.
+func TestARestoredSessionIsAnnouncedOnce(t *testing.T) {
+	db := withStore(t)
+	var announced []*context.SMContext
+	prev := context.SessionRestored
+	context.SessionRestored = func(sc *context.SMContext) { announced = append(announced, sc) }
+	t.Cleanup(func() { context.SessionRestored = prev })
+
+	a := stored(t, db, "imsi-208930018809031", storedOpts{seid: 9031})
+	t.Cleanup(func() { context.RemoveSMContext(a.Ref) })
+	got := context.GetSMContext(a.Ref)
+	if got == nil {
+		t.Fatal("the stored session was not restored")
+	}
+	context.GetSMContext(a.Ref)
+	if len(announced) != 1 || announced[0] != got {
+		t.Fatalf("the restored session was announced %d times, want once, as the pooled instance", len(announced))
+	}
+
+	b := stored(t, db, "imsi-208930018809032", storedOpts{seid: 9032})
+	t.Cleanup(func() { context.RemoveSMContext(b.Ref) })
+	if context.GetSMContextForRelease(b.Ref) == nil {
+		t.Fatal("the stored session was not read for its release")
+	}
+	if len(announced) != 1 {
+		t.Errorf("a session read back for its release was announced")
 	}
 }
