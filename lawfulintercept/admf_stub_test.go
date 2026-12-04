@@ -184,7 +184,7 @@ type admfStub struct {
 	release chan struct{}
 }
 
-func newADMFStub(t *testing.T) *admfStub {
+func newADMFStub(t *testing.T, adjust ...func(*tls.Config)) *admfStub {
 	t.Helper()
 
 	tr := liTrust(t)
@@ -227,6 +227,9 @@ func newADMFStub(t *testing.T) *admfStub {
 		ClientCAs:    tr.pool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS12,
+	}
+	for _, f := range adjust {
+		f(a.srv.TLS)
 	}
 	a.srv.StartTLS()
 	// Registered first so it runs last, once the server has finished every request.

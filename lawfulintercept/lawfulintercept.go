@@ -49,6 +49,9 @@ type Config struct {
 	Cert     string // X0-pre-provisioned LI PKI: this NE's certificate
 	Key      string //                            its private key
 	CACert   string //                            the LI CA trust anchor
+	// TLSMinVersion is the lowest TLS version X1, LI_T3 and X2 accept, as the operator wrote it
+	// (mtls.ParseVersion's spelling). Empty takes util's default, TLS 1.3.
+	TLSMinVersion string
 
 	// MDF3 is the X3 delivery destination this CC-TF provisions at each triggered
 	// CC-POI (TS 33.128 table 6.2.3-6: the trigger names destinations by DID, which
@@ -435,7 +438,12 @@ func Init(cfg Config) error {
 		return errNoADMFIdentifier
 	}
 
-	mat, err := mtls.Load(cfg.Cert, cfg.Key, cfg.CACert)
+	// The lowest TLS version, read before the credentials are loaded because it applies to every
+	// connection built from them. One this element cannot read is refused below, once there is a
+	// reporter to tell the ADMF; until then the credentials take util's default, which is the
+	// floor that report is sent on.
+	minVersion, versionErr := mtls.ParseVersion(cfg.TLSMinVersion)
+	mat, err := mtls.Load(cfg.Cert, cfg.Key, cfg.CACert, mtls.WithMinVersion(minVersion))
 	if err != nil {
 		return err
 	}
@@ -473,6 +481,15 @@ func Init(cfg Config) error {
 				"unpredictable port; interception has not been started")
 
 		return errNoX1Listen
+	}
+	// Interception does not start on a TLS floor this element cannot read, rather than run on one
+	// the operator did not choose.
+	if versionErr != nil {
+		reporter.NotifyAsync(x1.NEIssueInvalidConfig,
+			"the configured minimum TLS version is not one this element can use, so "+
+				"interception has not been started")
+
+		return fmt.Errorf("lawful interception: tlsMinVersion: %w", versionErr)
 	}
 	// The keepalive timers. Interception does not start on one this element cannot read —
 	// it would otherwise run a procedure other than the one agreed with the agency, and look
