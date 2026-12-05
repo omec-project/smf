@@ -1136,7 +1136,7 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 			smContext.ChangeState(smf_context.SmStatePfcpModify)
 
 			// Sending PFCP modification with flag set to DROP the packets.
-			err := sendModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, ANUPF.UPF.PFCPPort())
+			err := sendModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, nil, nil, ANUPF.UPF.PFCPPort())
 			if err != nil {
 				smContext.SubPduSessLog.Errorf("pfcp Session Modification Request failed: %v", err)
 

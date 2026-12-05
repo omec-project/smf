@@ -573,7 +573,8 @@ func TestNothingReprogramsASessionWhoseReleaseIsPending(t *testing.T) {
 	original := sendModificationRequest
 	t.Cleanup(func() { sendModificationRequest = original })
 	sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+		[]*smf_context.URR, uint16,
 	) error {
 		sends++
 		return errors.New("upf unreachable")
@@ -719,7 +720,8 @@ func TestAPagingFailureDoesNotReprogramASessionBeingReleased(t *testing.T) {
 	original := sendModificationRequest
 	t.Cleanup(func() { sendModificationRequest = original })
 	sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+		[]*smf_context.URR, uint16,
 	) error {
 		sends++
 		return nil

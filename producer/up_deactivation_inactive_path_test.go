@@ -23,8 +23,8 @@ func recordModifications(t *testing.T) *[][]*smf_context.FAR {
 
 	send := sendModificationRequest
 	sendModificationRequest = func(_ smf_context.NodeID, _ *smf_context.SMContext, _ []*smf_context.PDR,
-		fars []*smf_context.FAR, _ []*smf_context.BAR, _ []*smf_context.QER, _ []*smf_context.PDR,
-		_ []*smf_context.FAR, _ []*smf_context.QER, _ uint16,
+		fars []*smf_context.FAR, _ []*smf_context.BAR, _ []*smf_context.QER, _ []*smf_context.URR, _ []*smf_context.PDR,
+		_ []*smf_context.FAR, _ []*smf_context.QER, _ []*smf_context.URR, _ uint16,
 	) error {
 		sent = append(sent, fars)
 		return nil
