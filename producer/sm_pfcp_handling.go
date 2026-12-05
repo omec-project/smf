@@ -6,6 +6,7 @@
 package producer
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 // sendModificationRequest is the send SendPfcpSessionModifyReq makes, replaceable so a test can have
 // the request go out and then hand the caller the user plane's answer.
 var sendModificationRequest = pfcp_message.SendAwaitedPfcpSessionModificationRequest
+
+// errModificationRefused is the user plane refusing a modification. It applied none of it (TS 29.244
+// clause 6.3.3.3), unlike a modification that went unanswered, which it may have applied.
+var errModificationRefused = errors.New("the user plane refused the modification")
 
 func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpParam) error {
 	// Read before the send rather than dereferenced through it. A session being torn down while a
@@ -39,8 +44,8 @@ func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpP
 	ANUPF := defaultPath.FirstDPNode
 
 	if err := sendModificationRequest(ANUPF.UPF.NodeID, smContext,
-		pfcpParam.pdrList, pfcpParam.farList, pfcpParam.barList, pfcpParam.qerList,
-		pfcpParam.removePDR, pfcpParam.removeFAR, pfcpParam.removeQER, ANUPF.UPF.PFCPPort()); err != nil {
+		pfcpParam.pdrList, pfcpParam.farList, pfcpParam.barList, pfcpParam.qerList, pfcpParam.urrList,
+		pfcpParam.removePDR, pfcpParam.removeFAR, pfcpParam.removeQER, pfcpParam.removeURR, ANUPF.UPF.PFCPPort()); err != nil {
 		// Returning rather than waiting, whatever failed: the answer that ends the wait is put on
 		// the channel by dispatching the user plane's response, and every failure here is a
 		// failure to dispatch one. Waiting would wait for a response nobody will send.
@@ -57,7 +62,7 @@ func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpP
 
 	case smf_context.SessionUpdateFailed:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Update Failed")
-		fallthrough
+		return fmt.Errorf("pfcp modification failure: %w", errModificationRefused)
 	case smf_context.SessionUpdateTimeout:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification Timeout")
 

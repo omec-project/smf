@@ -74,7 +74,8 @@ func sessionTheUserPlaneAnswers(t *testing.T, verdict smf_context.PFCPSessionRes
 
 	send := sendModificationRequest
 	sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+		[]*smf_context.URR, uint16,
 	) error {
 		return nil
 	}
@@ -137,7 +138,8 @@ func TestAPolicyUpdateTheUserPlaneDidNotApplyLeavesTheSessionActive(t *testing.T
 			// (BuildPfcpParam resets the map first). An entry left behind is waited on by the next
 			// modification, which would then wait for an answer to this one.
 			sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-				[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+				[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+				[]*smf_context.URR, uint16,
 			) error {
 				smContext.PendingUPF["127.0.0.1"] = true
 				return nil

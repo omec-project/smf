@@ -15,6 +15,7 @@ type PolicyUpdate struct {
 	PccRuleUpdate  *PccRulesUpdate
 	QosFlowUpdate  *QosFlowsUpdate
 	TCUpdate       *TrafficControlUpdate
+	ChgDataUpdate  *ChargingDataUpdate
 	CondDataUpdate *CondDataUpdate
 
 	// relevant SM Policy Decision from PCF
@@ -112,7 +113,23 @@ func (u *PolicyUpdate) ChangesNothing() bool {
 		return false
 	}
 
+	if u.ChgDataUpdate.changes() {
+		return false
+	}
+
 	return true
+}
+
+// ChangesOnlyCharging reports whether the update changes the charging data in force and nothing
+// else. The UE and the radio carry no charging data, so such an update is for the user plane
+// alone.
+func (u *PolicyUpdate) ChangesOnlyCharging() bool {
+	if u == nil || !u.ChgDataUpdate.changes() {
+		return false
+	}
+	withoutCharging := *u
+	withoutCharging.ChgDataUpdate = nil
+	return withoutCharging.ChangesNothing()
 }
 
 func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *models.SmPolicyDecision) *PolicyUpdate {
@@ -135,6 +152,9 @@ func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *mode
 
 	// Traffic Control Data update
 	update.TCUpdate = GetTrafficControlUpdate(smPolicyDecision.GetTraffContDecs(), smCtxtPolData.SmCtxtTCData.TrafficControlData)
+
+	// Charging Data update
+	update.ChgDataUpdate = GetChargingDataUpdate(smPolicyDecision.GetChgDecs(), smCtxtPolData.SmCtxtChargingData.ChargingData)
 
 	// Condition Data update
 	update.CondDataUpdate = GetConditionDataUpdate(smPolicyDecision.GetConds(), smCtxtPolData.SmCtxtCondData.CondData)
@@ -181,6 +201,11 @@ func CommitSmPolicyDecision(smCtxtPolData *SmCtxtPolicyData, smPolicyUpdate *Pol
 	// Update Traffic Control data
 	if smPolicyUpdate.TCUpdate != nil {
 		CommitTrafficControlUpdate(smCtxtPolData, smPolicyUpdate.TCUpdate)
+	}
+
+	// Update Charging Data
+	if smPolicyUpdate.ChgDataUpdate != nil {
+		CommitChargingDataUpdate(smCtxtPolData, smPolicyUpdate.ChgDataUpdate)
 	}
 
 	// Update Condition Data

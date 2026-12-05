@@ -278,7 +278,7 @@ func TestBuildPfcpSessionEstablishmentRequest(t *testing.T) {
 	}
 	farList := []*context.FAR{}
 	qerList := []*context.QER{}
-	msg, err := message.BuildPfcpSessionEstablishmentRequest(43, cpNodeID, net.ParseIP(cpNodeID), 1, pdrList, farList, qerList)
+	msg, err := message.BuildPfcpSessionEstablishmentRequest(43, cpNodeID, net.ParseIP(cpNodeID), 1, pdrList, farList, qerList, nil)
 	if err != nil {
 		t.Fatalf("error building PFCP session establishment request: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestTheUplinkPdrsOfATunnelAskForOneFTEIDOnTheWire(t *testing.T) {
 		pdrList = append(pdrList, pdr)
 	}
 
-	msg, err := message.BuildPfcpSessionEstablishmentRequest(43, cpNodeID, net.ParseIP(cpNodeID), 1, pdrList, nil, nil)
+	msg, err := message.BuildPfcpSessionEstablishmentRequest(43, cpNodeID, net.ParseIP(cpNodeID), 1, pdrList, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("building the establishment request: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestBuildPfcpSessionModificationRequest(t *testing.T) {
 	}
 	qerList := []*context.QER{}
 
-	msg, err := message.BuildPfcpSessionModificationRequest(64, 1, 2, net.ParseIP("2.3.4.5"), pdrList, farList, qerList, nil, nil, nil)
+	msg, err := message.BuildPfcpSessionModificationRequest(64, 1, 2, net.ParseIP("2.3.4.5"), pdrList, farList, qerList, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("error building PFCP session modification request: %v", err)
 	}
@@ -491,7 +491,7 @@ func TestBuildPfcpSessionModificationRequestNoOuterHeader(t *testing.T) {
 	}
 	qerList := []*context.QER{}
 
-	msg, err := message.BuildPfcpSessionModificationRequest(64, 1, 2, net.ParseIP("2.3.4.5"), pdrList, farList, qerList, nil, nil, nil)
+	msg, err := message.BuildPfcpSessionModificationRequest(64, 1, 2, net.ParseIP("2.3.4.5"), pdrList, farList, qerList, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("error building PFCP session modification request: %v", err)
 	}

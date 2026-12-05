@@ -23,7 +23,7 @@ func TestAnEstablishedPdrIsNotCreatedAgain(t *testing.T) {
 	pdr := &context.PDR{PDRID: 1, Precedence: 255, FAR: far, QER: []*context.QER{qer}}
 
 	if _, err := message.BuildPfcpSessionEstablishmentRequest(1, cpNodeID, net.ParseIP(cpNodeID), 1,
-		[]*context.PDR{pdr}, []*context.FAR{far}, []*context.QER{qer}); err != nil {
+		[]*context.PDR{pdr}, []*context.FAR{far}, []*context.QER{qer}, nil); err != nil {
 		t.Fatalf("building the establishment: %v", err)
 	}
 	if pdr.State != context.RULE_CREATE {
@@ -31,7 +31,7 @@ func TestAnEstablishedPdrIsNotCreatedAgain(t *testing.T) {
 	}
 
 	msg, err := message.BuildPfcpSessionModificationRequest(2, 1, 2, net.ParseIP(cpNodeID),
-		[]*context.PDR{pdr}, []*context.FAR{far}, []*context.QER{qer}, nil, nil, nil)
+		[]*context.PDR{pdr}, []*context.FAR{far}, []*context.QER{qer}, nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("building the modification: %v", err)
 	}

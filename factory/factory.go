@@ -43,6 +43,14 @@ func InitConfigFactory(f string) error {
 
 	setT3591Defaults()
 
+	if err := SmfConfig.Configuration.validateCharging(); err != nil {
+		return err
+	}
+	if SmfConfig.Configuration.ChargingEnabled() && SmfConfig.Configuration.DefaultRatingGroup() == 0 {
+		logger.CfgLog.Infoln("charging is enabled with no charging.defaultRatingGroup: PCC rules without " +
+			"charging data, and sessions without PCC rules, are not charged")
+	}
+
 	webuiUri, err := nfconfig.ResolveWebuiUri(SmfConfig.Configuration.WebuiUri, logger.CfgLog)
 	if err != nil {
 		return err

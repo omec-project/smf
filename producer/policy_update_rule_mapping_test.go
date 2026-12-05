@@ -2202,7 +2202,7 @@ func TestAnUplinkUpdateNamesTheInstalledFTEID(t *testing.T) {
 		}
 
 		req, err := pfcp_message.BuildPfcpSessionModificationRequest(1, 1, 2, net.ParseIP("10.0.0.1"),
-			param.pdrList, param.farList, param.qerList, param.removePDR, param.removeFAR, param.removeQER)
+			param.pdrList, param.farList, param.qerList, param.urrList, param.removePDR, param.removeFAR, param.removeQER, param.removeURR)
 		if err != nil {
 			t.Fatalf("building the request: %v", err)
 		}
@@ -2321,7 +2321,7 @@ func TestAnAddedUplinkPDRNamesTheInstalledFTEID(t *testing.T) {
 	// On the wire, where the UPF reads it: no CHOOSE or CHOOSE ID, so it allocates nothing and has
 	// no Created PDR to answer with, which is why the modification response is not read for one.
 	req, err := pfcp_message.BuildPfcpSessionModificationRequest(1, 1, 2, net.ParseIP("10.0.0.1"),
-		param.pdrList, param.farList, param.qerList, param.removePDR, param.removeFAR, param.removeQER)
+		param.pdrList, param.farList, param.qerList, param.urrList, param.removePDR, param.removeFAR, param.removeQER, param.removeURR)
 	if err != nil {
 		t.Fatalf("building the request: %v", err)
 	}

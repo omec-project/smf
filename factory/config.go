@@ -11,6 +11,9 @@
 package factory
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -110,12 +113,66 @@ type Sbi struct {
 // Charging configures converged charging over Nchf_ConvergedCharging (TS 32.291). The CHF is
 // found through NRF discovery; there is no configured CHF endpoint.
 type Charging struct {
-	Enable bool `yaml:"enable"`
+	// URR sets the reporting triggers of the usage reporting rule the SMF provisions per rating
+	// group.
+	URR *ChargingURR `yaml:"urr,omitempty"`
+	// DefaultRatingGroup, when set, charges the traffic of a PCC rule that references no charging
+	// data, and of a session with no PCC rule, on this rating group. Unset, that traffic is not
+	// charged, as TS 29.512 Table 5.6.2.6-1 NOTE 7 has it for a rule without refChgData; setting it
+	// is a deliberate departure from that NOTE.
+	DefaultRatingGroup uint32 `yaml:"defaultRatingGroup,omitempty"`
+	Enable             bool   `yaml:"enable"`
+}
+
+// ChargingURR sets the reporting triggers of each rating group's usage reporting rule (TS 29.244
+// clause 5.2.2.2.1): the UPF reports a rating group's usage once it reaches the volume threshold,
+// and once it has had traffic for the time threshold. These are the locally configured data volume
+// and data time limits per rating group of TS 32.255 Table 5.2.1.4.1. A threshold left unset sets
+// no trigger; at least one must be set (see validateCharging).
+type ChargingURR struct {
+	VolumeThresholdBytes uint64 `yaml:"volumeThresholdBytes,omitempty"`
+	TimeThresholdSeconds uint32 `yaml:"timeThresholdSeconds,omitempty"`
 }
 
 // ChargingEnabled reports whether converged charging is configured on.
 func (c *Configuration) ChargingEnabled() bool {
 	return c != nil && c.Charging != nil && c.Charging.Enable
+}
+
+// DefaultRatingGroup is the rating group traffic that no charging data names is charged on, or 0
+// when none is configured: that traffic is then not charged.
+func (c *Configuration) DefaultRatingGroup() uint32 {
+	if c == nil || c.Charging == nil {
+		return 0
+	}
+	return c.Charging.DefaultRatingGroup
+}
+
+// validateCharging refuses a charging configuration that sets no reporting trigger. A URR must ask
+// for at least one (TS 29.244 clause 8.2.19), and an offline rating group has no other: no quota
+// is granted for it.
+func (c *Configuration) validateCharging() error {
+	if !c.ChargingEnabled() {
+		return nil
+	}
+	if volume, seconds := c.ChargingThresholds(); volume == 0 && seconds == 0 {
+		return errors.New("charging is enabled but sets neither charging.urr.volumeThresholdBytes nor " +
+			"charging.urr.timeThresholdSeconds: a usage reporting rule needs a reporting trigger")
+	}
+	if rg := c.Charging.DefaultRatingGroup; rg > math.MaxInt32 {
+		return fmt.Errorf("charging.defaultRatingGroup is %d; at most %d, the largest rating group the "+
+			"openapi models carry (int32)", rg, math.MaxInt32)
+	}
+	return nil
+}
+
+// ChargingThresholds are the configured volume threshold, in octets, and time threshold, in
+// seconds, of each rating group's usage reporting rule; zero sets none.
+func (c *Configuration) ChargingThresholds() (volume uint64, seconds uint32) {
+	if c == nil || c.Charging == nil || c.Charging.URR == nil {
+		return 0, 0
+	}
+	return c.Charging.URR.VolumeThresholdBytes, c.Charging.URR.TimeThresholdSeconds
 }
 
 type TLS struct {

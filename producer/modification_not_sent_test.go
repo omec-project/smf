@@ -40,7 +40,8 @@ func sessionWhoseModificationEnds(t *testing.T, outcome modificationOutcome) *sm
 
 	send := sendModificationRequest
 	sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+		[]*smf_context.URR, uint16,
 	) error {
 		return outcome.sendErr
 	}
