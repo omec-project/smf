@@ -48,6 +48,9 @@ func TestChargingDataIsCommittedWithTheDecision(t *testing.T) {
 	if _, ok := got["gone"]; ok {
 		t.Error("charging data the decision deleted is still committed")
 	}
+	if rg := DecidedChargingData(models.NewSmPolicyDecision(), committed, "c").GetRatingGroup(); rg != 11 {
+		t.Errorf("a later decision that leaves the entry out reads rating group %d, want the committed 11", rg)
+	}
 }
 
 // An update that changes only charging data, or only the charging data a rule refers to, is one for

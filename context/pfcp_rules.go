@@ -34,6 +34,10 @@ type PDR struct {
 	State      RuleState
 	PDRID      uint16
 	Precedence uint32
+	// URRCleared says the PDR's URR was taken off while the UP function may still apply it: its
+	// next Update PDR asks the UP function to stop applying URRs to it (TS 29.244 clause 5.6.3).
+	// A PDR that holds a URR sends that URR's ID instead, whatever the mark says.
+	URRCleared bool
 }
 
 type SDFFilter struct {
@@ -148,12 +152,23 @@ type QER struct {
 	QERID uint32
 }
 
-// Usage Report Rule
-type URR struct{}
+// URR is a Usage Reporting Rule (TS 29.244 Table 7.5.2.4-1). The SMF provisions one per rating
+// group of a charged session, on the session's anchor UPF, and every PDR there whose traffic is
+// charged on that rating group refers to it.
+type URR struct {
+	// VolumeThreshold, in octets, has the UPF report the usage once it reaches it; zero sets none.
+	VolumeThreshold uint64
+	// TimeThreshold, in seconds of traffic, has the UPF report the usage once it reaches it; zero
+	// sets none.
+	TimeThreshold uint32
+	RatingGroup   uint32
+	URRID         uint32
+	State         RuleState
+}
 
 func (pdr PDR) String() string {
-	return fmt.Sprintf("PDR: [PdrId:[%v], Precedence:[%v], PDI:[%v], OuterHeaderRem:[%v], Far:[%v], RuleState:[%v], QERS:[%v]]",
-		pdr.PDRID, pdr.Precedence, pdr.PDI, pdr.OuterHeaderRemoval, pdr.FAR, pdr.State, pdr.QER)
+	return fmt.Sprintf("PDR: [PdrId:[%v], Precedence:[%v], PDI:[%v], OuterHeaderRem:[%v], Far:[%v], RuleState:[%v], QERS:[%v], URR:[%v]]",
+		pdr.PDRID, pdr.Precedence, pdr.PDI, pdr.OuterHeaderRemoval, pdr.FAR, pdr.State, pdr.QER, pdr.URR)
 }
 
 func (pdi PDI) String() string {
@@ -185,4 +200,9 @@ func (qer QER) String() string {
 		qer.QERID, qer.QFI, qer.MBR.ULMBR, qer.MBR.DLMBR, qer.GateStatus.ULGate, qer.GateStatus.DLGate, qer.State)
 	// return fmt.Sprintf("\nQER:[Id:[%v], QFI:[%v], MBR:[UL:[%v], DL:[%v]], GBR:[UL:[%v], DL:[%v]], Gate:[UL:[%v], DL:[%v]], RuleState:[%v]] ",
 	//	qer.QERID, qer.QFI, qer.MBR.ULMBR, qer.MBR.DLMBR, qer.GBR.ULGBR, qer.GBR.DLGBR, qer.GateStatus.ULGate, qer.GateStatus.DLGate, qer.State)
+}
+
+func (urr URR) String() string {
+	return fmt.Sprintf("URR: [Id:[%v], RatingGroup:[%v], VolumeThreshold:[%v], TimeThreshold:[%v], RuleState:[%v]]",
+		urr.URRID, urr.RatingGroup, urr.VolumeThreshold, urr.TimeThreshold, urr.State)
 }

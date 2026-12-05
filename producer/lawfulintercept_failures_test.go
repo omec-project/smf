@@ -141,7 +141,8 @@ func TestAFailedPolicyUpdateIsNotReportedAsAFailedModification(t *testing.T) {
 			calls := captureLIFailures(t)
 			smContext := sessionTheUserPlaneAnswers(t, verdict)
 			sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-				[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+				[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR,
+				[]*smf_context.QER, []*smf_context.URR, uint16,
 			) error {
 				smContext.PendingUPF["127.0.0.1"] = true
 				return nil

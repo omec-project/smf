@@ -183,8 +183,8 @@ func (u *PolicyUpdate) ChangesNothing() bool {
 }
 
 // ChangesOnlyCharging reports whether the update changes the charging data in force, or the
-// charging data established rules refer to, and nothing else. Neither the UE, the radio nor the user
-// plane carries charging data, so such an update is recorded without a modification.
+// charging data established rules refer to, and nothing else. The UE and the radio carry no charging
+// data; the user plane's URRs follow it only when a rule's rating group changes.
 func (u *PolicyUpdate) ChangesOnlyCharging() bool {
 	if u == nil {
 		return false

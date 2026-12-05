@@ -13,6 +13,7 @@ import (
 
 	"github.com/omec-project/nas/v2/nasType"
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/util"
@@ -150,6 +151,9 @@ func (node *DataPathNode) ActivateUpLinkTunnel(smContext *SMContext) error {
 				} else if err != nil {
 					logger.PduSessLog.Warnf("skip PCC-rule QER for rule %s: %v", name, err)
 				}
+				if err = smContext.AttachChargingURR(node, pdr, smContext.RatingGroupOfRule(rule)); err != nil {
+					logger.PduSessLog.Warnf("PCC rule %s on the uplink is not metered: %v", name, err)
+				}
 				// Set PDR in Tunnel
 				node.UpLinkTunnel.PDR[name] = pdr
 			} else {
@@ -166,6 +170,9 @@ func (node *DataPathNode) ActivateUpLinkTunnel(smContext *SMContext) error {
 			logger.CtxLog.Errorln("allocate PDR error:", err)
 			return fmt.Errorf("add PDR failed: %s", err)
 		} else {
+			if err = smContext.AttachChargingURR(node, pdr, factory.SmfConfig.Configuration.DefaultRatingGroup()); err != nil {
+				logger.PduSessLog.Warnf("the default PDR on the uplink is not metered: %v", err)
+			}
 			node.UpLinkTunnel.PDR["default"] = pdr
 		}
 	}
@@ -218,6 +225,9 @@ func (node *DataPathNode) ActivateDownLinkTunnel(smContext *SMContext) error {
 				} else if err != nil {
 					logger.PduSessLog.Warnf("skip PCC-rule QER for rule %s: %v", name, err)
 				}
+				if err = smContext.AttachChargingURR(node, pdr, smContext.RatingGroupOfRule(rule)); err != nil {
+					logger.PduSessLog.Warnf("PCC rule %s on the downlink is not metered: %v", name, err)
+				}
 				// Set PDR in Tunnel
 				node.DownLinkTunnel.PDR[name] = pdr
 			} else {
@@ -234,6 +244,9 @@ func (node *DataPathNode) ActivateDownLinkTunnel(smContext *SMContext) error {
 			logger.CtxLog.Errorln("allocate PDR Error:", err)
 			return fmt.Errorf("add PDR failed: %s", err)
 		} else {
+			if err = smContext.AttachChargingURR(node, pdr, factory.SmfConfig.Configuration.DefaultRatingGroup()); err != nil {
+				logger.PduSessLog.Warnf("the default PDR on the downlink is not metered: %v", err)
+			}
 			node.DownLinkTunnel.PDR["default"] = pdr
 		}
 	}
@@ -292,6 +305,11 @@ func (node *DataPathNode) DeactivateUpLinkTunnel(smContext *SMContext) {
 					}
 				}
 			}
+			if pdr.URR != nil {
+				if err = node.UPF.RemoveURR(pdr.URR); err != nil {
+					logger.CtxLog.Warnln("deactivated tunnel", err)
+				}
+			}
 		}
 	}
 	// The uplink's own tunnel. Resetting the downlink from here emptied its PDR map before
@@ -344,6 +362,11 @@ func (node *DataPathNode) DeactivateDownLinkTunnel(smContext *SMContext) {
 							logger.CtxLog.Warnln("deactivated UpLinkTunnel", err)
 						}
 					}
+				}
+			}
+			if pdr.URR != nil {
+				if err = node.UPF.RemoveURR(pdr.URR); err != nil {
+					logger.CtxLog.Warnln("deactivated tunnel", err)
 				}
 			}
 		}

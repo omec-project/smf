@@ -66,11 +66,11 @@ type UPF struct {
 	N9Interfaces       []UPFInterfaceInfo
 	UPFunctionFeatures *UPFunctionFeatures
 
-	pdrPool sync.Map
-	farPool sync.Map
-	barPool sync.Map
-	qerPool sync.Map
-	// urrPool        sync.Map
+	pdrPool        sync.Map
+	farPool        sync.Map
+	barPool        sync.Map
+	qerPool        sync.Map
+	urrPool        sync.Map
 	pdrIDGenerator *idgenerator.IDGenerator
 	farIDGenerator *idgenerator.IDGenerator
 	barIDGenerator *idgenerator.IDGenerator
@@ -663,6 +663,43 @@ func (upf *UPF) AddQER() (*QER, error) {
 	}
 
 	return qer, nil
+}
+
+// AddURR allocates a URR from this UPF's pool for rating group ratingGroup.
+func (upf *UPF) AddURR(ratingGroup uint32) (*URR, error) {
+	if upf.UPFStatus != AssociatedSetUpSuccess {
+		return nil, fmt.Errorf("this upf do not associate with smf")
+	}
+
+	id, err := upf.urrIDGenerator.Allocate()
+	if err != nil {
+		return nil, fmt.Errorf("allocate a URR ID: %w", err)
+	}
+
+	urr := &URR{URRID: uint32(id), RatingGroup: ratingGroup}
+	upf.urrPool.Store(urr.URRID, urr)
+
+	return urr, nil
+}
+
+// RemoveURR returns urr's ID to this UPF's pool. A URR is shared by the PDRs of its rating group,
+// so each of them may hand it back: the ID is freed only while the pool holds this URR under it,
+// once, and never once the ID has gone to another URR.
+func (upf *UPF) RemoveURR(urr *URR) error {
+	if upf.UPFStatus != AssociatedSetUpSuccess {
+		return fmt.Errorf("this upf not associate with smf")
+	}
+
+	if upf.urrPool.CompareAndDelete(urr.URRID, urr) {
+		upf.urrIDGenerator.FreeID(int64(urr.URRID))
+	}
+	return nil
+}
+
+// HoldsURR reports whether the URR with this identifier is still allocated from this UPF's pool.
+func (upf *UPF) HoldsURR(urrID uint32) bool {
+	_, ok := upf.urrPool.Load(urrID)
+	return ok
 }
 
 // *** add unit test ***//
