@@ -748,6 +748,29 @@ func ueIpAddressIE(smContext *SMContext, upf *UPF) UEIPAddress {
 	return UEIPAddress{V4: true, Ipv4Address: smContext.PDUAddress.Ip.To4()}
 }
 
+// UEAddressChosenByUPF reports whether the session's user plane asks a UPF to choose the UE's
+// address (CHV4): the address the SMF allocated is then provisional, replaced by the UPF's in the
+// PFCP establishment response and returned to the pool.
+func (smContext *SMContext) UEAddressChosenByUPF() bool {
+	if smContext.Tunnel == nil {
+		return false
+	}
+	for _, dataPath := range smContext.Tunnel.DataPathPool {
+		// A path that is not activated is not established on its UPFs, as SendPFCPRules leaves it
+		// out, so no UPF of it answers with an address: a preconfigured ULCL session activates its
+		// default path alone at establishment.
+		if !dataPath.Activated {
+			continue
+		}
+		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			if node.UPF != nil && ueIpAddressIE(smContext, node.UPF).CHV4 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ActivateUpLinkPdr
 func (dpNode *DataPathNode) ActivateUpLinkPdr(smContext *SMContext, defQER *QER, defPrecedence uint32) error {
 	ueIpAddr := ueIpAddressIE(smContext, dpNode.UPF)

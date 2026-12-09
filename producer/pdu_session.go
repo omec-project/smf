@@ -486,6 +486,11 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 		return fmt.Errorf("InsufficientResourceSliceDnn")
 	}
 
+	// With the policy known, and so each rating group and its charging method; and with the user
+	// plane chosen, and so whether a UPF chooses the UE's address. A session refused for want of a
+	// user plane creates no charging data resource. The create runs beside the establishment.
+	startCharging(smContext)
+
 	// AMF Selection for SMF -> AMF communication
 	if problemDetails, err := consumer.SendNFDiscoveryServingAMF(smContext); err != nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextCreate, send NF Discovery Serving AMF Error[%v]", err)

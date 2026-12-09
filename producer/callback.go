@@ -1084,6 +1084,9 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 
 	smContext.ChangeState(smfContext.SmStatePfcpModify)
 	smContext.RuleExchangeOut = true
+	// Before the send: the response's usage is counted before this is woken, and an update it starts
+	// would otherwise still ask units for the rating groups the modification ends.
+	reportRemovedRatingGroups(smContext, pfcpParam.removeURR)
 	smContext.SMLock.Unlock()
 
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
@@ -1092,6 +1095,8 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		smContext.RuleExchangeOut = false
 		undoRequalified(pfcpParam)
 		takeBackUnapplied(smContext, pfcpParam, err)
+		// The charging session follows the policy that stays in force: the decision is discarded below.
+		takeBackRemovedRatingGroups(smContext, pfcpParam.removeURR)
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
 		smContext.NwModificationPending = false
