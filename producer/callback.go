@@ -1087,6 +1087,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	// allocated, as releasing the session leaves them (DeactivateUpLinkTunnel). One this start added
 	// to it since is left allocated too: a few identifiers lost, against taking a live session's.
 	forgetRemovedRules(smContext, pfcpParam, !smContext.RestoredFromStore())
+	reportRemovedRatingGroups(smContext, pfcpParam.removeURR)
 	if update.ChangesOnlyCharging() {
 		// Nothing to tell the UE or the radio: neither carries charging data, and a Modification
 		// Command with nothing in it is one the UE discards unanswered. The update is in force once

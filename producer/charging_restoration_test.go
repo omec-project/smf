@@ -25,7 +25,7 @@ func TestARestoredSessionRecreatesItsURR(t *testing.T) {
 	upf.Port = upfPort
 	upf.RecoveryTimeStamp = context.RecoveryTimeStamp{RecoveryTimeStamp: time.Now()}
 	upf.N3Interfaces = []context.UPFInterfaceInfo{{
-		NetworkInstance:       "internet",
+		NetworkInstance:       testDnn,
 		IPv4EndPointAddresses: []net.IP{net.ParseIP("192.168.252.3")},
 	}}
 

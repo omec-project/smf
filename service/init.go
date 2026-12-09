@@ -40,6 +40,7 @@ import (
 	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/pfcp/upf"
 	"github.com/omec-project/smf/polling"
+	"github.com/omec-project/smf/producer"
 	"github.com/omec-project/util/http2_util"
 	utilLogger "github.com/omec-project/util/logger"
 	"github.com/urfave/cli/v3"
@@ -162,6 +163,7 @@ func (smf *SMF) Start() {
 
 	if factory.SmfConfig.Configuration.ChargingEnabled() {
 		smfCtxt.CHF = charging.NewCHF(consumer.DiscoverCHF)
+		smfContext.UsageSink = producer.ReportUsage
 		logger.InitLog.Infoln("converged charging enabled; the CHF is found through NRF discovery")
 	}
 

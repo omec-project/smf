@@ -4,6 +4,7 @@
 package context
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -92,4 +93,108 @@ func (node *DataPathNode) ChargingURRs() map[uint32]*URR {
 		}
 	}
 	return urrs
+}
+
+// ChargingMethods is the charging method of each rating group of the session once the pending
+// decision is applied, true for online: an explicit online flag decides; with online unset and
+// offline set, the method is offline; with both unset, the SMF's configured default applies
+// (TS 29.512 Table 5.6.2.11-1 NOTE 1). Rules sharing a rating group that disagree make it online:
+// quota management then covers all of its traffic, where offline would leave the online rule's
+// traffic unchecked. A session established with no PCC rule has the default rating group, if one
+// is configured, on the default method, and keeps it for its default PDRs once rules are added;
+// traffic that is not charged has none.
+func (smContext *SMContext) ChargingMethods() map[uint32]bool {
+	var decision *models.SmPolicyDecision
+	if len(smContext.SmPolicyUpdates) > 0 {
+		decision = smContext.SmPolicyUpdates[0].SmPolicyDecision
+	}
+	return smContext.chargingMethods(decision)
+}
+
+// chargingMethods is ChargingMethods with decision applied to the committed policy; nil reads the
+// committed policy alone.
+func (smContext *SMContext) chargingMethods(decision *models.SmPolicyDecision) map[uint32]bool {
+	defaultOnline := factory.SmfConfig.Configuration.ChargingOnlineByDefault()
+
+	names := make(map[string]bool)
+	for name := range decision.GetPccRules() {
+		names[name] = true
+	}
+	for name := range smContext.SmPolicyData.SmCtxtPccRules.PccRules {
+		names[name] = true
+	}
+
+	methods := make(map[uint32]bool)
+	for name := range names {
+		rule := qos.DecidedPccRule(decision, &smContext.SmPolicyData, name)
+		if rule == nil {
+			continue
+		}
+		online := defaultOnline
+		if refs := rule.GetRefChgData(); len(refs) > 0 {
+			chg := qos.DecidedChargingData(decision, &smContext.SmPolicyData, refs[0])
+			if flag, ok := chg.GetOnlineOk(); ok {
+				online = *flag
+			} else if flag, ok := chg.GetOfflineOk(); ok && *flag {
+				online = false
+			}
+		}
+		if ratingGroup := smContext.RatingGroupOfRule(rule); ratingGroup != 0 {
+			methods[ratingGroup] = methods[ratingGroup] || online
+		}
+	}
+	if len(names) == 0 {
+		if ratingGroup := factory.SmfConfig.Configuration.DefaultRatingGroup(); ratingGroup != 0 {
+			methods[ratingGroup] = defaultOnline
+		}
+	}
+	// The default PDRs of a session established with no PCC rule stay when rules are added, and go
+	// on metering its other traffic.
+	for _, ratingGroup := range smContext.defaultPDRRatingGroups() {
+		methods[ratingGroup] = methods[ratingGroup] || defaultOnline
+	}
+	return methods
+}
+
+// defaultPDRRatingGroups are the rating groups of the URRs the session's default PDRs refer to:
+// those its tunnels were given when it was established with no PCC rule.
+func (smContext *SMContext) defaultPDRRatingGroups() []uint32 {
+	if smContext.Tunnel == nil {
+		return nil
+	}
+	var ratingGroups []uint32
+	for _, dataPath := range smContext.Tunnel.DataPathPool {
+		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			for _, tunnel := range []*GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+				if tunnel == nil {
+					continue
+				}
+				if pdr := tunnel.PDR["default"]; pdr != nil && pdr.URR != nil {
+					ratingGroups = append(ratingGroups, pdr.URR.RatingGroup)
+				}
+			}
+		}
+	}
+	return ratingGroups
+}
+
+// releaseCharging releases the session's charging data resource, once: every path that ends a PDU
+// session -- UE or network release, a failed establishment's rollback, restoration -- removes its
+// context. The release and rollback paths do so after the PFCP session's deletion, whose final usage
+// has been counted by then. A replaced session (its UE establishing the same PDU session ID again)
+// is removed before its PFCP deletion, which is not waited for: the usage since its last report is
+// not counted. Released in the background: the CHF is not waited for under SMLock. Usage the SMF has
+// counted reaches the session first: the release waits for a delivery in progress (AcceptUsage).
+func (smContext *SMContext) releaseCharging() {
+	if session := smContext.ChargingSession.Load(); session != nil {
+		smContext.awaitUsageDelivery()
+		go session.Release(context.Background())
+	}
+}
+
+// awaitUsageDelivery returns once no usage is being counted and delivered: AcceptUsage holds the
+// usage lock until the sink has the reports.
+func (smContext *SMContext) awaitUsageDelivery() {
+	smContext.usageLock.Lock()
+	defer smContext.usageLock.Unlock()
 }

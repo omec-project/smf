@@ -377,6 +377,10 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 		smContext.SmPolicyUpdates = append(smContext.SmPolicyUpdates, policyUpdates)
 	}
 
+	// With the policy known, and so each rating group and its charging method, and before the user
+	// plane is programmed.
+	startCharging(smContext)
+
 	// dataPath selection
 	smContext.Tunnel = smf_context.NewUPTunnel()
 	var defaultPath *smf_context.DataPath
