@@ -10,10 +10,12 @@ import (
 
 // A usage reporting rule must ask for at least one reporting trigger (TS 29.244 clause 8.2.19), and
 // with charging on the SMF provisions one for every rating group, offline ones included, which no
-// quota covers. A charging configuration that sets no threshold would have every one refused.
+// quota covers. A charging configuration that sets no threshold would have every one refused. The
+// UPF adapter's datapath handles no URRs, and its response handlers capture no usage.
 func TestChargingWithoutAReportingTriggerIsRefused(t *testing.T) {
 	for name, tc := range map[string]struct {
 		charging *Charging
+		adapter  bool
 		refused  bool
 	}{
 		"charging off":          {charging: &Charging{}},
@@ -25,9 +27,10 @@ func TestChargingWithoutAReportingTriggerIsRefused(t *testing.T) {
 		"default rating group above int32": {charging: &Charging{
 			Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}, DefaultRatingGroup: math.MaxInt32 + 1,
 		}, refused: true},
+		"with the UPF adapter": {charging: &Charging{Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}}, adapter: true, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := (&Configuration{Charging: tc.charging}).validateCharging()
+			err := (&Configuration{Charging: tc.charging, EnableUpfAdapter: tc.adapter}).validateCharging()
 			if refused := err != nil; refused != tc.refused {
 				t.Errorf("refused = %v (%v), want %v", refused, err, tc.refused)
 			}

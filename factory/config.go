@@ -155,6 +155,10 @@ func (c *Configuration) validateCharging() error {
 	if !c.ChargingEnabled() {
 		return nil
 	}
+	if c.EnableUpfAdapter {
+		return errors.New("charging is not supported with enableUPFAdapter: the adapter's datapath " +
+			"handles no usage reporting rules")
+	}
 	if volume, seconds := c.ChargingThresholds(); volume == 0 && seconds == 0 {
 		return errors.New("charging is enabled but sets neither charging.urr.volumeThresholdBytes nor " +
 			"charging.urr.timeThresholdSeconds: a usage reporting rule needs a reporting trigger")

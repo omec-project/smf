@@ -289,6 +289,11 @@ type SMContext struct {
 	// methods below rather than the field directly - a lock only some accessors take does not
 	// prevent the concurrent map access the others still cause.
 	PendingUPFLock sync.Mutex `json:"-" yaml:"-" bson:"-"` // ignore
+	// trackedURRs accounts for the usage reports of the session's URRs (see TrackURRs). usageLock
+	// guards it, not SMLock: the modification and deletion response handlers capture usage while the
+	// exchange that sent the request holds SMLock waiting for their answer.
+	trackedURRs map[urrKey]*trackedURR
+	usageLock   sync.Mutex
 	// EstablishmentFailed latches a rejection seen from any UPF while PendingUPF is drained, so the
 	// verdict queued once it empties reflects every response gathered, not only the last one.
 	EstablishmentFailed bool `json:"-" yaml:"-" bson:"-"` // ignore

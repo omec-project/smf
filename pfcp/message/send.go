@@ -341,6 +341,9 @@ func SendPfcpSessionEstablishmentRequest(
 
 	nodeIDIPAddress := smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp()
 
+	urrs := urrsOf(pdrList, nil)
+	// Before the build, which marks them created: the UPF numbers a new URR's reports from 0.
+	ctx.TrackURRs(pfcpContext.LocalSEID, urrs)
 	pfcpMsg, err := BuildPfcpSessionEstablishmentRequest(
 		getSeqNumber(),
 		nodeIDIPAddress.String(),
@@ -349,7 +352,7 @@ func SendPfcpSessionEstablishmentRequest(
 		pdrList,
 		farList,
 		qerList,
-		urrsOf(pdrList, nil),
+		urrs,
 	)
 	if err != nil {
 		return err
@@ -527,6 +530,7 @@ func sendPfcpSessionModificationRequest(
 	// and the next modification -- which sends only rules not yet applied -- skipped them for good.
 	// The URRs the PDRs refer to go with them: a PDR naming a URR the UPF does not hold is refused.
 	urrList = urrsOf(pdrList, urrList)
+	ctx.TrackURRs(pfcpContext.LocalSEID, urrList)
 	restoreRuleStates := snapshotRuleStates(pdrList, farList, qerList, urrList)
 
 	pfcpMsg, err := BuildPfcpSessionModificationRequest(seqNum, pfcpContext.LocalSEID, pfcpContext.RemoteSEID, smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp(), pdrList, farList, qerList, urrList, removePDR, removeFAR, removeQER, removeURR)
