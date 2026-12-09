@@ -163,6 +163,7 @@ func (smf *SMF) Start() {
 
 	if factory.SmfConfig.Configuration.ChargingEnabled() {
 		smfCtxt.CHF = charging.NewCHF(consumer.DiscoverCHF, consumer.StatusSubscribed)
+		smfContext.UsageSink = producer.ReportUsage
 		logger.InitLog.Infoln("converged charging enabled; the CHF is found through NRF discovery")
 	}
 

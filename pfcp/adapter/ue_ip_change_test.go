@@ -5,16 +5,19 @@
 package adapter_test
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/omec-project/openapi/v2/Npcf_SMPolicyControl"
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/smf/charging"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/pfcp/adapter"
@@ -87,6 +90,7 @@ func TestAdapterEstablishmentResponseReportsTheUpfAllocatedAddress(t *testing.T)
 	}
 	smContext.DNNInfo = &smf_context.SnssaiSmfDnnInfo{UeIPAllocator: allocator}
 	smContext.PDUAddress = &smf_context.UeIpAddr{Ip: net.ParseIP(smfIpv4)}
+	chargedAddress := chargedAtStubCHF(t, smContext)
 
 	adapter.InsertPfcpTxn(1, nodeID)
 	rsp := message.NewSessionEstablishmentResponse(
@@ -116,5 +120,61 @@ func TestAdapterEstablishmentResponseReportsTheUpfAllocatedAddress(t *testing.T)
 	}
 	if smContext.PolicyReportedIpv4 != upfIpv4 {
 		t.Errorf("PolicyReportedIpv4 = %q, want %q", smContext.PolicyReportedIpv4, upfIpv4)
+	}
+	// The charging session identifies the PDU session by the UPF's address from here on.
+	if got := chargedAddress(); got != upfIpv4 {
+		t.Errorf("the charging release names UE address %q, want the UPF's %q", got, upfIpv4)
+	}
+}
+
+// chargedAtStubCHF gives smContext a charging session whose resource a stub CHF has created, with no
+// UE address, and returns a function that releases it and gives the UE address its release names.
+func chargedAtStubCHF(t *testing.T, smContext *smf_context.SMContext) func() string {
+	t.Helper()
+	released := make(chan models.ChargingDataRequest, 1)
+	chf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/release") {
+			var request models.ChargingDataRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("the release does not decode: %v", err)
+			}
+			released <- request
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Location", "/nchf-convergedcharging/v3/chargingdata/ref-w")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		if _, err := w.Write([]byte(`{"invocationTimeStamp":"2026-12-06T10:00:00Z","invocationSequenceNumber":1}`)); err != nil {
+			t.Errorf("writing the answer: %v", err)
+		}
+	}))
+	t.Cleanup(chf.Close)
+	discover := func(context.Context) (*models.SearchResult, error) {
+		profile := models.NewNFProfileDiscovery("chf-w", models.NFTYPE_CHF, models.NFSTATUS_REGISTERED)
+		service := models.NewNFService("chf-w-cc", models.SERVICENAME_NCHF_CONVERGEDCHARGING, nil,
+			models.URISCHEME_HTTP, models.NFSERVICESTATUS_REGISTERED)
+		service.SetApiPrefix(chf.URL)
+		profile.SetNfServices([]models.NFService{*service})
+		return models.NewSearchResult(0, []models.NFProfileDiscovery{*profile}), nil
+	}
+	session := charging.NewSession(charging.NewCHF(discover, nil), charging.Identity{},
+		charging.SessionInfo{Supi: smContext.Supi}, charging.Limits{}, nil)
+	if err := session.Create(context.Background()); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	smContext.ChargingSession.Store(session)
+	return func() string {
+		session.Release(context.Background())
+		select {
+		case request := <-released:
+			info := request.GetPDUSessionChargingInformation()
+			pdu := info.GetPduSessionInformation()
+			address := pdu.GetPduAddress()
+			return address.GetPduIPv4Address()
+		case <-time.After(3 * time.Second):
+			t.Fatal("the CHF received no release")
+			return ""
+		}
 	}
 }

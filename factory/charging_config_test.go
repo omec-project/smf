@@ -11,8 +11,10 @@ import (
 // A usage reporting rule must ask for at least one reporting trigger (TS 29.244 clause 8.2.19), and
 // with charging on the SMF provisions one for every rating group, offline ones included, which no
 // quota covers. A charging configuration that sets no threshold would have every one refused. The
-// UPF adapter's datapath handles no URRs, and its response handlers capture no usage.
+// UPF adapter's datapath handles no URRs, and its response handlers capture no usage. A negative
+// retransmission count, request timeout or limit of charging condition changes is refused too.
 func TestChargingWithoutAReportingTriggerIsRefused(t *testing.T) {
+	negative := -1
 	for name, tc := range map[string]struct {
 		charging *Charging
 		adapter  bool
@@ -28,6 +30,18 @@ func TestChargingWithoutAReportingTriggerIsRefused(t *testing.T) {
 			Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}, DefaultRatingGroup: math.MaxInt32 + 1,
 		}, refused: true},
 		"with the UPF adapter": {charging: &Charging{Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}}, adapter: true, refused: true},
+		"negative retransmissions": {charging: &Charging{
+			Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}, Retransmissions: &negative,
+		}, refused: true},
+		"zero retransmissions": {charging: &Charging{
+			Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}, Retransmissions: new(int),
+		}},
+		"negative request timeout": {charging: &Charging{
+			Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}, RequestTimeoutSeconds: -1,
+		}, refused: true},
+		"negative condition changes": {charging: &Charging{
+			Enable: true, URR: &ChargingURR{VolumeThresholdBytes: 1}, MaxChargingConditionChanges: -1,
+		}, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := (&Configuration{Charging: tc.charging, EnableUpfAdapter: tc.adapter}).validateCharging()
