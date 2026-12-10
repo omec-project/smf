@@ -21,6 +21,7 @@ import (
 	"github.com/omec-project/openapi/v2/Nudm_SDM"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/openapi/v2/nfConfigApi"
+	"github.com/omec-project/smf/charging"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/util/drsm"
@@ -61,6 +62,9 @@ type SMFContext struct {
 	NFManagementClient             *Nnrf_NFManagement.APIClient
 	NFDiscoveryClient              *Nnrf_NFDiscovery.APIClient
 	SubscriberDataManagementClient *Nudm_SDM.APIClient
+
+	// CHF is the CHF charging requests go to, nil with charging off.
+	CHF *charging.CHF
 
 	UserPlaneInformation *UserPlaneInformation
 

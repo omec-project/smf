@@ -4,6 +4,7 @@
 package consumer
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -107,7 +108,7 @@ func assertProblemDetails(t *testing.T, problem *models.ProblemDetails, err erro
 func TestSendCreateSubscriptionReturnsTheProblemDetails(t *testing.T) {
 	svr := nrfRejecting(t)
 
-	_, problem, err := SendCreateSubscription(svr.URL, models.SubscriptionData{})
+	_, problem, err := SendCreateSubscription(context.Background(), svr.URL, models.SubscriptionData{})
 
 	assertProblemDetails(t, problem, err)
 }

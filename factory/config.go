@@ -11,6 +11,9 @@
 package factory
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -60,6 +63,7 @@ type Configuration struct {
 	Sbi                      *Sbi              `yaml:"sbi,omitempty"`
 	NrfUri                   string            `yaml:"nrfUri,omitempty"`
 	WebuiUri                 string            `yaml:"webuiUri"`
+	Charging                 *Charging         `yaml:"charging,omitempty"`
 	SmfName                  string            `yaml:"smfName,omitempty"`
 	SmfDbName                string            `yaml:"smfDBName,omitempty"`
 	StaticIpInfo             []StaticIpInfo    `yaml:"staticIpInfo"`
@@ -104,6 +108,113 @@ type Sbi struct {
 	// IPv6Addr string `yaml:"ipv6Addr,omitempty"`
 	BindingIPv4 string `yaml:"bindingIPv4,omitempty"` // IP used to run the server in the node.
 	Port        int    `yaml:"port,omitempty"`
+}
+
+// Charging configures converged charging over Nchf_ConvergedCharging (TS 32.291). The CHF is
+// found through NRF discovery; there is no configured CHF endpoint.
+type Charging struct {
+	// URR sets the reporting triggers of the usage reporting rule the SMF provisions per rating
+	// group.
+	URR *ChargingURR `yaml:"urr,omitempty"`
+	// OnlineCharging, when present, makes online the charging method of a rating group whose
+	// charging data sets neither flag, and sizes the units the SMF requests.
+	OnlineCharging *ChargingOnline `yaml:"onlineCharging,omitempty"`
+	// SessionVolumeLimitBytes and SessionTimeLimitSeconds are the data volume and time limits per
+	// PDU session, and MaxChargingConditionChanges the limit of charging condition changes, of TS
+	// 32.255 Table 5.2.1.4.1: reaching one reports the session's waiting usage to the CHF. Zero sets
+	// none.
+	SessionVolumeLimitBytes     uint64 `yaml:"sessionVolumeLimitBytes,omitempty"`
+	SessionTimeLimitSeconds     uint32 `yaml:"sessionTimeLimitSeconds,omitempty"`
+	MaxChargingConditionChanges int    `yaml:"maxChargingConditionChanges,omitempty"`
+	// RequestTimeoutSeconds bounds one attempt of a request to the CHF, and the attempts of the
+	// create at establishment together, since the establishment waits for it (5 when unset).
+	// Retransmissions is how many times a request whose outcome is unknown is retried (2 when
+	// unset).
+	RequestTimeoutSeconds int  `yaml:"requestTimeoutSeconds,omitempty"`
+	Retransmissions       *int `yaml:"retransmissions,omitempty"`
+	// DefaultRatingGroup, when set, charges the traffic of a PCC rule that references no charging
+	// data, and of a session with no PCC rule, on this rating group. Unset, that traffic is not
+	// charged, as TS 29.512 Table 5.6.2.6-1 NOTE 7 has it for a rule without refChgData; setting it
+	// is a deliberate departure from that NOTE.
+	DefaultRatingGroup uint32 `yaml:"defaultRatingGroup,omitempty"`
+	Enable             bool   `yaml:"enable"`
+}
+
+// ChargingURR sets the reporting triggers of each rating group's usage reporting rule (TS 29.244
+// clause 5.2.2.2.1): the UPF reports a rating group's usage once it reaches the volume threshold,
+// and once it has had traffic for the time threshold. These are the locally configured data volume
+// and data time limits per rating group of TS 32.255 Table 5.2.1.4.1. A threshold left unset sets
+// no trigger; at least one must be set (see validateCharging).
+type ChargingURR struct {
+	VolumeThresholdBytes uint64 `yaml:"volumeThresholdBytes,omitempty"`
+	TimeThresholdSeconds uint32 `yaml:"timeThresholdSeconds,omitempty"`
+}
+
+// ChargingOnline sizes the units requested for an online rating group: InitialQuotaBytes in the
+// create, UpdateQuotaBytes in later requests. Zero leaves the size to the CHF.
+type ChargingOnline struct {
+	InitialQuotaBytes uint64 `yaml:"initialQuotaBytes,omitempty"`
+	UpdateQuotaBytes  uint64 `yaml:"updateQuotaBytes,omitempty"`
+}
+
+// ChargingOnlineByDefault reports whether a rating group whose charging data sets neither the online
+// nor the offline flag is charged online.
+func (c *Configuration) ChargingOnlineByDefault() bool {
+	return c != nil && c.Charging != nil && c.Charging.OnlineCharging != nil
+}
+
+// ChargingEnabled reports whether converged charging is configured on.
+func (c *Configuration) ChargingEnabled() bool {
+	return c != nil && c.Charging != nil && c.Charging.Enable
+}
+
+// DefaultRatingGroup is the rating group traffic that no charging data names is charged on, or 0
+// when none is configured: that traffic is then not charged.
+func (c *Configuration) DefaultRatingGroup() uint32 {
+	if c == nil || c.Charging == nil {
+		return 0
+	}
+	return c.Charging.DefaultRatingGroup
+}
+
+// validateCharging refuses a charging configuration that sets no reporting trigger. A URR must ask
+// for at least one (TS 29.244 clause 8.2.19), and an offline rating group has no other: no quota
+// is granted for it.
+func (c *Configuration) validateCharging() error {
+	if !c.ChargingEnabled() {
+		return nil
+	}
+	if c.EnableUpfAdapter {
+		return errors.New("charging is not supported with enableUPFAdapter: the adapter's datapath " +
+			"handles no usage reporting rules")
+	}
+	if volume, seconds := c.ChargingThresholds(); volume == 0 && seconds == 0 {
+		return errors.New("charging is enabled but sets neither charging.urr.volumeThresholdBytes nor " +
+			"charging.urr.timeThresholdSeconds: a usage reporting rule needs a reporting trigger")
+	}
+	if rg := c.Charging.DefaultRatingGroup; rg > math.MaxInt32 {
+		return fmt.Errorf("charging.defaultRatingGroup is %d; at most %d, the largest rating group the "+
+			"openapi models carry (int32)", rg, math.MaxInt32)
+	}
+	if r := c.Charging.Retransmissions; r != nil && *r < 0 {
+		return fmt.Errorf("charging.retransmissions is %d; it cannot be negative", *r)
+	}
+	if t := c.Charging.RequestTimeoutSeconds; t < 0 {
+		return fmt.Errorf("charging.requestTimeoutSeconds is %d; it cannot be negative", t)
+	}
+	if n := c.Charging.MaxChargingConditionChanges; n < 0 {
+		return fmt.Errorf("charging.maxChargingConditionChanges is %d; it cannot be negative", n)
+	}
+	return nil
+}
+
+// ChargingThresholds are the configured volume threshold, in octets, and time threshold, in
+// seconds, of each rating group's usage reporting rule; zero sets none.
+func (c *Configuration) ChargingThresholds() (volume uint64, seconds uint32) {
+	if c == nil || c.Charging == nil || c.Charging.URR == nil {
+		return 0, 0
+	}
+	return c.Charging.URR.VolumeThresholdBytes, c.Charging.URR.TimeThresholdSeconds
 }
 
 type TLS struct {

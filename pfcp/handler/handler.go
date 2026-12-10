@@ -215,6 +215,10 @@ func HandlePfcpAssociationSetupRequest(msg *udp.Message) {
 	if upf.HasRestarted(recoveryTimestamp) {
 		logger.PfcpLog.Warnf("PFCP Association Setup Request, upf [%v] recovery timestamp changed, previous [%v], new [%v]",
 			upf.NodeID, upf.RecoveryTimeStamp.RecoveryTimeStamp, recoveryTimestamp)
+		// Its requests are new whatever their sequence numbers; see udp.ForgetResponsesTo.
+		if msg.RemoteAddr != nil {
+			udp.ForgetResponsesTo(msg.RemoteAddr.IP)
+		}
 		if smf_context.OnRestart != nil {
 			smf_context.OnRestart(upf.NodeID, recoveryTimestamp)
 		}
@@ -315,6 +319,10 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 		if upf.HasRestarted(recoveryTimestamp) {
 			logger.PfcpLog.Warnf("PFCP Association Setup Response, upf [%v] recovery timestamp changed, previous [%v], new [%v]",
 				upf.NodeID, upf.RecoveryTimeStamp.RecoveryTimeStamp, recoveryTimestamp)
+			// Its requests are new whatever their sequence numbers; see udp.ForgetResponsesTo.
+			if msg.RemoteAddr != nil {
+				udp.ForgetResponsesTo(msg.RemoteAddr.IP)
+			}
 			if smf_context.OnRestart != nil {
 				smf_context.OnRestart(upf.NodeID, recoveryTimestamp)
 			}
@@ -736,6 +744,13 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 		return
 	}
 
+	// Before the waiter is answered: the usage a removed URR leaves is the rating group's last, and
+	// what follows the modification may depend on it having been counted.
+	if len(rsp.UsageReport) > 0 {
+		smContext.SubPfcpLog.Infof("counted %d of %d usage report(s) in the modification response",
+			captureUsage(smContext, SEID, rsp.UsageReport), len(rsp.UsageReport))
+	}
+
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
 		if smContext.SMContextState == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
@@ -813,6 +828,13 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 		causeValue = parsed
 	}
 
+	// Before the release is answered: these are the session's last usage reports (TERMR), and the
+	// release reports them.
+	if len(rsp.UsageReport) > 0 {
+		smContext.SubPfcpLog.Infof("counted %d of %d usage report(s) in the deletion response",
+			captureUsage(smContext, SEID, rsp.UsageReport), len(rsp.UsageReport))
+	}
+
 	if causeValue == ie.CauseRequestAccepted {
 		if smContext.SMContextState == smf_context.SmStatePfcpRelease {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
@@ -878,6 +900,34 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 		return
 	}
 
+	// Report Type is mandatory, and the Downlink Data Report is present if the Report Type indicates
+	// one (TS 29.244 clause 7.5.8.1, Table 7.5.8.1-1). The decoder enforces neither, so an absent
+	// IE is nil. A report lacking either is malformed: it is answered with the rejection above, and
+	// the AMF is not asked to page the UE on its account.
+	malformedReport := false
+	if req.ReportType == nil {
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request missing Report Type")
+		malformedReport = true
+	} else if req.ReportType.HasDLDR() && req.DownlinkDataReport == nil {
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request announces a Downlink Data Report but carries none")
+		malformedReport = true
+	} else if req.ReportType.HasUSAR() && len(req.UsageReport) == 0 {
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request announces a Usage Report but carries none")
+		malformedReport = true
+	}
+	if malformedReport {
+		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, req.MessageTypeName(), "In", "Failure", missingMandatoryIE)
+	}
+	// Usage is counted before SMLock. The session's release holds it while it waits for the PFCP
+	// deletion, and a report parked behind it would be counted only after the session's usage was
+	// settled; the UPF reset its counts when it made the report (TS 29.244 clause 5.2.2.3.1), so the
+	// deletion response does not carry that usage either.
+	countedUsage := 0
+	usageReport := !malformedReport && req.ReportType.HasUSAR()
+	if usageReport {
+		countedUsage = captureUsage(smContext, SEID, req.UsageReport)
+	}
+
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
@@ -897,21 +947,6 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 	cause = ie.CauseRequestRejected
 	pfcpSRflag.Drobu = true
 
-	// Report Type is mandatory, and the Downlink Data Report is present if the Report Type indicates
-	// one (TS 29.244 clause 7.5.8.1, Table 7.5.8.1-1). The decoder enforces neither, so an absent
-	// IE is nil. A report lacking either is malformed: it is answered with the rejection above, and
-	// the AMF is not asked to page the UE on its account.
-	malformedReport := false
-	if req.ReportType == nil {
-		smContext.SubPfcpLog.Warnln("PFCP Session Report Request missing Report Type")
-		malformedReport = true
-	} else if req.ReportType.HasDLDR() && req.DownlinkDataReport == nil {
-		smContext.SubPfcpLog.Warnln("PFCP Session Report Request announces a Downlink Data Report but carries none")
-		malformedReport = true
-	}
-	if malformedReport {
-		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, req.MessageTypeName(), "In", "Failure", missingMandatoryIE)
-	}
 	if !malformedReport && smContext.UpCnxState == models.UPCNXSTATE_DEACTIVATED && req.ReportType.HasDLDR() {
 		downlinkServiceInfo, err := req.DownlinkDataReport.DownlinkDataServiceInformation()
 		if err != nil {
@@ -983,9 +1018,21 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 		} else {
 			smContext.SubPfcpLog.Warnln("skipping N1N2 transfer because N2 SM information is unavailable")
 		}
-	} else {
+	} else if malformedReport || !req.ReportType.HasUSAR() {
 		smContext.SubPfcpLog.Warnf("session report not actionable: UP connection state %v, report type %v",
 			smContext.UpCnxState, req.ReportType)
+	}
+
+	// A usage report is accepted once accounted for, including one counted before or one for a URR
+	// the session no longer has: the omec UPF gives the usage of a refused report back to its next
+	// one, and that would bill a counted report twice. Buffered downlink is kept, unless the report
+	// is also about it.
+	if usageReport {
+		smContext.SubPfcpLog.Infof("counted %d of %d usage report(s)", countedUsage, len(req.UsageReport))
+		cause = ie.CauseRequestAccepted
+		if !req.ReportType.HasDLDR() {
+			pfcpSRflag.Drobu = false
+		}
 	}
 
 	// TS 23.502 4.2.3.3 2b. Data Notification Ack, SMF->UPF. Sent on every path: the

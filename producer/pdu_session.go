@@ -377,6 +377,10 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 		smContext.SmPolicyUpdates = append(smContext.SmPolicyUpdates, policyUpdates)
 	}
 
+	// With the policy known, and so each rating group and its charging method, and before the user
+	// plane is programmed.
+	startCharging(smContext)
+
 	// dataPath selection
 	smContext.Tunnel = smf_context.NewUPTunnel()
 	var defaultPath *smf_context.DataPath
@@ -1101,7 +1105,7 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 		smContext.ChangeState(smf_context.SmStatePfcpModify)
 
 		// Sending PFCP modification with flag set to DROP the packets.
-		err := pfcp_message.SendAwaitedPfcpSessionModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, ANUPF.UPF.PFCPPort())
+		err := pfcp_message.SendAwaitedPfcpSessionModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, nil, nil, ANUPF.UPF.PFCPPort())
 		if err != nil {
 			smContext.SubPduSessLog.Errorf("pfcp Session Modification Request failed: %v", err)
 

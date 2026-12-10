@@ -32,6 +32,7 @@ func RevertOf(committed *SmCtxtPolicyData, abandoned *PolicyUpdate) *PolicyUpdat
 	target.QosDecs = &qosDecs
 	tcDecs := backTo(committed.SmCtxtTCData.TrafficControlData, applied.SmCtxtTCData.TrafficControlData)
 	target.TraffContDecs = &tcDecs
+	target.SetChgDecs(backTo(committed.SmCtxtChargingData.ChargingData, applied.SmCtxtChargingData.ChargingData))
 
 	// Session rules are left out. The user plane carries none of them directly, and with none in
 	// the update the session rule in force is read from the committed record, which is the one to

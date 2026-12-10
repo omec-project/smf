@@ -637,6 +637,12 @@ func markRulesUncreated(smContext *context.SMContext, nodeIP string) {
 							rules++
 						}
 					}
+					// Shared by the PDRs of its rating group, so it may be marked more than once,
+					// and is counted with each.
+					if pdr.URR != nil {
+						pdr.URR.State = context.RULE_INITIAL
+						rules++
+					}
 				}
 			}
 		}

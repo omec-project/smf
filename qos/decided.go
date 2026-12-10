@@ -47,3 +47,15 @@ func DecidedTcData(decision *models.SmPolicyDecision, committed *SmCtxtPolicyDat
 
 	return committed.SmCtxtTCData.TrafficControlData[name]
 }
+
+// DecidedChargingData is the charging data called name once decision is applied to committed.
+func DecidedChargingData(decision *models.SmPolicyDecision, committed *SmCtxtPolicyData, name string) *models.ChargingData {
+	if chgData, ok := decision.GetChgDecs()[name]; ok {
+		if chgData.GetChgId() == "" {
+			return nil
+		}
+		return chgData
+	}
+
+	return committed.SmCtxtChargingData.ChargingData[name]
+}
