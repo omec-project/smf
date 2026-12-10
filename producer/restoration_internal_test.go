@@ -356,7 +356,7 @@ func TestAReleasedSessionDoesNotStillReadAsActive(t *testing.T) {
 		t.Fatalf("precondition: the session should start active")
 	}
 
-	if err := releaseOneSession(smContext); err == nil {
+	if err := releaseOneSession(smContext, nil); err == nil {
 		t.Logf("release completed without error")
 	}
 
@@ -377,7 +377,7 @@ func TestAReleasedSessionIsNoLongerResolvable(t *testing.T) {
 	smContext := sessionOn(t, supi, psi, restarted)
 	ref := smContext.Ref
 
-	if err := releaseOneSession(smContext); err == nil {
+	if err := releaseOneSession(smContext, nil); err == nil {
 		t.Logf("release completed without error")
 	}
 
@@ -763,7 +763,7 @@ func TestAPanicWhileReleasingDoesNotLeaveTheSessionLocked(t *testing.T) {
 	smContext.SMContextState = context.SmStateActive
 	smContext.SMLock.Unlock()
 
-	if err := releaseOneSession(smContext); err == nil {
+	if err := releaseOneSession(smContext, nil); err == nil {
 		t.Errorf("the release reported success although it panicked part-way")
 	}
 

@@ -1198,11 +1198,14 @@ func (s *twoRuleSession) addAppRule() *models.SmPolicyDecision {
 }
 
 // forwardsToTheRadio reports whether a downlink FAR, as sent, forwards to the radio's end of the
-// session's tunnel.
+// session's tunnel. Found by its identifier: a request sent with SMLock released carries copies of
+// the session's FARs (see sendWithoutTheLock).
 func forwardsToTheRadio(param *pfcpParam, far *smf_context.FAR) bool {
 	sent := false
 	for _, f := range param.farList {
-		sent = sent || f == far
+		if f != nil && f.FARID == far.FARID {
+			sent, far = true, f
+		}
 	}
 	ohc := far.ForwardingParameters
 	return sent && far.ApplyAction.Forw && !far.ApplyAction.Buff && ohc != nil && ohc.OuterHeaderCreation != nil &&

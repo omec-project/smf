@@ -19,6 +19,7 @@ import (
 	"github.com/omec-project/smf/consumer"
 	smfContext "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
+	"github.com/omec-project/smf/lawfulintercept"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/qos"
@@ -52,6 +53,12 @@ var (
 	// session's queue, so without a seam a test cannot tell whether it was issued, and the work
 	// outlives the test and reaches the real user plane.
 	applyModification = ApplyModification
+
+	// sendOwedDuplication sends, in LI's own modification, the forwarding FARs that owe the user
+	// plane a duplication change: what a modification sent without SMLock leaves when LI changed
+	// one of its FARs while it was out. Replaceable so a test can see that it was asked for.
+	// Caller holds SMLock.
+	sendOwedDuplication = lawfulintercept.ApplyCCAfterEstablishment
 )
 
 func HandleSMPolicyUpdateNotify(eventData any) error {
@@ -531,6 +538,12 @@ func programAddedRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, nod
 		smContext.AddPendingUPF(node.GetNodeIP())
 		logger.CtxLog.Infof("activate UpLink PDR[%v]:[%v]", name, ulPDR)
 	}
+
+	// Setting the FARs above replaced their whole ApplyAction, so a tasked session's content
+	// duplication was cleared; restore it from the current task state before the rules are sent.
+	// Only the FARs this modification carries: see ApplyCCTriggerTo. Silent no-op when LI is
+	// inactive.
+	lawfulintercept.ApplyCCTriggerTo(smContext, pfcpParam.farList)
 }
 
 // sessionUEAddress is the UE's address as a rule added to an established session names it, in
@@ -1017,11 +1030,13 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	}
 
 	smContext.ChangeState(smfContext.SmStatePfcpModify)
+	sending := sendWithoutTheLock(pfcpParam)
 	smContext.SMLock.Unlock()
 
-	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
+	if err := sendPfcpSessionModifyReq(smContext, sending.param); err != nil {
 		smContext.SubCtxLog.Errorf("PFCP session modify error: %v", err)
 		smContext.SMLock.Lock()
+		sending.settle(false)
 		undoRequalified(pfcpParam)
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
@@ -1047,6 +1062,10 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		smContext.Supi, smContext.PDUSessionID)
 
 	smContext.SMLock.Lock()
+	// Sent through LI's own modification, now that the user plane has the rules this one created.
+	if sending.settle(true) {
+		sendOwedDuplication(smContext)
+	}
 	// A session read back from the datastore can be withdrawing a rule an earlier start of the SMF
 	// allocated, whose identifiers this one may have given to a live session since; they are left
 	// allocated, as releasing the session leaves them (DeactivateUpLinkTunnel). One this start added
@@ -1469,10 +1488,12 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	// once it has released the lock, and its state machine writes that back after the handler
 	// returns: read while the revert was out and written once it had settled, SmStatePfcpModify
 	// stayed for good, and no policy notification or release is handled in that state.
+	sending := sendWithoutTheLock(pfcpParam)
 	smContext.SMLock.Unlock()
 
-	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
+	if err := sendPfcpSessionModifyReq(smContext, sending.param); err != nil {
 		smContext.SMLock.Lock()
+		sending.settle(false)
 		undoRequalified(pfcpParam)
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, err, "upf_unreachable")
@@ -1481,6 +1502,9 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	}
 
 	smContext.SMLock.Lock()
+	if sending.settle(true) {
+		sendOwedDuplication(smContext)
+	}
 	// The revert withdraws only what the abandoned modification added, which this start allocated.
 	forgetRemovedRules(smContext, pfcpParam, true)
 	smContext.SMLock.Unlock()
@@ -1659,6 +1683,83 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 		smContext.CommittedBeforeRanAnswer = nil
 		startDeferredModificationLocked(smContext)
 	})
+}
+
+// unlockedSend is a modification sent with SMLock released, as the network-requested path and the
+// revert send theirs: the request is built from param, whose FARs are copies of the session's.
+type unlockedSend struct {
+	param  *pfcpParam
+	fars   []*smfContext.FAR
+	copies []*smfContext.FAR
+	before []smfContext.RuleState
+}
+
+// sendWithoutTheLock prepares pfcpParam to be built and sent once SMLock is released. The caller
+// holds SMLock, and settles the result under it once the send has returned.
+//
+// The PFCP builder reads every FAR it is handed and marks each applied (RULE_CREATE). Handed the
+// session's own FARs with the lock released, it raced Lawful Interception, which changes their
+// duplication under the lock whenever a warrant changes: a change landing between the builder
+// encoding a newly added FAR and marking it left the FAR duplicating in the session and not at the
+// user plane, with nothing marked to send. So the builder is handed copies, and the session's FARs
+// keep their state while the request is out. LI then marks for update only FARs the user plane
+// already had, and sends nothing for one this request is still creating; settle finds what LI
+// changed and has it sent once the user plane has answered.
+//
+// The copies are shallow. They separate the fields LI writes (the apply action's duplication flag,
+// the duplicating parameters and the state); what the FARs point to is shared as before.
+func sendWithoutTheLock(pfcpParam *pfcpParam) *unlockedSend {
+	sending := &unlockedSend{}
+	param := *pfcpParam
+	param.farList = make([]*smfContext.FAR, len(pfcpParam.farList))
+	for i, far := range pfcpParam.farList {
+		if far == nil {
+			continue
+		}
+		copied := *far
+		param.farList[i] = &copied
+		sending.fars = append(sending.fars, far)
+		sending.copies = append(sending.copies, &copied)
+		sending.before = append(sending.before, far.State)
+	}
+	param.removeFAR = make([]*smfContext.FAR, len(pfcpParam.removeFAR))
+	for i, far := range pfcpParam.removeFAR {
+		if far != nil {
+			copied := *far
+			param.removeFAR[i] = &copied
+		}
+	}
+	sending.param = &param
+
+	return sending
+}
+
+// settle gives the session's FARs the state the send left their copies in, and reports whether
+// any now owes the user plane an update. sent is whether the user plane accepted the request. The
+// caller holds SMLock.
+//
+// A FAR nothing changed while the request was out takes its copy's state: applied if the request
+// carried it, put back as it was if the request did not leave the SMF (see snapshotRuleStates).
+// One LI changed meanwhile and the accepted request carried may hold at the user plane the value
+// the copy had, whichever of LI's update and this request arrived last, so it is marked for update
+// and owed. One LI changed and the request did not carry is left as LI left it.
+func (s *unlockedSend) settle(sent bool) bool {
+	owed := false
+	for i, far := range s.fars {
+		copied := s.copies[i]
+		changed := far.State != s.before[i] ||
+			far.ApplyAction.Dupl != copied.ApplyAction.Dupl ||
+			far.DuplicatingParameters != copied.DuplicatingParameters
+		switch {
+		case !changed:
+			far.State = copied.State
+		case sent && copied.State == smfContext.RULE_CREATE:
+			far.State = smfContext.RULE_UPDATE
+			owed = true
+		}
+	}
+
+	return owed
 }
 
 // forgetRemovedRules drops the PDRs the user plane has just accepted removing from the session's

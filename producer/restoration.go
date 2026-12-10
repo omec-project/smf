@@ -419,7 +419,7 @@ func releaseRestoredFromStore(restored []*context.SMContext, nodeIP string) (not
 	released, gone := 0, 0
 	for _, smContext := range restored {
 		smContext.SubPfcpLog.Warnf("session was restored from the datastore and is not re-installed on UPF[%s]; releasing it", nodeIP)
-		if err := releaseOneSession(smContext); errors.Is(err, errSessionGone) {
+		if err := releaseOneSession(smContext, nil); errors.Is(err, errSessionGone) {
 			smContext.SubPfcpLog.Infof("session was released or replaced meanwhile; not releasing it again")
 			gone++
 			continue
@@ -874,7 +874,7 @@ func resolveUnrestorable(unrestored []*context.SMContext, nodeIP string) (notRel
 	released, gone := 0, 0
 	for _, smContext := range unrestored {
 		smContext.SubPfcpLog.Errorf("session could not be restored on UPF[%s]; releasing it", nodeIP)
-		if err := releaseOneSession(smContext); errors.Is(err, errSessionGone) {
+		if err := releaseOneSession(smContext, nil); errors.Is(err, errSessionGone) {
 			smContext.SubPfcpLog.Infof("session was released or replaced meanwhile; not releasing it again")
 			gone++
 			continue
@@ -907,13 +907,13 @@ func resolveUnrestorable(unrestored []*context.SMContext, nodeIP string) (notRel
 // while the network is already degraded. Some of them are caught part-way through establishment and
 // do not yet carry the fields the release path reads. A panic here would turn a UPF restart into an
 // SMF restart, which loses every session on every UPF rather than the ones on this one.
-func releaseOneSession(smContext *context.SMContext) (err error) {
+func releaseOneSession(smContext *context.SMContext, run *restorationRun) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("releasing the session panicked: %v\n%s", r, debug.Stack())
 		}
 	}()
-	return releaseUnrestorableSession(smContext)
+	return releaseUnrestorableSession(smContext, run)
 }
 
 var errSessionBusy = errors.New("session is busy")
@@ -922,6 +922,9 @@ var errSessionBusy = errors.New("session is busy")
 // listed it for release.
 var errSessionGone = errors.New("session was released or replaced since it was listed")
 
+// errRunSuperseded is a release not made because the run making it was superseded by a later restart.
+var errRunSuperseded = errors.New("the run releasing the session was superseded by a later restart")
+
 // markReleasedAndBuild does the in-memory half of the release under SMLock: the state change and
 // assembling the transfer, both of which touch fields other paths mutate under that lock.
 //
@@ -929,11 +932,18 @@ var errSessionGone = errors.New("session was released or replaced since it was l
 // pool and can panic on a malformed context, and releaseOneSession recovers -- so an un-deferred
 // unlock leaks the lock silently, and every later sweep then finds the session unexaminable. That
 // is not hypothetical: it happened while making this very change, and the sweep tests caught it.
-func markReleasedAndBuild(smContext *context.SMContext) (*models.N1N2MessageTransferRequest, error) {
+func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*models.N1N2MessageTransferRequest, error) {
 	if !tryLockFor(&smContext.SMLock, lockAcquireTimeout) {
 		return nil, errSessionBusy
 	}
 	defer smContext.SMLock.Unlock()
+
+	// Asked here, holding the lock the later run's reissue takes, and not only by the caller before
+	// it: a run superseded while it waited for this lock finds a session the later run has re-issued,
+	// which nothing below tells from one still to be released. A nil run is not asked.
+	if run != nil && run.isSuperseded() {
+		return nil, errRunSuperseded
+	}
 
 	// Both callers release sessions a sweep listed before the restoration waves, after the waves. One
 	// released since, or replaced by its UE re-establishing the PDU session, is left alone: the release
@@ -943,6 +953,12 @@ func markReleasedAndBuild(smContext *context.SMContext) (*models.N1N2MessageTran
 	if smContext.SMContextState == context.SmStateRelease || smContext.LocalPurged.Load() || smContext.SupersededByAnother() {
 		return nil, errSessionGone
 	}
+
+	// Lawful Interception IRI-POI: the session ends here, whether the restarted UPF would not take
+	// it back or it was read back from the datastore, and owes the agency its release record and
+	// the withdrawal of its triggers like any other teardown. Before RemoveSMContextLocked, while
+	// the session can still be read. Silent no-op unless LI is configured.
+	reportAndUntask(smContext)
 
 	// RemoveSMContextLocked both transitions to SmStateRelease (publishing the terminal Kafka
 	// event) and removes the pool/canonicalRef entries; a bare ChangeState left them resolvable
@@ -966,8 +982,8 @@ func deleteSmPolicy(smContext *context.SMContext) error {
 	return err
 }
 
-func releaseUnrestorableSession(smContext *context.SMContext) error {
-	n1n2Request, buildErr := markReleasedAndBuild(smContext)
+func releaseUnrestorableSession(smContext *context.SMContext, run *restorationRun) error {
+	n1n2Request, buildErr := markReleasedAndBuild(smContext, run)
 
 	// Cleaned up whether or not the build succeeded: a build that failed part-way has already staged
 	// the payloads it got through, and the request is returned for exactly that reason.
