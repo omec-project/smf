@@ -52,6 +52,9 @@ func sessionWhoseModificationEnds(t *testing.T, outcome modificationOutcome) *sm
 
 	path := smf_context.NewDataPath()
 	path.IsDefaultPath = true
+	// Activated, as an active session's default path is: the deactivation updates only the
+	// downlink FARs of activated paths.
+	path.Activated = true
 	path.FirstDPNode = node
 
 	smContext := smf_context.NewSMContext("imsi-208930000000046", 7)

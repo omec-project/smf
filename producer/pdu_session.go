@@ -1068,6 +1068,13 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 
 	if smContext.Tunnel != nil {
 		for _, dataPath := range smContext.Tunnel.DataPathPool {
+			// A path that is not activated has no rules on the user plane -- one whose activation
+			// failed keeps its downlink PDRs here, but they were never sent -- so an Update FAR for
+			// them names rules the UPF does not hold, and TS 29.244 clause 6.3.3.3 has it reject the
+			// whole modification, the drop of the paths that are activated with it.
+			if !dataPath.Activated {
+				continue
+			}
 			ANUPF := dataPath.FirstDPNode
 			for _, DLPDR := range ANUPF.DownLinkTunnel.PDR {
 				if DLPDR == nil {
@@ -1081,33 +1088,41 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 			}
 		}
 
-		defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
-		ANUPF := defaultPath.FirstDPNode
-
-		// Await only the UPF this actually sends to. Marking one entry per data path
-		// while sending a single modification means the response handlers -- which
-		// signal only once PendingUPF is empty -- never signal for a session with more
-		// than one path, and the wait below does not end. The rules of the other paths
-		// are still in farList, as they were before: that they go to one UPF is a
-		// separate defect, and pretending to await answers that were never asked for
-		// does not fix it.
-		smContext.ResetPendingUPF(nil)
-		smContext.AddPendingUPF(ANUPF.GetNodeIP())
-
-		// The response handler only signals SBIPFCPCommunicationChan while the context
-		// is in this state. Without the transition the modification was answered, the
-		// signal was never sent, and the wait below never ended.
-		stateBeforeModify := smContext.SMContextState
-		smContext.ChangeState(smf_context.SmStatePfcpModify)
-
-		// Sending PFCP modification with flag set to DROP the packets.
-		err := pfcp_message.SendAwaitedPfcpSessionModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, ANUPF.UPF.PFCPPort())
-		if err != nil {
-			smContext.SubPduSessLog.Errorf("pfcp Session Modification Request failed: %v", err)
-
-			abandonPendingModify(smContext, stateBeforeModify)
+		if len(farList) == 0 {
+			// No activated path holds a downlink rule, so there is nothing on the user plane to
+			// drop. A modification carrying no rule changes nothing, and when the default path
+			// never activated the UPF may hold no session for it at all and answer "Session
+			// context not found" (TS 29.244 clause 6.3.3.3).
+			smContext.SubPduSessLog.Infoln("no activated data path holds a downlink rule; no PFCP modification to send")
 		} else {
-			awaitingModification = true
+			defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
+			ANUPF := defaultPath.FirstDPNode
+
+			// Await only the UPF this actually sends to. Marking one entry per data path
+			// while sending a single modification means the response handlers -- which
+			// signal only once PendingUPF is empty -- never signal for a session with more
+			// than one path, and the wait below does not end. The rules of the other paths
+			// are still in farList, as they were before: that they go to one UPF is a
+			// separate defect, and pretending to await answers that were never asked for
+			// does not fix it.
+			smContext.ResetPendingUPF(nil)
+			smContext.AddPendingUPF(ANUPF.GetNodeIP())
+
+			// The response handler only signals SBIPFCPCommunicationChan while the context
+			// is in this state. Without the transition the modification was answered, the
+			// signal was never sent, and the wait below never ended.
+			stateBeforeModify := smContext.SMContextState
+			smContext.ChangeState(smf_context.SmStatePfcpModify)
+
+			// Sending PFCP modification with flag set to DROP the packets.
+			err := sendModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, ANUPF.UPF.PFCPPort())
+			if err != nil {
+				smContext.SubPduSessLog.Errorf("pfcp Session Modification Request failed: %v", err)
+
+				abandonPendingModify(smContext, stateBeforeModify)
+			} else {
+				awaitingModification = true
+			}
 		}
 	}
 

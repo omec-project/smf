@@ -590,6 +590,13 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 			farList := []*context.FAR{}
 			smContext.ResetPendingUPF(nil)
 			for _, dataPath := range smContext.Tunnel.DataPathPool {
+				// A path that is not activated has no rules on the user plane -- one whose
+				// activation failed keeps its downlink PDRs here, but they were never sent -- so
+				// an Update FAR for them names rules the UPF does not hold, and TS 29.244 clause
+				// 6.3.3.3 has it reject the whole modification.
+				if !dataPath.Activated {
+					continue
+				}
 				ANUPF := dataPath.FirstDPNode
 				for _, DLPDR := range ANUPF.DownLinkTunnel.PDR {
 					if DLPDR == nil {
@@ -607,6 +614,18 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 						farList = append(farList, DLPDR.FAR)
 					}
 				}
+			}
+
+			if len(farList) == 0 {
+				// No activated path holds a downlink rule, so there is nothing on the user plane
+				// to buffer. A modification carrying no rule changes nothing, and when no path
+				// was ever activated the UPF may hold no session for it at all and answer
+				// "Session context not found" (TS 29.244 clause 6.3.3.3) -- turning a release
+				// with no work into an error answer carrying a PDU Session Release Command. Left
+				// in SmStateModify, the update is accepted without PFCP and the session settles
+				// back to SmStateActive.
+				smContext.SubPduSessLog.Infoln("PDUSessionSMContextUpdate, no activated data path holds a downlink rule; no PFCP modification to send")
+				break
 			}
 
 			pfcpParam.farList = append(pfcpParam.farList, farList...)
@@ -865,6 +884,15 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			}
 		}
 
+		if len(farList) == 0 {
+			// No activated path holds a downlink rule to forward to the access network, so the
+			// modification would carry nothing (TS 29.244 clause 6.3.3.3). Left in
+			// SmStateModify, the update is accepted without PFCP and the session settles back to
+			// SmStateActive.
+			smContext.SubPduSessLog.Infoln("PDUSessionSMContextUpdate, no activated data path holds a downlink rule; no PFCP modification to send")
+			break
+		}
+
 		pfcpParam.pdrList = append(pfcpParam.pdrList, pdrList...)
 		pfcpParam.farList = append(pfcpParam.farList, farList...)
 
@@ -994,6 +1022,15 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 					smContext.AddPendingUPF(ANUPF.GetNodeIP())
 				}
 			}
+		}
+
+		if len(farList) == 0 {
+			// No activated path holds a downlink rule to switch to the target access network, so
+			// the modification would carry nothing (TS 29.244 clause 6.3.3.3). Left in
+			// SmStateModify, the update is accepted without PFCP -- its Path Switch Request
+			// Acknowledge still answered -- and the session settles back to SmStateActive.
+			smContext.SubPduSessLog.Infoln("PDUSessionSMContextUpdate, no activated data path holds a downlink rule; no PFCP modification to send")
+			break
 		}
 
 		pfcpParam.pdrList = append(pfcpParam.pdrList, pdrList...)
