@@ -87,6 +87,9 @@ func sessionTheUserPlaneAnswers(t *testing.T, verdict smf_context.PFCPSessionRes
 
 	path := smf_context.NewDataPath()
 	path.IsDefaultPath = true
+	// Activated, as an active session's default path is: the deactivation updates only the
+	// downlink FARs of activated paths.
+	path.Activated = true
 	path.FirstDPNode = node
 
 	smContext := smf_context.NewSMContext(fmt.Sprintf("imsi-20893000008%04d", time.Now().UnixNano()%10000), 5)

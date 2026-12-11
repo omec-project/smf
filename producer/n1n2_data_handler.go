@@ -590,6 +590,13 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 			farList := []*context.FAR{}
 			smContext.ResetPendingUPF(nil)
 			for _, dataPath := range smContext.Tunnel.DataPathPool {
+				// A path that is not activated has no rules on the user plane -- one whose
+				// activation failed keeps its downlink PDRs here, but they were never sent -- so
+				// an Update FAR for them names rules the UPF does not hold, and TS 29.244 clause
+				// 6.3.3.3 has it reject the whole modification.
+				if !dataPath.Activated {
+					continue
+				}
 				ANUPF := dataPath.FirstDPNode
 				for _, DLPDR := range ANUPF.DownLinkTunnel.PDR {
 					if DLPDR == nil {
