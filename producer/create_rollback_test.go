@@ -4,6 +4,7 @@
 package producer
 
 import (
+	"bytes"
 	"net"
 	"testing"
 	"time"
@@ -88,6 +89,31 @@ func newRollbackFixture(t *testing.T) *rollbackFixture {
 	return &rollbackFixture{smContext: smContext, upf: upfConn, remoteSEID: remoteSEID}
 }
 
+// flushMarker is not a PFCP message: the version bits of a PFCP header are 1, and these are not.
+var flushMarker = []byte{0xff, 'f', 'l', 'u', 's', 'h'}
+
+// sentBeforeNow reports the size of the first datagram the SMF sent the UPF before this call, if it
+// sent any. A request is written on its transaction's goroutine, so once every transaction has ended
+// every request has been written; a marker sent from the SMF's socket behind them is then read, and
+// anything ahead of it was sent. That answers "was nothing sent" without waiting out a window and
+// guessing that a send would have arrived inside it.
+func (f *rollbackFixture) sentBeforeNow(t *testing.T) (int, bool) {
+	t.Helper()
+	udp.WaitForAllTransactions()
+	if _, err := udp.GetServer().Conn.WriteToUDP(flushMarker, f.upf.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("sending the flush marker: %v", err)
+	}
+	if err := f.upf.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("setting the read deadline: %v", err)
+	}
+	buf := make([]byte, 2048)
+	n, _, err := f.upf.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("the flush marker did not arrive: %v", err)
+	}
+	return n, !bytes.Equal(buf[:n], flushMarker)
+}
+
 // A create that fails as a whole -- another UPF rejected its leg, or this one was lost to a restart
 // -- must not leave an accepted UPF holding its session. Removing the context drops the SEID mapping,
 // so nothing could delete it afterwards, and the rule allocations are never given back.
@@ -137,10 +163,7 @@ func TestRollbackFailedCreateWithNoTunnelReturnsWithoutSending(t *testing.T) {
 		t.Fatal("the rollback of a context with no tunnel did not return")
 	}
 
-	if err := f.upf.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
-		t.Fatalf("setting the read deadline: %v", err)
-	}
-	if n, _, err := f.upf.ReadFromUDP(make([]byte, 2048)); err == nil {
+	if n, sent := f.sentBeforeNow(t); sent {
 		t.Errorf("a %d-byte message was sent for a context that holds nothing", n)
 	}
 }
@@ -191,10 +214,7 @@ func TestRollbackFailedCreateSkipsALegThatNeverAcknowledged(t *testing.T) {
 	if f.smContext.Tunnel != nil {
 		t.Errorf("the tunnel was not released")
 	}
-	if err := f.upf.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
-		t.Fatalf("setting the read deadline: %v", err)
-	}
-	if n, _, err := f.upf.ReadFromUDP(make([]byte, 2048)); err == nil {
+	if n, sent := f.sentBeforeNow(t); sent {
 		t.Errorf("a %d-byte message was sent to a node that holds no session", n)
 	}
 }
@@ -212,6 +232,10 @@ func TestRollbackFailedCreateDeletesTheSessionOfAnFqdnUpfWhoseAddressMoved(t *te
 	node.UPF.NodeID = *smf_context.NewNodeID(fqdn)
 	f.smContext.PFCPContext["127.0.0.1"].NodeID = node.UPF.NodeID
 	smf_context.InsertDnsHostIp(fqdn, net.ParseIP("127.0.0.2"))
+	// The fixture removes the UPF by the address it was registered under, which no longer names it.
+	// Left registered, every later lookup or removal ranging the registry resolves this name, and a
+	// lookup that misses the cache goes to DNS, so -count would slow each iteration further.
+	t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID) })
 	moved, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: port})
 	if err != nil {
 		t.Skipf("no second loopback address to move the UPF to: %v", err)
@@ -252,11 +276,12 @@ func TestRollbackFailedCreateStopsWaitingForAVerdictThatNeverComes(t *testing.T)
 	// The fixture queues a verdict ahead of the wait; take it back, so that nothing answers.
 	<-f.smContext.SBIPFCPCommunicationChan
 	prev := rollbackVerdictTimeout
-	rollbackVerdictTimeout = 100 * time.Millisecond
+	rollbackVerdictTimeout = 40 * time.Millisecond
 	t.Cleanup(func() { rollbackVerdictTimeout = prev })
-	// Longer than the bound, so that it is the bound that ends the wait and not the transport's.
+	// Six times the bound, so that it is the bound that ends the wait and not the transport's. The
+	// cleanup waits the transport's timeout out, so it is what this test costs.
 	retries, reqTimeout, rspTimeout := udp.GetRetryTimingForTest()
-	udp.SetRetryTimingForTest(1, 600*time.Millisecond, 600*time.Millisecond)
+	udp.SetRetryTimingForTest(1, 240*time.Millisecond, 240*time.Millisecond)
 	t.Cleanup(func() { udp.SetRetryTimingForTest(retries, reqTimeout, rspTimeout) })
 
 	done := make(chan struct{})
@@ -284,13 +309,16 @@ func TestRollbackFailedCreateDoesNotTakeAStaleEstablishmentVerdictForTheAnswer(t
 	<-f.smContext.SBIPFCPCommunicationChan
 	f.smContext.SBIPFCPCommunicationChan <- smf_context.SessionEstablishFailed
 
-	const bound = 300 * time.Millisecond
+	// A wait ended by the stale verdict returns at once, well inside bound/2 even under -race; a
+	// correct one cannot return before the bound's timer fires.
+	const bound = 120 * time.Millisecond
 	prev := rollbackVerdictTimeout
 	rollbackVerdictTimeout = bound
 	t.Cleanup(func() { rollbackVerdictTimeout = prev })
-	// Longer than the bound, so that nothing but the bound can end the wait.
+	// Longer than the bound, so that nothing but the bound can end the wait. The cleanup waits the
+	// transport's timeout out, so it is what this test costs.
 	retries, reqTimeout, rspTimeout := udp.GetRetryTimingForTest()
-	udp.SetRetryTimingForTest(1, 800*time.Millisecond, 800*time.Millisecond)
+	udp.SetRetryTimingForTest(1, 320*time.Millisecond, 320*time.Millisecond)
 	t.Cleanup(func() { udp.SetRetryTimingForTest(retries, reqTimeout, rspTimeout) })
 
 	start := time.Now()

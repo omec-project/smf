@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -361,13 +362,27 @@ func TestALateRadioAnswerDoesNotCorrectTheModificationAfterIt(t *testing.T) {
 	// The second modification's radio has not answered yet either, so an answer arriving now is
 	// taken as one this session is waiting for.
 	s.sm.SMLock.Lock()
-	second, pending := s.sm.T3591, s.sm.SmPolicyUpdates[0]
+	second, pending, gen := s.sm.T3591, s.sm.SmPolicyUpdates[0], s.sm.NwModificationGen
 	s.sm.RanAnswerPending = true
 	s.sm.SMLock.Unlock()
 
+	// Everything the late answer queues for the session is waited for, so that a correction it
+	// started -- realignment and correction both run as session tasks -- has run before the count
+	// is read. A task queued by a task is counted before the one queuing it is done.
+	var tasks sync.WaitGroup
+	originalQueue := queueSessionTask
+	t.Cleanup(func() { queueSessionTask = originalQueue })
+	queueSessionTask = func(sm *smf_context.SMContext, task func()) {
+		tasks.Add(1)
+		originalQueue(sm, func() {
+			defer tasks.Done()
+			task()
+		})
+	}
+
 	// The first modification's answer, refusing one of its flows, arrives late.
 	deliverModifyResponse(t, s.sm, craftModifyResponseTransfer(t, []int64{1}, []int64{2}))
-	time.Sleep(100 * time.Millisecond)
+	tasks.Wait()
 
 	if got := corrections.Load(); got != 0 {
 		t.Errorf("%d corrections were started for the first modification after the second had begun", got)
@@ -375,6 +390,11 @@ func TestALateRadioAnswerDoesNotCorrectTheModificationAfterIt(t *testing.T) {
 
 	s.sm.SMLock.Lock()
 	defer s.sm.SMLock.Unlock()
+	// Set when a correction is committed to, before it is queued -- or held for a quiet interval,
+	// which tasks.Wait would not see.
+	if s.sm.NwModificationGen != gen {
+		t.Errorf("modifications started = %d after the late answer, want %d: a correction was committed to", s.sm.NwModificationGen, gen)
+	}
 	if s.sm.T3591 != second {
 		t.Error("the second modification's T3591 was replaced")
 	}

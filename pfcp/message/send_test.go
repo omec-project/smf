@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,21 @@ import (
 	pfcp_message "github.com/wmnsk/go-pfcp/message"
 	"go.uber.org/zap"
 )
+
+// TestMain shortens the PFCP retry timing for every test in the package before any of them sends.
+// A transaction reads the timing once when it starts, and at the production values a response's
+// transaction stays alive for ResendResponseTimeOutPeriod (15s) to absorb retransmissions. Tests
+// that call udp.WaitForAllTransactions wait on every transaction in the binary, not just their
+// own, so one response sent earlier in the run cost them 15s each -- about five minutes under
+// -count=20. No test here waits on a peer's answer, so nothing depends on the longer timing.
+//
+// Draining before exit keeps a transaction's error handler from running after the last test.
+func TestMain(m *testing.M) {
+	udp.SetRetryTimingForTest(1, 50*time.Millisecond, 50*time.Millisecond)
+	code := m.Run()
+	udp.WaitForAllTransactions()
+	os.Exit(code)
+}
 
 var initTestSmfConfigOnce sync.Once
 
@@ -486,10 +502,12 @@ func unansweredUserPlane(t *testing.T, state context.SMContextState) (context.No
 
 	initTestSmfConfig()
 
+	// Restore what was set before, not the production values: TestMain keeps the whole package on
+	// short timing, and putting the 15s response window back would slow every test after this one.
+	retries, requestTimeout, responseTimeout := udp.GetRetryTimingForTest()
 	udp.SetRetryTimingForTest(1, 50*time.Millisecond, 50*time.Millisecond)
 	t.Cleanup(func() {
-		udp.SetRetryTimingForTest(udp.NumOfResend,
-			udp.ResendRequestTimeOutPeriod*time.Second, udp.ResendResponseTimeOutPeriod*time.Second)
+		udp.SetRetryTimingForTest(retries, requestTimeout, responseTimeout)
 	})
 
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
@@ -526,6 +544,20 @@ func awaitVerdict(smContext *context.SMContext) (context.PFCPSessionResponseStat
 	case verdict := <-smContext.SBIPFCPCommunicationChan:
 		return verdict, true
 	case <-time.After(2 * time.Second):
+		return 0, false
+	}
+}
+
+// verdictLeftBehind waits until every transaction has ended and its error handler has run, then
+// reports whatever that left on the session's channel. Waiting for the handler, rather than for a
+// fixed window to pass, is what proves nothing was queued: once the transaction is gone nothing
+// else can queue a verdict for it.
+func verdictLeftBehind(smContext *context.SMContext) (context.PFCPSessionResponseStatus, bool) {
+	udp.WaitForAllTransactions()
+	select {
+	case verdict := <-smContext.SBIPFCPCommunicationChan:
+		return verdict, true
+	default:
 		return 0, false
 	}
 }
@@ -582,7 +614,7 @@ func TestATimeoutNobodyIsWaitingForLeavesNothingBehind(t *testing.T) {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
-	if verdict, arrived := awaitVerdict(smContext); arrived {
+	if verdict, arrived := verdictLeftBehind(smContext); arrived {
 		t.Errorf("%v was left on the channel of a session nothing was waiting on", verdict)
 	}
 }
@@ -623,7 +655,7 @@ func TestAnUnawaitedModificationDoesNotAnswerAnotherExchange(t *testing.T) {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
-	if verdict, arrived := awaitVerdict(smContext); arrived {
+	if verdict, arrived := verdictLeftBehind(smContext); arrived {
 		t.Errorf("%v from a request nobody awaited was handed to the exchange waiting on the session", verdict)
 	}
 }

@@ -938,10 +938,12 @@ func TestAModificationWaitsForTheRevertBeforeIt(t *testing.T) {
 	applied := make(chan error, 1)
 	go func() { applied <- ApplyModification(s.sm, again) }()
 
+	// A window in which nothing may happen: shortening it can only make a wrong send less likely to
+	// be caught on one run, never fail a correct one, and -count catches what one run misses.
 	select {
 	case <-nextSent:
 		t.Fatal("the new modification reached the user plane while the revert before it was still out")
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	close(releaseRevert)

@@ -1706,7 +1706,7 @@ func TestAStoredSessionIsDeletedOnlyAtTheIncarnationThatAcknowledgedIt(t *testin
 			if !waitGone(t, db, a.Ref) {
 				t.Errorf("the stored session was not released")
 			}
-			if msg, ok := readPfcpWithin(upfConn, 300*time.Millisecond); ok {
+			if msg, ok := sentBeforeNow(t, upfConn); ok {
 				t.Errorf("the user plane received message type %d for SEID %d, want none", msg.MessageType(), msg.SEID())
 			}
 			stillHeld(t, upf, live)
@@ -1806,8 +1806,11 @@ func startSmfPfcpSocket(t *testing.T) {
 
 	self.CPNodeID = *context.NewNodeID("127.0.0.1")
 	self.PFCPPort = port
+	// Run binds the socket before it returns, so anything sent from here on is sent from it.
 	udp.Run(func(*udp.Message) {})
-	time.Sleep(50 * time.Millisecond) // let the listener bind before anything is sent
+	if server := udp.GetServer(); server == nil || server.Conn == nil {
+		t.Fatal("the SMF's PFCP socket did not start")
+	}
 
 	t.Cleanup(func() {
 		udp.WaitForAllTransactions()
@@ -1823,19 +1826,39 @@ func startSmfPfcpSocket(t *testing.T) {
 	})
 }
 
-// readPfcpWithin returns the next message the user plane receives within d, if one arrives.
-func readPfcpWithin(conn *net.UDPConn, d time.Duration) (message.Message, bool) {
-	if err := conn.SetReadDeadline(time.Now().Add(d)); err != nil {
-		return nil, false
+// flushMarker is not a PFCP message: the version bits of a PFCP header are 1, and these are not.
+var flushMarker = []byte{0xff, 'f', 'l', 'u', 's', 'h'}
+
+// sentBeforeNow returns the first message the SMF sent the user plane before this call, if it sent
+// any. It waits for every PFCP transaction to end -- a request is written on its transaction's
+// goroutine, so after that every request the SMF made has been written -- then sends a marker from
+// the SMF's own socket behind them and reads up to it. Reading up to the marker, rather than
+// waiting out a window in which nothing arrives, is what makes "nothing was sent" an answer rather
+// than a guess about how long a send takes.
+func sentBeforeNow(t *testing.T, conn *net.UDPConn) (message.Message, bool) {
+	t.Helper()
+	udp.WaitForAllTransactions()
+	server := udp.GetServer()
+	if server == nil || server.Conn == nil {
+		t.Fatal("the SMF's PFCP socket is not running")
+	}
+	if _, err := server.Conn.WriteToUDP(flushMarker, conn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("sending the flush marker: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("setting a read deadline: %v", err)
 	}
 	buf := make([]byte, 4096)
 	n, _, err := conn.ReadFromUDP(buf)
 	if err != nil {
+		t.Fatalf("the flush marker did not arrive: %v", err)
+	}
+	if bytes.Equal(buf[:n], flushMarker) {
 		return nil, false
 	}
 	msg, err := message.Parse(buf[:n])
 	if err != nil {
-		return nil, false
+		t.Fatalf("parsing what the user plane received: %v", err)
 	}
 	return msg, true
 }

@@ -394,7 +394,11 @@ func TestAReleasedSessionIsNoLongerResolvable(t *testing.T) {
 // rejected, and a rejection is indistinguishable from a session the UPF will not accept.
 func associatedUpfAt(t *testing.T, nodeIP string) {
 	t.Helper()
-	upf := context.NewUPF(context.NewNodeID(nodeIP), nil)
+	nodeID := context.NewNodeID(nodeIP)
+	upf := context.NewUPF(nodeID, nil)
+	// The registry is package-global: a UPF left in it is ranged over by every later lookup and
+	// removal, so under -count each iteration would run slower than the one before.
+	t.Cleanup(func() { context.RemoveUPFNodeByNodeID(*nodeID) })
 	upf.UPFStatus = context.AssociatedSetUpSuccess
 	upf.RecoveryTimeStamp = context.RecoveryTimeStamp{RecoveryTimeStamp: time.Now()}
 }
