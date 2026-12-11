@@ -62,16 +62,7 @@ func TestAUpDeactivationUpdatesOnlyTheFARsOfActivatedPaths(t *testing.T) {
 	activeFAR := smContext.Tunnel.DataPathPool[1].FirstDPNode.DownLinkTunnel.PDR["default"].FAR
 	neverSent := addPathThatNeverActivated(smContext)
 
-	request := models.UpdateSmContextRequest{}
-	data := models.NewSmContextUpdateData()
-	data.SetUpCnxState(models.UPCNXSTATE_DEACTIVATED)
-	request.SetJsonData(*data)
-
-	awaitHandler(t, func() {
-		if err := HandlePDUSessionSMContextUpdate(&transaction.Transaction{Req: request, Ctxt: smContext}); err != nil {
-			t.Errorf("the update was not answered: %v", err)
-		}
-	})
+	deactivateUpConnection(t, smContext)
 
 	if len(*sent) != 1 || len((*sent)[0]) != 1 || (*sent)[0][0] != activeFAR {
 		t.Fatalf("the modifications carried FARs %+v, want one carrying only the activated path's", *sent)
@@ -79,6 +70,76 @@ func TestAUpDeactivationUpdatesOnlyTheFARsOfActivatedPaths(t *testing.T) {
 
 	if neverSent.State != smf_context.RULE_INITIAL {
 		t.Errorf("the FAR of the path that is not activated is in state %v, want it left RULE_INITIAL", neverSent.State)
+	}
+}
+
+// deactivateUpConnection sends the session the AMF's update deactivating its user plane
+// connection, as an AN release does, and returns the transaction holding the answer.
+func deactivateUpConnection(t *testing.T, smContext *smf_context.SMContext) *transaction.Transaction {
+	t.Helper()
+
+	request := models.UpdateSmContextRequest{}
+	data := models.NewSmContextUpdateData()
+	data.SetUpCnxState(models.UPCNXSTATE_DEACTIVATED)
+	request.SetJsonData(*data)
+
+	txn := &transaction.Transaction{Req: request, Ctxt: smContext}
+	awaitHandler(t, func() {
+		if err := HandlePDUSessionSMContextUpdate(txn); err != nil {
+			t.Errorf("the update was not answered: %v", err)
+		}
+	})
+
+	return txn
+}
+
+// With no activated path there is no downlink rule on the user plane to buffer. A modification sent
+// anyway changes nothing, and is answered "Session context not found" if no path ever activated --
+// which turned a deactivation with no work into an error answer carrying a PDU Session Release
+// Command. None is sent: the deactivation is accepted and the session left active.
+func TestAUpDeactivationWithNoActivatedPathSendsNoModification(t *testing.T) {
+	smContext := sessionTheUserPlaneAnswers(t, smf_context.SessionUpdateSuccess)
+	sent := recordModifications(t)
+
+	smContext.Tunnel.DataPathPool[1].Activated = false
+	neverSent := addPathThatNeverActivated(smContext)
+
+	txn := deactivateUpConnection(t, smContext)
+
+	if len(*sent) != 0 {
+		t.Fatalf("%d modifications were sent for a session with no activated path, want none", len(*sent))
+	}
+
+	if neverSent.State != smf_context.RULE_INITIAL {
+		t.Errorf("the FAR of the path that is not activated is in state %v, want it left RULE_INITIAL", neverSent.State)
+	}
+
+	rsp, ok := txn.Rsp.(*httpwrapper.Response)
+	if !ok || rsp.Status != http.StatusOK {
+		t.Fatalf("the update was answered with %+v, want 200", txn.Rsp)
+	}
+
+	body, ok := rsp.Body.(models.UpdateSmContext200Response)
+	if !ok {
+		t.Fatalf("the update was answered with a body of type %T, want UpdateSmContext200Response", rsp.Body)
+	}
+
+	jsonData := body.GetJsonData()
+	if got := jsonData.GetUpCnxState(); got != models.UPCNXSTATE_DEACTIVATED {
+		t.Errorf("the answer carries UP connection state %v, want %v", got, models.UPCNXSTATE_DEACTIVATED)
+	}
+
+	if smContext.SMContextState != smf_context.SmStateActive {
+		t.Errorf("state = %s, want the session left active", smContext.SMContextState)
+	}
+
+	if !smContext.PendingUPFIsEmpty() {
+		t.Errorf("PendingUPF = %v, want nothing awaited", smContext.PendingUPF)
+	}
+
+	// The verdict the fixture queued is still there: nothing read the session's channel.
+	if got := len(smContext.SBIPFCPCommunicationChan); got != 1 {
+		t.Errorf("the session's PFCP channel holds %d answers, want the queued one left unread", got)
 	}
 }
 
