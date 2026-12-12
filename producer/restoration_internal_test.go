@@ -20,6 +20,9 @@ const (
 func sessionOn(t *testing.T, supi string, psi int32, nodeIPs ...string) *context.SMContext {
 	t.Helper()
 	smContext := context.NewSMContext(supi, psi)
+	// The pool is package-global, and the restoration sweeps range all of it: a session left in it is
+	// swept again by every later test, and under -count by every iteration after this one.
+	t.Cleanup(func() { context.RemoveSMContext(smContext.Ref) })
 	smContext.Tunnel = &context.UPTunnel{DataPathPool: context.DataPathPool{}}
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
@@ -394,7 +397,11 @@ func TestAReleasedSessionIsNoLongerResolvable(t *testing.T) {
 // rejected, and a rejection is indistinguishable from a session the UPF will not accept.
 func associatedUpfAt(t *testing.T, nodeIP string) {
 	t.Helper()
-	upf := context.NewUPF(context.NewNodeID(nodeIP), nil)
+	nodeID := context.NewNodeID(nodeIP)
+	upf := context.NewUPF(nodeID, nil)
+	// The registry is package-global: a UPF left in it is ranged over by every later lookup and
+	// removal, so under -count each iteration would run slower than the one before.
+	t.Cleanup(func() { context.RemoveUPFNodeByNodeID(*nodeID) })
 	upf.UPFStatus = context.AssociatedSetUpSuccess
 	upf.RecoveryTimeStamp = context.RecoveryTimeStamp{RecoveryTimeStamp: time.Now()}
 }
@@ -768,6 +775,8 @@ func TestAPanicWhileReleasingDoesNotLeaveTheSessionLocked(t *testing.T) {
 	}
 
 	if !smContext.SMLock.TryLock() {
+		// Let go of it for the release, so that the session's cleanup, which takes it, can finish.
+		smContext.SMLock.Unlock()
 		t.Fatalf("the session's lock was not released; every later sweep would skip it as unexaminable " +
 			"and it could never be restored or released again")
 	}

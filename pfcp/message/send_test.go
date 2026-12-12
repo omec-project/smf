@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,22 @@ import (
 	pfcp_message "github.com/wmnsk/go-pfcp/message"
 	"go.uber.org/zap"
 )
+
+// TestMain shortens the PFCP retry timing for every test in the package before any of them sends.
+// A transaction reads the timing once when it starts, and at the production values a response's
+// transaction stays alive for ResendResponseTimeOutPeriod (15s) to absorb retransmissions. Tests
+// that call udp.WaitForAllTransactions wait on every transaction in the binary, not just their
+// own, so one response sent earlier in the run cost them 15s each -- about five minutes under
+// -count=20. No test here waits on a peer's answer, so nothing depends on the longer timing.
+//
+// No transaction outlives its test: setTestServer drains them before the test's server is put back.
+// That drain waits out each unanswered request's timeout, so the timeout is the 1ms the restoration
+// fixtures use; unansweredUserPlane sets its own, longer one for the tests that check what a timeout
+// leaves behind.
+func TestMain(m *testing.M) {
+	udp.SetRetryTimingForTest(1, time.Millisecond, time.Millisecond)
+	os.Exit(m.Run())
+}
 
 var initTestSmfConfigOnce sync.Once
 
@@ -43,7 +60,11 @@ func setTestServer(t *testing.T, server *udp.PfcpServer) {
 	t.Helper()
 	originalServer := udp.GetServer()
 	udp.SetServer(server)
+	// The test's transactions are drained before the server they were sent from is put back, and
+	// before its socket is closed: a test registers that close ahead of this, so it runs after. The
+	// drain is in the test, not after the run, where -test.timeout no longer bounds it.
 	t.Cleanup(func() {
+		udp.WaitForAllTransactions()
 		udp.SetServer(originalServer)
 	})
 }
@@ -64,11 +85,11 @@ func TestSendPfcpAssociationSetupRequest(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -91,11 +112,11 @@ func TestSendPfcpAssociationSetupResponse(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -151,11 +172,11 @@ func TestSendPfcpSessionEstablishmentRequestUpNodeExists(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -192,11 +213,11 @@ func TestSendPfcpSessionEstablishmentRequestUpNodeDoesNotExist(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -246,11 +267,11 @@ func TestSendPfcpSessionModificationRequest(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -295,11 +316,11 @@ func TestSendPfcpSessionDeletionRequest(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -328,11 +349,11 @@ func TestSendPfcpSessionReportResponse(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -363,11 +384,11 @@ func TestSendHeartbeatRequest(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -396,11 +417,11 @@ func TestSendHeartbeatResponse(t *testing.T) {
 		t.Fatalf("error listening on UDP: %v", err)
 	}
 
-	defer func() {
-		if err = conn.Close(); err != nil {
-			t.Logf("error closing connection: %v", err)
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Logf("error closing connection: %v", closeErr)
 		}
-	}()
+	})
 
 	setTestServer(t, &udp.PfcpServer{
 		Conn: conn,
@@ -484,12 +505,19 @@ func TestSendPfcpMsgToAdapter(t *testing.T) {
 func unansweredUserPlane(t *testing.T, state context.SMContextState) (context.NodeID, *context.SMContext, uint16) {
 	t.Helper()
 
+	// A request an earlier test left in flight to 127.0.0.1 times out on its own schedule, and its
+	// handler takes back that request's pending entry: during one of these tests, that moves the
+	// count a test takes as its baseline. Drained here, before any test records one.
+	udp.WaitForAllTransactions()
+
 	initTestSmfConfig()
 
+	// Restore what was set before, not the production values: TestMain keeps the whole package on
+	// short timing, and putting the 15s response window back would slow every test after this one.
+	retries, requestTimeout, responseTimeout := udp.GetRetryTimingForTest()
 	udp.SetRetryTimingForTest(1, 50*time.Millisecond, 50*time.Millisecond)
 	t.Cleanup(func() {
-		udp.SetRetryTimingForTest(udp.NumOfResend,
-			udp.ResendRequestTimeOutPeriod*time.Second, udp.ResendResponseTimeOutPeriod*time.Second)
+		udp.SetRetryTimingForTest(retries, requestTimeout, responseTimeout)
 	})
 
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
@@ -516,6 +544,14 @@ func unansweredUserPlane(t *testing.T, state context.SMContextState) (context.No
 	pfcpContext.RemoteSEID = 0xdead0000 + pfcpContext.LocalSEID
 
 	smContext.SMContextState = state
+	// Removed once the drain below has run, since the requests' handlers look the session up. Left
+	// in the pool, one more session would be held on every run of every test that uses this.
+	t.Cleanup(func() { context.RemoveSMContext(smContext.Ref) })
+
+	// Registered last, so it runs first: this test's requests time out, and their handlers run,
+	// before the socket, server and timing they read are taken away, and none is left in flight
+	// into a later test.
+	t.Cleanup(udp.WaitForAllTransactions)
 
 	return *upNodeID, smContext, uint16(conn.LocalAddr().(*net.UDPAddr).Port)
 }
@@ -526,6 +562,20 @@ func awaitVerdict(smContext *context.SMContext) (context.PFCPSessionResponseStat
 	case verdict := <-smContext.SBIPFCPCommunicationChan:
 		return verdict, true
 	case <-time.After(2 * time.Second):
+		return 0, false
+	}
+}
+
+// verdictLeftBehind waits until every transaction has ended and its error handler has run, then
+// reports whatever that left on the session's channel. Waiting for the handler, rather than for a
+// fixed window to pass, is what proves nothing was queued: once the transaction is gone nothing
+// else can queue a verdict for it.
+func verdictLeftBehind(smContext *context.SMContext) (context.PFCPSessionResponseStatus, bool) {
+	udp.WaitForAllTransactions()
+	select {
+	case verdict := <-smContext.SBIPFCPCommunicationChan:
+		return verdict, true
+	default:
 		return 0, false
 	}
 }
@@ -582,7 +632,7 @@ func TestATimeoutNobodyIsWaitingForLeavesNothingBehind(t *testing.T) {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
-	if verdict, arrived := awaitVerdict(smContext); arrived {
+	if verdict, arrived := verdictLeftBehind(smContext); arrived {
 		t.Errorf("%v was left on the channel of a session nothing was waiting on", verdict)
 	}
 }
@@ -623,7 +673,7 @@ func TestAnUnawaitedModificationDoesNotAnswerAnotherExchange(t *testing.T) {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
-	if verdict, arrived := awaitVerdict(smContext); arrived {
+	if verdict, arrived := verdictLeftBehind(smContext); arrived {
 		t.Errorf("%v from a request nobody awaited was handed to the exchange waiting on the session", verdict)
 	}
 }

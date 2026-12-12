@@ -200,6 +200,8 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	setupTest()
+	removeCoverDir := shareCoverDir()
 	exitVal := m.Run()
+	removeCoverDir()
 	os.Exit(exitVal)
 }
