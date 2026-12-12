@@ -4,15 +4,20 @@
 package producer
 
 import (
-	"bytes"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/pfcp/udp"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/wmnsk/go-pfcp/message"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // rollbackFixture is a create-pending session whose only UPF accepted its leg, with the SMF's PFCP
@@ -59,8 +64,24 @@ func newRollbackFixture(t *testing.T) *rollbackFixture {
 	t.Cleanup(func() { _ = upfConn.Close() })
 
 	nodeID := smf_context.NewNodeID(ip)
+	// The registry removes by NodeID, the first record it finds under it, so this fixture's UPF can be
+	// removed exactly only while it is the one registered there. Another is one an earlier test left
+	// behind, and removing this one could take that instead and leave this one registered.
+	if other := smf_context.RetrieveUPFNodeByNodeID(*nodeID); other != nil {
+		t.Fatalf("a UPF at %s is already registered, left behind by an earlier test", ip)
+	}
 	upf := smf_context.NewUPF(nodeID, nil)
-	t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(*nodeID) })
+	// The one removal of this UPF. A test can move its NodeID, so it is put back to the NodeID the UPF
+	// was registered under first: removed under the moved one, a name would be resolved to find it.
+	t.Cleanup(func() {
+		upf.NodeID = *nodeID
+		smf_context.RemoveUPFNodeByNodeID(*nodeID)
+		for _, registered := range smf_context.RegisteredUPFs() {
+			if registered == upf {
+				t.Errorf("the fixture's UPF is still registered; another record at %s was removed in its place", ip)
+			}
+		}
+	})
 	upf.Port = uint16(upfConn.LocalAddr().(*net.UDPAddr).Port)
 
 	// No rules on the tunnel: deactivation then has nothing to send, so the only message on the wire
@@ -89,29 +110,171 @@ func newRollbackFixture(t *testing.T) *rollbackFixture {
 	return &rollbackFixture{smContext: smContext, upf: upfConn, remoteSEID: remoteSEID}
 }
 
-// flushMarker is not a PFCP message: the version bits of a PFCP header are 1, and these are not.
-var flushMarker = []byte{0xff, 'f', 'l', 'u', 's', 'h'}
+// rollbackWatchdog is how long a test lets a rollback run before it is taken to be stuck.
+const rollbackWatchdog = 5 * time.Second
 
-// sentBeforeNow reports the size of the first datagram the SMF sent the UPF before this call, if it
-// sent any. A request is written on its transaction's goroutine, so once every transaction has ended
-// every request has been written; a marker sent from the SMF's socket behind them is then read, and
-// anything ahead of it was sent. That answers "was nothing sent" without waiting out a window and
-// guessing that a send would have arrived inside it.
-func (f *rollbackFixture) sentBeforeNow(t *testing.T) (int, bool) {
+// pfcpMessagesSent reports how many PFCP messages, of any type, the SMF has handed to its PFCP
+// sender, as the sender counts them: on the N4 "Out" counter, when the send is made. Read there
+// rather than off the wire, a message is seen however its datagram fares -- delivered late, out of
+// order or not at all. A timeout or a failed write is what became of a send already counted, so it
+// is not counted again.
+func pfcpMessagesSent(t *testing.T) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gathering metrics: %v", err)
+	}
+	var sent float64
+	for _, family := range families {
+		if family.GetName() != "n4_messages_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["direction"] != "Out" {
+				continue
+			}
+			if reason := labels["reason"]; reason == udp.ReasonTimeout || reason == udp.ReasonWriteError {
+				continue
+			}
+			sent += metric.GetCounter().GetValue()
+		}
+	}
+	return sent
+}
+
+// countPfcpMessagesSent starts counting the PFCP messages the SMF sends, and returns how many it has
+// sent since. Transactions from before are drained first, so a late timeout of one of theirs is not
+// counted as this test's.
+func countPfcpMessagesSent(t *testing.T) func() float64 {
 	t.Helper()
 	udp.WaitForAllTransactions()
-	if _, err := udp.GetServer().Conn.WriteToUDP(flushMarker, f.upf.LocalAddr().(*net.UDPAddr)); err != nil {
-		t.Fatalf("sending the flush marker: %v", err)
+	before := pfcpMessagesSent(t)
+	return func() float64 {
+		t.Helper()
+		return pfcpMessagesSent(t) - before
 	}
-	if err := f.upf.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatalf("setting the read deadline: %v", err)
+}
+
+// rollBack runs RollbackFailedCreate and reports whether it returned within rollbackWatchdog. One
+// still waiting on its verdict then is handed one, so that it lets go of SMLock -- which the
+// cleanups take -- and the test fails with a reason, instead of only on its process's deadline. A
+// rollback stuck elsewhere is not freed by that, so a test calling this runs isolated (runsIsolated, in isolated_test.go).
+func (f *rollbackFixture) rollBack() bool {
+	done := make(chan struct{})
+	go func() {
+		RollbackFailedCreate(f.smContext)
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(rollbackWatchdog):
 	}
-	buf := make([]byte, 2048)
-	n, _, err := f.upf.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("the flush marker did not arrive: %v", err)
+	select {
+	case f.smContext.SBIPFCPCommunicationChan <- smf_context.SessionReleaseFailed:
+	case <-done:
 	}
-	return n, !bytes.Equal(buf[:n], flushMarker)
+	<-done
+	return false
+}
+
+// verdictLeftQueued reports a verdict still on the session's channel once the rollback has returned.
+// Nothing the rollback sends is answered with one, so a verdict there is one the rollback should
+// have discarded -- and the next exchange on the session would read it for its own answer.
+func (f *rollbackFixture) verdictLeftQueued() (smf_context.PFCPSessionResponseStatus, bool) {
+	select {
+	case verdict := <-f.smContext.SBIPFCPCommunicationChan:
+		return verdict, true
+	default:
+		return 0, false
+	}
+}
+
+// rollbackWarnings records what the rollback reports at warning level and above, which is where it
+// says why its wait ended without a verdict.
+func (f *rollbackFixture) rollbackWarnings() *observer.ObservedLogs {
+	core, logs := observer.New(zapcore.WarnLevel)
+	f.smContext.SubPfcpLog = zap.New(core).Sugar()
+	return logs
+}
+
+// endedOnItsOwnDeadline reports whether the rollback's wait was ended by its own bound, as it says
+// when it is.
+func endedOnItsOwnDeadline(logs *observer.ObservedLogs) bool {
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, "no verdict on the pfcp session release") {
+			return true
+		}
+	}
+	return false
+}
+
+// answerTheDeletionWithoutAVerdict has the UPF answer the rollback's deletion, through a real SMF
+// socket that drops what it receives once matched to its transaction. The answer ends the PFCP
+// transaction, so neither a response handler nor the transaction's timeout handler queues a verdict
+// for the session: what ends the rollback's wait can then only be its own bound.
+//
+// The transport's timeout is set beyond rollbackWatchdog, so that if the answer is not matched it
+// cannot end the wait either; the cleanup requires that it was matched.
+func (f *rollbackFixture) answerTheDeletionWithoutAVerdict(t *testing.T) {
+	t.Helper()
+	retries, reqTimeout, rspTimeout := udp.GetRetryTimingForTest()
+	udp.SetRetryTimingForTest(1, 2*rollbackWatchdog, 2*rollbackWatchdog)
+	t.Cleanup(func() { udp.SetRetryTimingForTest(retries, reqTimeout, rspTimeout) })
+
+	matched := make(chan struct{})
+	var once sync.Once
+	startSmfPfcpSocketDispatching(t, func(m *udp.Message) {
+		if m.PfcpMessage.MessageType() == message.MsgTypeSessionDeletionResponse {
+			once.Do(func() { close(matched) })
+		}
+	})
+
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		if err := f.upf.SetReadDeadline(time.Now().Add(rollbackWatchdog)); err != nil {
+			t.Errorf("setting the read deadline: %v", err)
+			return
+		}
+		buf := make([]byte, 2048)
+		n, from, err := f.upf.ReadFromUDP(buf)
+		if err != nil {
+			t.Errorf("the UPF was sent no deletion to answer: %v", err)
+			return
+		}
+		request, err := message.Parse(buf[:n])
+		if err != nil {
+			t.Errorf("parsing what the UPF was sent: %v", err)
+			return
+		}
+		if request.MessageType() != message.MsgTypeSessionDeletionRequest {
+			t.Errorf("the UPF was sent message type %d, want a Session Deletion Request", request.MessageType())
+			return
+		}
+		response, err := message.NewSessionDeletionResponse(0, 0, 0, request.Sequence(), 0).Marshal()
+		if err != nil {
+			t.Errorf("encoding the UPF's answer: %v", err)
+			return
+		}
+		if _, err := f.upf.WriteToUDP(response, from); err != nil {
+			t.Errorf("sending the UPF's answer: %v", err)
+		}
+	}()
+	// Registered after the socket's cleanup, so it runs first: the answer is in, and matched, before
+	// the socket it goes to is closed.
+	t.Cleanup(func() {
+		<-answered
+		select {
+		case <-matched:
+		case <-time.After(rollbackWatchdog):
+			t.Error("the SMF never matched the UPF's answer to its deletion, so the transaction was not ended by it")
+		}
+	})
 }
 
 // A create that fails as a whole -- another UPF rejected its leg, or this one was lost to a restart
@@ -119,6 +282,7 @@ func (f *rollbackFixture) sentBeforeNow(t *testing.T) (int, bool) {
 // so nothing could delete it afterwards, and the rule allocations are never given back.
 func TestRollbackFailedCreateDeletesTheAcceptedLegAndReleasesTheTunnel(t *testing.T) {
 	f := newRollbackFixture(t)
+	sent := countPfcpMessagesSent(t)
 
 	RollbackFailedCreate(f.smContext)
 
@@ -145,48 +309,56 @@ func TestRollbackFailedCreateDeletesTheAcceptedLegAndReleasesTheTunnel(t *testin
 	if deletion.SEID() != f.remoteSEID {
 		t.Errorf("the deletion is addressed to SEID %#x, want the UPF's own %#x", deletion.SEID(), f.remoteSEID)
 	}
+	// Nothing answers it, so it times out; drained, that timeout is recorded too. The counter the
+	// no-send tests read counts the deletion once, and not its timeout as a second send.
+	udp.WaitForAllTransactions()
+	if n := sent(); n != 1 {
+		t.Errorf("%v PFCP message(s) counted for the one deletion sent, once timed out", n)
+	}
 }
 
 // Nothing is held by a context with no tunnel, and it must not wait for an answer that cannot come.
 func TestRollbackFailedCreateWithNoTunnelReturnsWithoutSending(t *testing.T) {
+	if !runsIsolated(t) {
+		return
+	}
 	f := newRollbackFixture(t)
 	f.smContext.Tunnel = nil
+	// The fixture queues a verdict ahead of the wait; take it back, so that a rollback waiting when it
+	// should not is left waiting, and fails, instead of reading it.
+	<-f.smContext.SBIPFCPCommunicationChan
 
-	done := make(chan struct{})
-	go func() {
-		RollbackFailedCreate(f.smContext)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
+	sent := countPfcpMessagesSent(t)
+	if !f.rollBack() {
 		t.Fatal("the rollback of a context with no tunnel did not return")
 	}
 
-	if n, sent := f.sentBeforeNow(t); sent {
-		t.Errorf("a %d-byte message was sent for a context that holds nothing", n)
+	if n := sent(); n != 0 {
+		t.Errorf("%v PFCP message(s) were sent for a context that holds nothing", n)
 	}
 }
 
 // A purged context's teardown belongs to its replacement, and the handlers do not answer its
 // deletions, so waiting on one would never return.
 func TestRollbackFailedCreateLeavesAPurgedContextToItsReplacement(t *testing.T) {
+	if !runsIsolated(t) {
+		return
+	}
 	f := newRollbackFixture(t)
 	f.smContext.LocalPurged.Store(true)
+	// As above: no verdict is queued, so a wait the rollback should not make is not ended by one.
+	<-f.smContext.SBIPFCPCommunicationChan
 
-	done := make(chan struct{})
-	go func() {
-		RollbackFailedCreate(f.smContext)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
+	sent := countPfcpMessagesSent(t)
+	if !f.rollBack() {
 		t.Fatal("the rollback of a purged context did not return")
 	}
 
 	if f.smContext.Tunnel == nil {
 		t.Errorf("the tunnel of a purged context was released by the rollback; the replacement owns that")
+	}
+	if n := sent(); n != 0 {
+		t.Errorf("%v PFCP message(s) were sent for a purged context; its replacement owns the session", n)
 	}
 }
 
@@ -194,28 +366,25 @@ func TestRollbackFailedCreateLeavesAPurgedContextToItsReplacement(t *testing.T) 
 // no SEID of its own to address a deletion to. None is sent, and the release must not wait for an
 // answer to a request that was never made.
 func TestRollbackFailedCreateSkipsALegThatNeverAcknowledged(t *testing.T) {
+	if !runsIsolated(t) {
+		return
+	}
 	f := newRollbackFixture(t)
 	f.smContext.PFCPContext["127.0.0.1"].RemoteSEID = 0
 	// The fixture queues a verdict ahead of the wait; take it back, so that only what the release
 	// itself queues can resume it.
 	<-f.smContext.SBIPFCPCommunicationChan
 
-	done := make(chan struct{})
-	go func() {
-		RollbackFailedCreate(f.smContext)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
+	sent := countPfcpMessagesSent(t)
+	if !f.rollBack() {
 		t.Fatal("the rollback waited for a deletion that was never sent")
 	}
 
 	if f.smContext.Tunnel != nil {
 		t.Errorf("the tunnel was not released")
 	}
-	if n, sent := f.sentBeforeNow(t); sent {
-		t.Errorf("a %d-byte message was sent to a node that holds no session", n)
+	if n := sent(); n != 0 {
+		t.Errorf("%v PFCP message(s) were sent to a node that holds no session", n)
 	}
 }
 
@@ -232,10 +401,6 @@ func TestRollbackFailedCreateDeletesTheSessionOfAnFqdnUpfWhoseAddressMoved(t *te
 	node.UPF.NodeID = *smf_context.NewNodeID(fqdn)
 	f.smContext.PFCPContext["127.0.0.1"].NodeID = node.UPF.NodeID
 	smf_context.InsertDnsHostIp(fqdn, net.ParseIP("127.0.0.2"))
-	// The fixture removes the UPF by the address it was registered under, which no longer names it.
-	// Left registered, every later lookup or removal ranging the registry resolves this name, and a
-	// lookup that misses the cache goes to DNS, so -count would slow each iteration further.
-	t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID) })
 	moved, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: port})
 	if err != nil {
 		t.Skipf("no second loopback address to move the UPF to: %v", err)
@@ -272,30 +437,42 @@ func TestRollbackFailedCreateDeletesTheSessionOfAnFqdnUpfWhoseAddressMoved(t *te
 // can leave nothing to wake it, and the rollback holds SMLock throughout: waiting for good would
 // leave the failed create's context, and the lock, held for good.
 func TestRollbackFailedCreateStopsWaitingForAVerdictThatNeverComes(t *testing.T) {
+	if !runsIsolated(t) {
+		return
+	}
 	f := newRollbackFixture(t)
 	// The fixture queues a verdict ahead of the wait; take it back, so that nothing answers.
 	<-f.smContext.SBIPFCPCommunicationChan
 	prev := rollbackVerdictTimeout
 	rollbackVerdictTimeout = 40 * time.Millisecond
 	t.Cleanup(func() { rollbackVerdictTimeout = prev })
-	// Six times the bound, so that it is the bound that ends the wait and not the transport's. The
-	// cleanup waits the transport's timeout out, so it is what this test costs.
-	retries, reqTimeout, rspTimeout := udp.GetRetryTimingForTest()
-	udp.SetRetryTimingForTest(1, 240*time.Millisecond, 240*time.Millisecond)
-	t.Cleanup(func() { udp.SetRetryTimingForTest(retries, reqTimeout, rspTimeout) })
+	f.answerTheDeletionWithoutAVerdict(t)
+	logs := f.rollbackWarnings()
 
-	done := make(chan struct{})
-	go func() {
-		RollbackFailedCreate(f.smContext)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
+	sent := countPfcpMessagesSent(t)
+	start := time.Now()
+	if !f.rollBack() {
 		t.Fatal("the rollback waited on a verdict that was never coming")
+	}
+	// The warning says which branch ended the wait; this, that the branch was the configured bound
+	// and not a shorter one. Only the lower bound: how much longer it took is the scheduler's.
+	if elapsed := time.Since(start); elapsed < rollbackVerdictTimeout {
+		t.Errorf("the rollback stopped waiting after %v, before its %v deadline", elapsed, rollbackVerdictTimeout)
+	}
+	if !endedOnItsOwnDeadline(logs) {
+		t.Error("the rollback returned without its own deadline ending the wait")
+	}
+	// The one deletion, seen on the counter the no-send tests read: it does count a send.
+	if n := sent(); n != 1 {
+		t.Errorf("%v PFCP message(s) counted for the one deletion sent", n)
+	}
+	if verdict, left := f.verdictLeftQueued(); left {
+		t.Errorf("a verdict %v was left queued after the rollback, where nothing was answered with one", verdict)
 	}
 
 	if !f.smContext.SMLock.TryLock() {
+		// Let go of it for the rollback, so that the fixture's cleanup, which takes it, can finish.
+		f.smContext.SMLock.Unlock()
 		t.Fatal("the rollback returned with SMLock still held")
 	}
 	f.smContext.SMLock.Unlock()
@@ -305,26 +482,38 @@ func TestRollbackFailedCreateStopsWaitingForAVerdictThatNeverComes(t *testing.T)
 // rollback sends. Read as one -- the wait takes any verdict outside the release ones for a success --
 // it ended the wait at once, with the deletions still in flight.
 func TestRollbackFailedCreateDoesNotTakeAStaleEstablishmentVerdictForTheAnswer(t *testing.T) {
+	if !runsIsolated(t) {
+		return
+	}
 	f := newRollbackFixture(t)
 	<-f.smContext.SBIPFCPCommunicationChan
 	f.smContext.SBIPFCPCommunicationChan <- smf_context.SessionEstablishFailed
 
-	// A wait ended by the stale verdict returns at once, well inside bound/2 even under -race; a
-	// correct one cannot return before the bound's timer fires.
-	const bound = 120 * time.Millisecond
 	prev := rollbackVerdictTimeout
-	rollbackVerdictTimeout = bound
+	rollbackVerdictTimeout = 40 * time.Millisecond
 	t.Cleanup(func() { rollbackVerdictTimeout = prev })
-	// Longer than the bound, so that nothing but the bound can end the wait. The cleanup waits the
-	// transport's timeout out, so it is what this test costs.
-	retries, reqTimeout, rspTimeout := udp.GetRetryTimingForTest()
-	udp.SetRetryTimingForTest(1, 320*time.Millisecond, 320*time.Millisecond)
-	t.Cleanup(func() { udp.SetRetryTimingForTest(retries, reqTimeout, rspTimeout) })
+	// Nothing but the rollback's own bound can then end the wait, so a wait it does not end was
+	// ended by the stale verdict.
+	f.answerTheDeletionWithoutAVerdict(t)
+	logs := f.rollbackWarnings()
 
+	sent := countPfcpMessagesSent(t)
 	start := time.Now()
-	RollbackFailedCreate(f.smContext)
-
-	if elapsed := time.Since(start); elapsed < bound/2 {
-		t.Errorf("the rollback returned after %v, taking the stale verdict for the deletions' answer", elapsed)
+	if !f.rollBack() {
+		t.Fatal("the rollback waited on a verdict that was never coming")
+	}
+	if elapsed := time.Since(start); elapsed < rollbackVerdictTimeout {
+		t.Errorf("the rollback stopped waiting after %v, before its %v deadline", elapsed, rollbackVerdictTimeout)
+	}
+	if !endedOnItsOwnDeadline(logs) {
+		t.Error("the rollback's wait was ended before its own deadline, by the stale verdict taken for the deletions' answer")
+	}
+	if n := sent(); n != 1 {
+		t.Errorf("%v PFCP message(s) counted for the one deletion sent", n)
+	}
+	// Its own deadline can win the wait with the stale verdict still queued, if the rollback stopped
+	// discarding it but reached the wait late; the verdict would then answer the next exchange.
+	if verdict, left := f.verdictLeftQueued(); left {
+		t.Errorf("the stale verdict %v was left queued after the rollback, for the next exchange to take as its answer", verdict)
 	}
 }

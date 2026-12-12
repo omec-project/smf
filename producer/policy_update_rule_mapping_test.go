@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/omec-project/nas/v2/nasMessage"
@@ -897,77 +898,97 @@ func TestARevertBesideItsTransactionStoresTheSessionItPutBack(t *testing.T) {
 // committed rules, would then undo it, with both waiting on the session's one response channel.
 // The new modification has to wait for the revert, and then program its own rates.
 func TestAModificationWaitsForTheRevertBeforeIt(t *testing.T) {
-	originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
-	t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
+	// A modification deadlocked on SMLock blocks where the bubble's clock does not advance, so no
+	// timeout below ends it; a revert that strands a goroutine fails the bubble with a panic. Either
+	// would take the rest of the package with it.
+	if !runsIsolated(t) {
+		return
+	}
+	// In a bubble, so the test can wait until the modification has gone as far as it can while the
+	// revert is out, rather than for a window it may not have been scheduled within.
+	synctest.Test(t, func(t *testing.T) {
+		originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
+		t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
 
-	revertSent, releaseRevert, nextSent := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
-	var sends int
-	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
-		sends++
-		if sends == 1 {
-			close(revertSent)
-			<-releaseRevert
+		revertSent, releaseRevert, nextSent := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
+		var sends int
+		sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+			sends++
+			if sends == 1 {
+				close(revertSent)
+				<-releaseRevert
+				return nil
+			}
+			nextSent <- struct{}{}
 			return nil
 		}
-		nextSent <- struct{}{}
-		return nil
-	}
-	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return nil }
+		sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return nil }
 
-	s := programmedRateChange(t)
-	t.Cleanup(func() {
+		s := programmedRateChange(t)
+		t.Cleanup(func() {
+			s.sm.SMLock.Lock()
+			s.sm.StopT3591()
+			s.sm.SMLock.Unlock()
+		})
+		// A running timer, as abandonment finds one: abandoning stops it.
+		timer := smf_context.NewTimer(time.Hour, 4, func(int32) {}, func() {})
+		s.sm.T3591 = timer
+
+		reverted := make(chan struct{})
+		go func() {
+			abandonIfCurrent(s.sm, timer)
+			close(reverted)
+		}()
+		<-revertSent
+
+		// The PCF edits the same rule again while the revert is still out.
 		s.sm.SMLock.Lock()
-		s.sm.StopT3591()
+		again := qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())
 		s.sm.SMLock.Unlock()
-	})
-	// A running timer, as abandonment finds one: abandoning stops it.
-	timer := smf_context.NewTimer(time.Hour, 4, func(int32) {}, func() {})
-	s.sm.T3591 = timer
+		applied := make(chan error, 1)
+		go func() { applied <- ApplyModification(s.sm, again) }()
 
-	reverted := make(chan struct{})
-	go func() {
-		abandonIfCurrent(s.sm, timer)
-		close(reverted)
-	}()
-	<-revertSent
+		// Once every other goroutine in the bubble is blocked for good -- the revert in its send, and
+		// the modification either sent or waiting for the revert -- what it did is settled, and
+		// nothing more can arrive by waiting longer.
+		synctest.Wait()
+		select {
+		case <-nextSent:
+			// Both are let finish before failing: a goroutine left blocked fails the bubble with a
+			// panic that hides this report.
+			t.Error("the new modification reached the user plane while the revert before it was still out")
+			close(releaseRevert)
+			<-reverted
+			if err := <-applied; err != nil {
+				t.Errorf("ApplyModification: %v", err)
+			}
+			return
+		default:
+		}
 
-	// The PCF edits the same rule again while the revert is still out.
-	s.sm.SMLock.Lock()
-	again := qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())
-	s.sm.SMLock.Unlock()
-	applied := make(chan error, 1)
-	go func() { applied <- ApplyModification(s.sm, again) }()
+		close(releaseRevert)
+		<-reverted
+		select {
+		case <-nextSent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the new modification never reached the user plane after the revert finished")
+		}
+		if err := <-applied; err != nil {
+			t.Fatalf("ApplyModification: %v", err)
+		}
 
-	// A window in which nothing may happen: shortening it can only make a wrong send less likely to
-	// be caught on one run, never fail a correct one, and -count catches what one run misses.
-	select {
-	case <-nextSent:
-		t.Fatal("the new modification reached the user plane while the revert before it was still out")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	close(releaseRevert)
-	<-reverted
-	select {
-	case <-nextSent:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the new modification never reached the user plane after the revert finished")
-	}
-	if err := <-applied; err != nil {
-		t.Fatalf("ApplyModification: %v", err)
-	}
-
-	for dir, pdr := range map[string]*smf_context.PDR{"UL": s.cirUL, "DL": s.cirDL} {
-		var newRates bool
-		for _, qer := range pdr.QER {
-			if qer.MBR != nil && qer.MBR.ULMBR == 5000 && qer.MBR.DLMBR == 8000 {
-				newRates = true
+		for dir, pdr := range map[string]*smf_context.PDR{"UL": s.cirUL, "DL": s.cirDL} {
+			var newRates bool
+			for _, qer := range pdr.QER {
+				if qer.MBR != nil && qer.MBR.ULMBR == 5000 && qer.MBR.DLMBR == 8000 {
+					newRates = true
+				}
+			}
+			if !newRates {
+				t.Errorf("%s: after the revert and the new modification, the rule is not on the new rates", dir)
 			}
 		}
-		if !newRates {
-			t.Errorf("%s: after the revert and the new modification, the rule is not on the new rates", dir)
-		}
-	}
+	})
 }
 
 // A decision that only disables a flow changes the rule's traffic control data and nothing else.

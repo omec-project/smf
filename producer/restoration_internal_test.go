@@ -20,6 +20,9 @@ const (
 func sessionOn(t *testing.T, supi string, psi int32, nodeIPs ...string) *context.SMContext {
 	t.Helper()
 	smContext := context.NewSMContext(supi, psi)
+	// The pool is package-global, and the restoration sweeps range all of it: a session left in it is
+	// swept again by every later test, and under -count by every iteration after this one.
+	t.Cleanup(func() { context.RemoveSMContext(smContext.Ref) })
 	smContext.Tunnel = &context.UPTunnel{DataPathPool: context.DataPathPool{}}
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
@@ -772,6 +775,8 @@ func TestAPanicWhileReleasingDoesNotLeaveTheSessionLocked(t *testing.T) {
 	}
 
 	if !smContext.SMLock.TryLock() {
+		// Let go of it for the release, so that the session's cleanup, which takes it, can finish.
+		smContext.SMLock.Unlock()
 		t.Fatalf("the session's lock was not released; every later sweep would skip it as unexaminable " +
 			"and it could never be restored or released again")
 	}
