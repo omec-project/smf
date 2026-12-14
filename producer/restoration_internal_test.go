@@ -5,6 +5,7 @@ package producer
 
 import (
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,9 @@ const (
 func sessionOn(t *testing.T, supi string, psi int32, nodeIPs ...string) *context.SMContext {
 	t.Helper()
 	smContext := context.NewSMContext(supi, psi)
+	// The pool is package-global, and the restoration sweeps range all of it: a session left in it is
+	// swept again by every later test, and under -count by every iteration after this one.
+	t.Cleanup(func() { context.RemoveSMContext(smContext.Ref) })
 	smContext.Tunnel = &context.UPTunnel{DataPathPool: context.DataPathPool{}}
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
@@ -754,24 +758,37 @@ func TestASessionThatLeftTheNodeIsNotCountedAsRestored(t *testing.T) {
 
 // releaseOneSession recovers from panics, which means a lock leaked on a panicking path is invisible
 // -- the release merely reports an error, and every later sweep silently finds that session
-// unexaminable for the rest of the process's life. ChangeState indexes into the data path pool and
-// panics on a context without the entry it expects, so this is reachable, and it happened once while
-// this code was being written.
+// unexaminable for the rest of the process's life. Removing the session, which the release does with
+// SMLock held, reads every PFCP session entry it holds and panics on one that is missing, so this is
+// reachable.
 func TestAPanicWhileReleasingDoesNotLeaveTheSessionLocked(t *testing.T) {
 	nodeIP := "10.30.0.80"
 	smContext := sessionOn(t, "imsi-208930000000110", 1, nodeIP)
 
-	// ChangeState only walks the data path pool when the session is or becomes active, and this pool
-	// has no entry at the index it reaches for.
+	// A session the release takes for live, holding an entry with nothing in it: removal reads each
+	// entry's SEID, and panics on this one with SMLock held.
+	const malformed = "10.30.0.81"
 	smContext.SMLock.Lock()
 	smContext.SMContextState = context.SmStateActive
+	smContext.PFCPContext[malformed] = nil
 	smContext.SMLock.Unlock()
+	// Registered after sessionOn's, so it runs first: the session's own removal reads the entries too.
+	t.Cleanup(func() {
+		smContext.SMLock.Lock()
+		delete(smContext.PFCPContext, malformed)
+		smContext.SMLock.Unlock()
+	})
 
-	if err := releaseOneSession(smContext); err == nil {
-		t.Errorf("the release reported success although it panicked part-way")
+	err := releaseOneSession(smContext)
+	// The panic, and where: an ordinary failure of the release would also return an error, without
+	// the lock ever being at stake.
+	if err == nil || !strings.Contains(err.Error(), "panicked") || !strings.Contains(err.Error(), "RemoveSMContextLocked") {
+		t.Errorf("the release returned %v, want the panic recovered from removing the session", err)
 	}
 
 	if !smContext.SMLock.TryLock() {
+		// Let go of it for the release, so that the session's cleanup, which takes it, can finish.
+		smContext.SMLock.Unlock()
 		t.Fatalf("the session's lock was not released; every later sweep would skip it as unexaminable " +
 			"and it could never be restored or released again")
 	}

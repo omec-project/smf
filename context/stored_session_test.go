@@ -1614,12 +1614,18 @@ func TestReleasingAStoredSessionDeletesItsPFCPSessionAndFreesNoRuleIdentifiers(t
 	const supi = "imsi-208930018809032"
 	a := stored(t, db, supi, storedOpts{upf: upf, rules: carried, seid: 9032, acknowledgedAt: upfIncarnation})
 
+	sent := countPfcpMessagesSent(t)
 	context.ReleaseStoredSessions(supi, 1)
 
 	msg := readPfcp(t, upfConn)
 	if msg.MessageType() != message.MsgTypeSessionDeletionRequest || msg.SEID() != 9032+1000 {
 		t.Errorf("the user plane received message type %d for SEID %d, want a deletion for %d",
 			msg.MessageType(), msg.SEID(), 9032+1000)
+	}
+	// The deletion just read off the wire, seen on the counter the no-send tests read: it does count
+	// a send, so their zero means none was made.
+	if n := sent(); n != 1 {
+		t.Errorf("%v PFCP message(s) counted for the one deletion sent", n)
 	}
 	if !waitGone(t, db, a.Ref) {
 		t.Errorf("the stored session was not released")
@@ -1694,20 +1700,21 @@ func TestAStoredSessionIsDeletedOnlyAtTheIncarnationThatAcknowledgedIt(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := withStore(t)
-			upf, upfConn, live, carried := liveRulesOn(t)
+			upf, _, live, carried := liveRulesOn(t)
 			upf.RecoveryTimeStamp = context.RecoveryTimeStamp{RecoveryTimeStamp: tc.held}
 			upf.UPFStatus = tc.status
 			upf.SessionsRetained = tc.retained
 			supi := fmt.Sprintf("imsi-20893001880%04d", tc.seid)
 			a := stored(t, db, supi, storedOpts{upf: upf, rules: carried, seid: tc.seid, acknowledgedAt: tc.acknowledgedAt})
 
+			sent := countPfcpMessagesSent(t)
 			context.ReleaseStoredSessions(supi, 1)
 
 			if !waitGone(t, db, a.Ref) {
 				t.Errorf("the stored session was not released")
 			}
-			if msg, ok := sentBeforeNow(t, upfConn); ok {
-				t.Errorf("the user plane received message type %d for SEID %d, want none", msg.MessageType(), msg.SEID())
+			if n := sent(); n != 0 {
+				t.Errorf("%v PFCP message(s) were sent to the user plane, want none", n)
 			}
 			stillHeld(t, upf, live)
 		})
@@ -1791,76 +1798,101 @@ func listenLoopback(t *testing.T) (*net.UDPConn, uint16) {
 
 // startSmfPfcpSocket gives the SMF a real socket to send from, with retransmissions cut short so a
 // request nobody answers does not outlive the test.
+//
+// The cleanup is registered before anything shared is changed, so a failure part way -- every port
+// reserved below can be taken before Run binds it -- leaves no later test with this one's node ID,
+// port, retry timing, server or start time. It closes only the server this call started.
 func startSmfPfcpSocket(t *testing.T) {
 	t.Helper()
 	retries, requestTimeout, responseTimeout := udp.GetRetryTimingForTest()
-	udp.SetRetryTimingForTest(1, time.Millisecond, time.Millisecond)
 	self := context.SMF_Self()
 	cpNodeID, pfcpPort := self.CPNodeID, self.PFCPPort
-	free, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	if err != nil {
-		t.Fatalf("reserving a port for the SMF: %v", err)
-	}
-	port := free.LocalAddr().(*net.UDPAddr).Port
-	free.Close()
-
-	self.CPNodeID = *context.NewNodeID("127.0.0.1")
-	self.PFCPPort = port
-	// Run binds the socket before it returns, so anything sent from here on is sent from it.
-	udp.Run(func(*udp.Message) {})
-	if server := udp.GetServer(); server == nil || server.Conn == nil {
-		t.Fatal("the SMF's PFCP socket did not start")
-	}
-
+	// Run also stamps the start time the SMF sends as its PFCP recovery time stamp, so it is restored
+	// with the server it belongs to.
+	prevServer, prevStartTime := udp.GetServer(), udp.GetServerStartTime()
+	var started *udp.PfcpServer
 	t.Cleanup(func() {
 		udp.WaitForAllTransactions()
-		if server := udp.GetServer(); server != nil {
-			if server.Conn != nil {
-				server.Conn.Close()
-				<-server.Done
-			}
-			udp.SetServer(nil)
+		if started != nil {
+			started.Conn.Close()
+			<-started.Done
 		}
+		udp.SetServer(prevServer)
+		udp.SetServerStartTime(prevStartTime)
 		self.CPNodeID, self.PFCPPort = cpNodeID, pfcpPort
 		udp.SetRetryTimingForTest(retries, requestTimeout, responseTimeout)
 	})
+
+	udp.SetRetryTimingForTest(1, time.Millisecond, time.Millisecond)
+	// A port is reserved by binding it and letting it go, so another process -- go test runs packages
+	// side by side -- can take it before Run binds it. Run then logs, leaves the server as it was, and
+	// another port is tried. Run is not given port 0 instead: the server matches responses against
+	// the address it was configured with, which would then name no port.
+	const attempts = 5
+	for range attempts {
+		free, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatalf("reserving a port for the SMF: %v", err)
+		}
+		port := free.LocalAddr().(*net.UDPAddr).Port
+		free.Close()
+
+		self.CPNodeID = *context.NewNodeID("127.0.0.1")
+		self.PFCPPort = port
+		// Run binds the socket before it returns, so anything sent from here on is sent from it.
+		udp.Run(func(*udp.Message) {})
+		if server := udp.GetServer(); server != prevServer && server != nil && server.Conn != nil {
+			started = server
+			return
+		}
+	}
+	t.Fatalf("the SMF's PFCP socket did not start in %d attempts; each port reserved for it was taken first", attempts)
 }
 
-// flushMarker is not a PFCP message: the version bits of a PFCP header are 1, and these are not.
-var flushMarker = []byte{0xff, 'f', 'l', 'u', 's', 'h'}
+// pfcpMessagesSent reports how many PFCP messages, of any type, the SMF has handed to its PFCP
+// sender, as the sender counts them: on the N4 "Out" counter, when the send is made. Read there
+// rather than off the wire, a message is seen however its datagram fares -- delivered late, out of
+// order or not at all. A timeout or a failed write is what became of a send already counted, so it
+// is not counted again.
+func pfcpMessagesSent(t *testing.T) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gathering metrics: %v", err)
+	}
+	var sent float64
+	for _, family := range families {
+		if family.GetName() != "n4_messages_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["direction"] != "Out" {
+				continue
+			}
+			if reason := labels["reason"]; reason == udp.ReasonTimeout || reason == udp.ReasonWriteError {
+				continue
+			}
+			sent += metric.GetCounter().GetValue()
+		}
+	}
+	return sent
+}
 
-// sentBeforeNow returns the first message the SMF sent the user plane before this call, if it sent
-// any. It waits for every PFCP transaction to end -- a request is written on its transaction's
-// goroutine, so after that every request the SMF made has been written -- then sends a marker from
-// the SMF's own socket behind them and reads up to it. Reading up to the marker, rather than
-// waiting out a window in which nothing arrives, is what makes "nothing was sent" an answer rather
-// than a guess about how long a send takes.
-func sentBeforeNow(t *testing.T, conn *net.UDPConn) (message.Message, bool) {
+// countPfcpMessagesSent starts counting the PFCP messages the SMF sends, and returns how many it has
+// sent since. Transactions from before are drained first, so a late timeout of one of theirs is not
+// counted as this test's.
+func countPfcpMessagesSent(t *testing.T) func() float64 {
 	t.Helper()
 	udp.WaitForAllTransactions()
-	server := udp.GetServer()
-	if server == nil || server.Conn == nil {
-		t.Fatal("the SMF's PFCP socket is not running")
+	before := pfcpMessagesSent(t)
+	return func() float64 {
+		t.Helper()
+		return pfcpMessagesSent(t) - before
 	}
-	if _, err := server.Conn.WriteToUDP(flushMarker, conn.LocalAddr().(*net.UDPAddr)); err != nil {
-		t.Fatalf("sending the flush marker: %v", err)
-	}
-	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatalf("setting a read deadline: %v", err)
-	}
-	buf := make([]byte, 4096)
-	n, _, err := conn.ReadFromUDP(buf)
-	if err != nil {
-		t.Fatalf("the flush marker did not arrive: %v", err)
-	}
-	if bytes.Equal(buf[:n], flushMarker) {
-		return nil, false
-	}
-	msg, err := message.Parse(buf[:n])
-	if err != nil {
-		t.Fatalf("parsing what the user plane received: %v", err)
-	}
-	return msg, true
 }
 
 func readPfcp(t *testing.T, conn *net.UDPConn) message.Message {
