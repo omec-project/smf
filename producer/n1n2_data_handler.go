@@ -912,10 +912,16 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			smContext.SubCtxLog.Errorf("failed to read file: %v", err)
 			return err
 		}
+		// The payload is a PDU Session Resource Setup Unsuccessful Transfer (TS 38.413 clause
+		// 9.3.4.16), not a Setup Response Transfer, so it carries a cause and no tunnel.
+		// TODO: act on the refusal. During establishment the SMF shall reject the PDU session and
+		// release the N4 session (TS 23.502 clause 4.3.2.2.1 step 15); during a Service Request it
+		// may release the PDU session or deactivate its user plane connection (TS 23.502 clause
+		// 4.2.3.2 step 15).
 		if len(fileBytes) > 0 {
-			if err := context.
-				HandlePDUSessionResourceSetupResponseTransfer(fileBytes, smContext); err != nil {
-				smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
+			if _, err := context.
+				HandlePDUSessionResourceSetupUnsuccessfulTransfer(fileBytes, smContext); err != nil {
+				smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, handle PDUSessionResourceSetupUnsuccessfulTransfer failed: %+v", err)
 			}
 		}
 	case models.N2SMINFOTYPE_PDU_RES_REL_RSP:

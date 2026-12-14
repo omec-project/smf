@@ -52,6 +52,20 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) (er
 	return nil
 }
 
+// HandlePDUSessionResourceSetupUnsuccessfulTransfer decodes the radio access network's refusal
+// to set up the PDU session's user plane resources (TS 38.413 clause 9.3.4.16) and returns the
+// cause it gave.
+func HandlePDUSessionResourceSetupUnsuccessfulTransfer(b []byte, ctx *SMContext) (ngapType.Cause, error) {
+	transfer := ngapType.PDUSessionResourceSetupUnsuccessfulTransfer{}
+	if err := aper.UnmarshalWithParams(b, &transfer, "valueExt"); err != nil {
+		return ngapType.Cause{}, err
+	}
+
+	ctx.SubPduSessLog.Warnf("PDU session resource setup refused, cause present %d", transfer.Cause.Present)
+
+	return transfer.Cause, nil
+}
+
 func HandlePathSwitchRequestTransfer(b []byte, ctx *SMContext) error {
 	pathSwitchRequestTransfer := ngapType.PathSwitchRequestTransfer{}
 

@@ -99,7 +99,8 @@ func (smContext *SMContext) HandlePDUSessionEstablishmentRequest(req *nasMessage
 			case nasMessage.MSSupportOfLocalAddressInTFTIndicatorUL:
 				smContext.SubGsmLog.Infoln("Didn't Implement container type MSSupportOfLocalAddressInTFTIndicatorUL")
 			case nasMessage.PCSCFReSelectionSupportUL:
-				smContext.SubGsmLog.Infoln("Didn't Implement container type PCSCFReSelectionSupportUL")
+				smContext.ProtocolConfigurationOptions.PCSCFReSelectionSupport = true
+				smContext.SubGsmLog.Infoln("PCSCFReSelectionSupportUL has been set true")
 			case nasMessage.NBIFOMRequestIndicatorUL:
 				smContext.SubGsmLog.Infoln("Didn't Implement container type NBIFOMRequestIndicatorUL")
 			case nasMessage.NBIFOMModeUL:

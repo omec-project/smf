@@ -6,6 +6,7 @@ package qos_test
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -37,6 +38,61 @@ func TestGetPfContent(t *testing.T) {
 		for _, pfc := range pf.Content {
 			t.Logf("%v", pfc.String())
 		}
+	}
+}
+
+func TestGetPfContentMatchAll(t *testing.T) {
+	tests := []struct {
+		name      string
+		flowDesc  string
+		wantTypes []uint8
+	}{
+		{
+			name:      "any protocol and port is match-all",
+			flowDesc:  "permit out ip from any to assigned",
+			wantTypes: []uint8{qos.PFComponentTypeMatchAll},
+		},
+		{
+			name:      "protocol only",
+			flowDesc:  "permit out 17 from any to assigned",
+			wantTypes: []uint8{qos.PFComponentTypeProtocolIdentifierOrNextHeader},
+		},
+		{
+			name:     "protocol and local port (IMS bootstrap SIP)",
+			flowDesc: "permit out 17 from any to assigned 5060",
+			wantTypes: []uint8{
+				qos.PFComponentTypeProtocolIdentifierOrNextHeader,
+				qos.PFComponentTypeSingleLocalPort,
+			},
+		},
+		{
+			name:     "remote and local ports",
+			flowDesc: "permit out ip from any 1000 to assigned 2000",
+			wantTypes: []uint8{
+				qos.PFComponentTypeSingleRemotePort,
+				qos.PFComponentTypeSingleLocalPort,
+			},
+		},
+		{
+			name:      "remote port range",
+			flowDesc:  "permit out ip from any 1000-1200 to assigned",
+			wantTypes: []uint8{qos.PFComponentTypeRemotePortRange},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pf := &qos.PacketFilter{}
+			pf.GetPfContent(tc.flowDesc)
+
+			gotTypes := make([]uint8, 0, len(pf.Content))
+			for _, pfc := range pf.Content {
+				gotTypes = append(gotTypes, pfc.ComponentType)
+			}
+			if !slices.Equal(gotTypes, tc.wantTypes) {
+				t.Fatalf("component types = %#x, want %#x", gotTypes, tc.wantTypes)
+			}
+		})
 	}
 }
 

@@ -369,6 +369,13 @@ func buildSnssaiSmfInfo(sm *nfConfigApi.SessionManagement, staticIpInfo []factor
 		if ip := net.ParseIP(ipdomain.GetDnsIpv4()); ip != nil {
 			dnnInfo.DNS.IPv4Addr = ip
 		}
+		if pcscf := ipdomain.GetPcscfIpv4(); pcscf != "" {
+			if ip := net.ParseIP(pcscf).To4(); ip != nil {
+				dnnInfo.PCSCFIPv4 = ip
+			} else {
+				logger.CtxLog.Warnf("invalid P-CSCF IPv4 address %s for DNN %s", pcscf, dnn)
+			}
+		}
 		if subnet := ipdomain.GetUeSubnet(); subnet != "" {
 			allocator, err := NewIPAllocator(subnet)
 			if err != nil {
