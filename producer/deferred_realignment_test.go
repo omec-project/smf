@@ -343,14 +343,6 @@ func TestALateRadioAnswerDoesNotCorrectTheModificationAfterIt(t *testing.T) {
 	s.sm.RanAnswerPending = true
 	s.sm.SMLock.Unlock()
 
-	originalApply := applyModification
-	t.Cleanup(func() { applyModification = originalApply })
-	var corrections atomic.Int32
-	applyModification = func(*smf_context.SMContext, *qos.PolicyUpdate) error {
-		corrections.Add(1)
-		return nil
-	}
-
 	s.answer(t, nas.MsgTypePDUSessionModificationComplete)
 	s.sm.SMLock.Lock()
 	s.sm.T3591Value = 16 * time.Second // for the held decision's own timer
@@ -361,20 +353,33 @@ func TestALateRadioAnswerDoesNotCorrectTheModificationAfterIt(t *testing.T) {
 	// The second modification's radio has not answered yet either, so an answer arriving now is
 	// taken as one this session is waiting for.
 	s.sm.SMLock.Lock()
-	second, pending := s.sm.T3591, s.sm.SmPolicyUpdates[0]
+	second, pending, gen := s.sm.T3591, s.sm.SmPolicyUpdates[0], s.sm.NwModificationGen
 	s.sm.RanAnswerPending = true
 	s.sm.SMLock.Unlock()
 
-	// The first modification's answer, refusing one of its flows, arrives late.
+	// The late answer is to queue no work for the session, so what it queues is recorded, not run: a
+	// task that would get stuck running is reported as queued, not waited on until the package
+	// times out. A correction runs only as such a task, so none can run here either.
+	var queued atomic.Int32
+	originalQueue := queueSessionTask
+	t.Cleanup(func() { queueSessionTask = originalQueue })
+	queueSessionTask = func(*smf_context.SMContext, func()) { queued.Add(1) }
+
+	// The first modification's answer, refusing one of its flows, arrives late. It is handled before
+	// this returns, so what it queued has been queued by then.
 	deliverModifyResponse(t, s.sm, craftModifyResponseTransfer(t, []int64{1}, []int64{2}))
-	time.Sleep(100 * time.Millisecond)
 
-	if got := corrections.Load(); got != 0 {
-		t.Errorf("%d corrections were started for the first modification after the second had begun", got)
+	if got := queued.Load(); got != 0 {
+		t.Errorf("%d task(s) were queued for the session by the late answer, want none: a correction or "+
+			"held decision was started after the second modification had begun", got)
 	}
-
 	s.sm.SMLock.Lock()
 	defer s.sm.SMLock.Unlock()
+	// Set when a correction is committed to, before it is queued -- or held for a quiet interval, and
+	// so not queued yet.
+	if s.sm.NwModificationGen != gen {
+		t.Errorf("modifications started = %d after the late answer, want %d: a correction was committed to", s.sm.NwModificationGen, gen)
+	}
 	if s.sm.T3591 != second {
 		t.Error("the second modification's T3591 was replaced")
 	}

@@ -37,6 +37,7 @@ func TestARestoredSessionIsSentAsAnEstablishmentNotAModification(t *testing.T) {
 	startSmfPfcpSocket(t)
 
 	upf := context.NewUPF(context.NewNodeID("127.0.0.1"), nil)
+	t.Cleanup(func() { context.RemoveUPFNodeByNodeID(upf.NodeID) })
 	upf.UPFStatus = context.AssociatedSetUpSuccess
 	upf.Port = upfPort
 	upf.RecoveryTimeStamp = context.RecoveryTimeStamp{RecoveryTimeStamp: time.Now()}
@@ -135,22 +136,27 @@ func listenLoopback(t *testing.T) (*net.UDPConn, uint16) {
 }
 
 // startSmfPfcpSocket gives the SMF a real socket to send from, which the send path takes from the
-// package-level server rather than opening per message.
+// package-level server rather than opening per message. What it receives is matched to the
+// transactions it sent and then dropped.
 func startSmfPfcpSocket(t *testing.T) {
 	t.Helper()
+	startSmfPfcpSocketDispatching(t, func(*udp.Message) {})
+}
+
+// startSmfPfcpSocketDispatching is startSmfPfcpSocket handing what the socket receives to dispatch.
+// A response reaches dispatch only once it has been matched to the transaction it answers.
+//
+// The cleanup is registered before anything shared is changed, so a failure part way -- every port
+// reserved below can be taken before Run binds it -- leaves no later test with this one's node ID,
+// port, server or start time. It closes only the server this call started.
+func startSmfPfcpSocketDispatching(t *testing.T, dispatch func(*udp.Message)) {
+	t.Helper()
 	self := context.SMF_Self()
-	free, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	if err != nil {
-		t.Fatalf("reserving a port for the SMF: %v", err)
-	}
-	port := free.LocalAddr().(*net.UDPAddr).Port
-	free.Close()
-
-	self.CPNodeID = *context.NewNodeID("127.0.0.1")
-	self.PFCPPort = port
-	udp.Run(func(*udp.Message) {})
-	time.Sleep(50 * time.Millisecond) // let the listener bind before anything is sent
-
+	cpNodeID, pfcpPort := self.CPNodeID, self.PFCPPort
+	// Run also stamps the start time the SMF sends as its PFCP recovery time stamp, so it is restored
+	// with the server it belongs to.
+	prevServer, prevStartTime := udp.GetServer(), udp.GetServerStartTime()
+	var started *udp.PfcpServer
 	t.Cleanup(func() {
 		// A transaction goroutine started by a send in this test is not tied to the test's
 		// lifecycle, and its error handler reads factory.SmfConfig, which a later test rewrites --
@@ -158,14 +164,38 @@ func startSmfPfcpSocket(t *testing.T) {
 		// server down so it does not linger into a later test and make that one send real packets
 		// (and leak its own such goroutines) too.
 		udp.WaitForAllTransactions()
-		if server := udp.GetServer(); server != nil {
-			if server.Conn != nil {
-				server.Conn.Close()
-				<-server.Done // the read loop has observed the close and returned
-			}
-			udp.SetServer(nil)
+		if started != nil {
+			started.Conn.Close()
+			<-started.Done // the read loop has observed the close and returned
 		}
+		udp.SetServer(prevServer)
+		udp.SetServerStartTime(prevStartTime)
+		self.CPNodeID, self.PFCPPort = cpNodeID, pfcpPort
 	})
+
+	// A port is reserved by binding it and letting it go, so another process -- go test runs packages
+	// side by side -- can take it before Run binds it. Run then logs, leaves the server as it was, and
+	// another port is tried. Run is not given port 0 instead: the server matches responses against
+	// the address it was configured with, which would then name no port.
+	const attempts = 5
+	for range attempts {
+		free, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatalf("reserving a port for the SMF: %v", err)
+		}
+		port := free.LocalAddr().(*net.UDPAddr).Port
+		free.Close()
+
+		self.CPNodeID = *context.NewNodeID("127.0.0.1")
+		self.PFCPPort = port
+		// Run binds the socket before it returns, so anything sent from here on is sent from it.
+		udp.Run(dispatch)
+		if server := udp.GetServer(); server != prevServer && server != nil && server.Conn != nil {
+			started = server
+			return
+		}
+	}
+	t.Fatalf("the SMF's PFCP socket did not start in %d attempts; each port reserved for it was taken first", attempts)
 }
 
 func readPfcp(t *testing.T, conn *net.UDPConn) message.Message {
@@ -199,6 +229,13 @@ func sessionWithDataPath(t *testing.T, supi string, psi int32, upf *context.UPF)
 	pdr.PDI.LocalFTeid = &context.FTEID{Ch: true}
 
 	smContext := context.NewSMContext(supi, psi)
+	// Registered after the UPF's, so it runs before it: no session is left pointing at a UPF the
+	// registry no longer holds, for a later restoration sweep to find. Its transactions are drained
+	// first, since their handlers look the session up.
+	t.Cleanup(func() {
+		udp.WaitForAllTransactions()
+		context.RemoveSMContext(smContext.Ref)
+	})
 	// The N3 address is resolved per session type, the same way the N2 setup resolves it.
 	smContext.SelectedPDUSessionType = nasMessage.PDUSessionTypeIPv4
 	smContext.Tunnel = &context.UPTunnel{

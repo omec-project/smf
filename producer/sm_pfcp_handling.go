@@ -98,15 +98,22 @@ func awaitPfcpReleaseVerdict(smContext *smf_context.SMContext, timeout <-chan ti
 	}
 }
 
-// rollbackVerdictTimeout bounds how long RollbackFailedCreate waits for the deletions' verdict. A
-// variable so a test can shorten it.
+// rollbackVerdictTimeout bounds how long RollbackFailedCreate waits for the deletions' verdict.
 //
 // The wait is normally ended by the UDP layer, which answers a deletion that went unanswered when its
 // retries run out. It cannot be relied on to be: a response that arrives and is parseable completes
 // the transaction, and the handler may then find it unusable and queue nothing. The rollback holds
 // SMLock for the whole wait and the failed create's context is only removed after it returns, so an
 // unbounded wait would leave that context, and the lock, held for good.
-var rollbackVerdictTimeout = 30 * time.Second
+const rollbackVerdictTimeout = 30 * time.Second
+
+// newRollbackVerdictTimer arms the bound on RollbackFailedCreate's wait, returning the channel that
+// ends it and the function that disarms it. A variable so a test can see what bound the wait was
+// given, at the point the wait is armed, and end it at once instead of waiting it out.
+var newRollbackVerdictTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+	timer := time.NewTimer(d)
+	return timer.C, timer.Stop
+}
 
 // RollbackFailedCreate undoes what a create that has failed leaves behind, ahead of the context's
 // removal. A create fails as a whole -- one UPF rejected its leg, or one that had accepted its own
@@ -151,9 +158,9 @@ func RollbackFailedCreate(smContext *smf_context.SMContext) {
 	default:
 	}
 	releaseTunnel(smContext)
-	timer := time.NewTimer(rollbackVerdictTimeout)
-	defer timer.Stop()
-	if err := awaitPfcpReleaseVerdict(smContext, timer.C); err != nil {
+	expired, stop := newRollbackVerdictTimer(rollbackVerdictTimeout)
+	defer stop()
+	if err := awaitPfcpReleaseVerdict(smContext, expired); err != nil {
 		smContext.SubPfcpLog.Warnf("rolling back the failed create: %v", err)
 	}
 }
