@@ -4,6 +4,7 @@
 package context
 
 import (
+	"maps"
 	"net"
 	"testing"
 
@@ -50,9 +51,7 @@ func modifyingContext(t *testing.T, added map[string]*models.QosData) *SMContext
 	// exercises the same shape production produces.
 	pcfQosData := make(map[string]*models.QosData, len(added)+1)
 	pcfQosData["1"] = defQos
-	for id, qd := range added {
-		pcfQosData[id] = qd
-	}
+	maps.Copy(pcfQosData, added)
 	ctx.SmPolicyUpdates = []*qos.PolicyUpdate{{
 		QosFlowUpdate: qos.GetQosFlowDescUpdate(pcfQosData, ctx.SmPolicyData.SmCtxtQosData.QosData),
 	}}

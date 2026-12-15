@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 
 	"github.com/omec-project/smf/logger"
@@ -74,8 +75,8 @@ func IPAddrWithOffset(ip net.IP, offset int) net.IP {
 func IPAddrOffset(in, base net.IP) int {
 	offset := 0
 	exp := 1
-	for i := len(base) - 1; i >= 0; i-- {
-		offset += int(in[i]-base[i]) * exp
+	for i, b := range slices.Backward(base) {
+		offset += int(in[i]-b) * exp
 		exp *= 256
 	}
 	return offset

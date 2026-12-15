@@ -303,7 +303,7 @@ func TestNormalize_JSONRoundTripMatchesPreviousGoccyRoundTrip(t *testing.T) {
 	pcscf := "10.0.0.9"
 	cfg := makeSessionConfig(sliceOne, "internet")
 	cfg.IpDomain[0].PcscfIpv4 = &pcscf
-	cfg.AdditionalProperties = map[string]interface{}{"extra": "value"}
+	cfg.AdditionalProperties = map[string]any{"extra": "value"}
 	noUpf := makeSessionConfig("slice2", "ims")
 	noUpf.Upf = nil
 	noUpf.Snssai.Sd = nil

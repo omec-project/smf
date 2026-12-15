@@ -206,9 +206,7 @@ func RestoreSessionsOnUPF(nodeID context.NodeID, recovery time.Time) {
 		logger.PfcpLog.Warnf("UPF[%s] restarted again during a restoration; the one in progress is abandoned", nodeIP)
 	}
 
-	restorationGoroutines.Add(1)
-	go func() {
-		defer restorationGoroutines.Done()
+	restorationGoroutines.Go(func() {
 		defer restorationsInProgress.CompareAndDelete(nodeIP, run)
 		// A panic here must not escape: this repairs one restarted UPF on a background goroutine,
 		// and an unrecovered panic in any goroutine takes down the whole process -- turning one UPF's
@@ -219,7 +217,7 @@ func RestoreSessionsOnUPF(nodeID context.NodeID, recovery time.Time) {
 			}
 		}()
 		restoreSessions(nodeID, nodeIP, run)
-	}()
+	})
 }
 
 // enumerateWithRetry looks again when the sweep found nothing only because sessions were locked.

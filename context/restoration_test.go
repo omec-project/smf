@@ -5,6 +5,7 @@ package context_test
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -368,10 +369,8 @@ func TestSessionsAnchoredOnRestoresASessionOnceItsCreateHasFinished(t *testing.T
 	}
 	done.ChangeState(context.SmStateN1N2TransferPending)
 
-	for _, s := range mustAnchoredAt(node, restart) {
-		if s == done {
-			return
-		}
+	if slices.Contains(mustAnchoredAt(node, restart), done) {
+		return
 	}
 	t.Fatalf("a session whose create had finished was not offered for restoration")
 }

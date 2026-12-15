@@ -4,7 +4,11 @@
 
 package qos
 
-import "github.com/omec-project/openapi/v2/models"
+import (
+	"maps"
+
+	"github.com/omec-project/openapi/v2/models"
+)
 
 type TrafficControlUpdate struct {
 	add, mod, del map[string]*models.TrafficControlData
@@ -58,15 +62,11 @@ func CommitTrafficControlUpdate(smCtxtPolData *SmCtxtPolicyData, update *Traffic
 
 	// Add new tc
 	if len(update.add) > 0 {
-		for name, tc := range update.add {
-			smCtxtPolData.SmCtxtTCData.TrafficControlData[name] = tc
-		}
+		maps.Copy(smCtxtPolData.SmCtxtTCData.TrafficControlData, update.add)
 	}
 
 	// Modified entries replace what was committed, for the reason CommitQosFlowDescUpdate gives.
-	for name, tc := range update.mod {
-		smCtxtPolData.SmCtxtTCData.TrafficControlData[name] = tc
-	}
+	maps.Copy(smCtxtPolData.SmCtxtTCData.TrafficControlData, update.mod)
 
 	// Del Rules
 	if len(update.del) > 0 {

@@ -9,6 +9,7 @@ package context
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -52,7 +53,7 @@ var (
 	seidSMContextMap sync.Map
 )
 
-var smContextActive uint64
+var smContextActive atomic.Uint64
 
 type SMContextState uint
 
@@ -77,11 +78,11 @@ func incSMContextActive() uint64 {
 	// The add returns the new value. Reading the variable again is a plain load racing with every
 	// other caller's atomic store, and it can return a count from a different moment than the one
 	// this call produced.
-	return atomic.AddUint64(&smContextActive, 1)
+	return smContextActive.Add(1)
 }
 
 func decSMContextActive() uint64 {
-	return atomic.AddUint64(&smContextActive, ^uint64(0))
+	return smContextActive.Add(^uint64(0))
 }
 
 type UeIpAddr struct {
@@ -104,8 +105,8 @@ type SMContext struct {
 	SmStatusNotifyUri string `json:"smStatusNotifyUri,omitempty" yaml:"smStatusNotifyUri" bson:"smStatusNotifyUri,omitempty"`
 
 	UpCnxState         models.UpCnxState         `json:"upCnxState,omitempty" yaml:"upCnxState" bson:"upCnxState,omitempty"`
-	AMFProfile         models.NFProfileDiscovery `json:"amfProfile,omitempty" yaml:"amfProfile" bson:"amfProfile,omitempty"`
-	SelectedPCFProfile models.NFProfileDiscovery `json:"selectedPCFProfile,omitempty" yaml:"selectedPCFProfile" bson:"selectedPCFProfile,omitempty"`
+	AMFProfile         models.NFProfileDiscovery `json:"amfProfile" yaml:"amfProfile" bson:"amfProfile,omitempty"`
+	SelectedPCFProfile models.NFProfileDiscovery `json:"selectedPCFProfile" yaml:"selectedPCFProfile" bson:"selectedPCFProfile,omitempty"`
 	AnType             models.AccessType         `json:"anType" yaml:"anType" bson:"anType"`
 	RatType            models.RatType            `json:"ratType,omitempty" yaml:"ratType" bson:"ratType,omitempty"`
 
@@ -221,11 +222,11 @@ type SMContext struct {
 	T3591Source              NasTimerSource          `json:"t3591Source,omitempty" yaml:"t3591Source" bson:"t3591Source,omitempty"`
 	PresenceInLadn           models.PresenceState    `json:"presenceInLadn,omitempty" yaml:"presenceInLadn" bson:"presenceInLadn,omitempty"` // ignore
 	HoState                  models.HoState          `json:"hoState,omitempty" yaml:"hoState" bson:"hoState,omitempty"`
-	DnnConfiguration         models.DnnConfiguration `json:"dnnConfiguration,omitempty" yaml:"dnnConfiguration" bson:"dnnConfiguration,omitempty"` // ?
+	DnnConfiguration         models.DnnConfiguration `json:"dnnConfiguration" yaml:"dnnConfiguration" bson:"dnnConfiguration,omitempty"` // ?
 
 	Snssai         *models.Snssai       `json:"snssai" yaml:"snssai" bson:"snssai"`
 	HplmnSnssai    *models.Snssai       `json:"hplmnSnssai,omitempty" yaml:"hplmnSnssai" bson:"hplmnSnssai,omitempty"`
-	ServingNetwork models.PlmnIdNid     `json:"servingNetwork,omitempty" yaml:"servingNetwork" bson:"servingNetwork,omitempty"`
+	ServingNetwork models.PlmnIdNid     `json:"servingNetwork" yaml:"servingNetwork" bson:"servingNetwork,omitempty"`
 	UeLocation     *models.UserLocation `json:"ueLocation,omitempty" yaml:"ueLocation" bson:"ueLocation,omitempty"`
 	AddUeLocation  *models.UserLocation `json:"addUeLocation,omitempty" yaml:"addUeLocation" bson:"addUeLocation,omitempty"` // ignore
 
@@ -476,9 +477,7 @@ func (smContext *SMContext) MergePendingUPF(entries PendingUPF) {
 	if smContext.PendingUPF == nil {
 		smContext.PendingUPF = make(PendingUPF)
 	}
-	for nodeIP, v := range entries {
-		smContext.PendingUPF[nodeIP] = v
-	}
+	maps.Copy(smContext.PendingUPF, entries)
 }
 
 // DeletePendingUPF removes nodeIP and reports whether PendingUPF is now empty, as one atomic

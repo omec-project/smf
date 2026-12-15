@@ -157,7 +157,7 @@ func (transaction *Transaction) Start() error {
 	responseTimeout := time.Duration(resendResponseTimeout.Load())
 
 	if transaction.TxType == SendingRequest {
-		for iter := 0; iter < retries; iter++ {
+		for range retries {
 			timer := time.NewTimer(requestTimeout)
 			_, err := transaction.Conn.WriteToUDP(transaction.SendMsg, transaction.DestAddr)
 			if err != nil {
@@ -185,7 +185,7 @@ func (transaction *Transaction) Start() error {
 	} else if transaction.TxType == SendingResponse {
 		// Todo :Implement SendingResponse type of reliable delivery
 		timer := time.NewTimer(responseTimeout)
-		for iter := 0; iter < retries; iter++ {
+		for range retries {
 			_, err := transaction.Conn.WriteToUDP(transaction.SendMsg, transaction.DestAddr)
 			if err != nil {
 				logger.PfcpLog.Warnf("response transaction [%d]: sending error", transaction.SequenceNumber)

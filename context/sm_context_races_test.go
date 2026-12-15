@@ -95,23 +95,19 @@ func TestPendingUPFSurvivesConcurrentRebuildAndResponseHandling(t *testing.T) {
 
 	// Simulates releaseTunnel: reset then repopulate, as the replacement and normal release paths
 	// do under SMLock.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := range iterations {
 			smContext.ResetPendingUPF(nil)
 			smContext.AddPendingUPF(fmt.Sprintf("10.0.0.%d", i%255))
 		}
-	}()
+	})
 
 	// Simulates the unlocked response handlers: delete the responding UPF, then check IsEmpty.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := range iterations {
 			smContext.DeletePendingUPF(fmt.Sprintf("10.0.0.%d", i%255))
 		}
-	}()
+	})
 
 	wg.Wait()
 }
@@ -128,25 +124,21 @@ func TestSerializationDoesNotRaceConcurrentPendingUPFMutation(t *testing.T) {
 	const iterations = 500
 	var wg sync.WaitGroup
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := range iterations {
 			smContext.AddPendingUPF(fmt.Sprintf("10.0.0.%d", i%255))
 			smContext.DeletePendingUPF(fmt.Sprintf("10.0.0.%d", i%255))
 		}
-	}()
+	})
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for range iterations {
 			_ = ToBsonM(smContext)
 			if _, err := smContext.MarshalJSON(); err != nil {
 				t.Errorf("MarshalJSON failed: %v", err)
 			}
 		}
-	}()
+	})
 
 	wg.Wait()
 }

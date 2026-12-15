@@ -144,7 +144,7 @@ func cleanupMultipartTempFilesValue(value reflect.Value, visited map[string]stru
 		if value.IsNil() {
 			return
 		}
-		if file, ok := value.Interface().(*os.File); ok {
+		if file, ok := reflect.TypeAssert[*os.File](value); ok {
 			cleanupMultipartTempFile(file, visited)
 			return
 		}
