@@ -4,9 +4,12 @@
 package context
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
+	"time"
 
 	gojson "github.com/goccy/go-json"
 	"github.com/omec-project/smf/logger"
@@ -19,17 +22,38 @@ import (
 // addresses in use are therefore kept here, per S-NSSAI and DNN, and not in the allocator, so that
 // a new allocator does not give one of them to a second UE.
 
+// storedCheckInterval is the least time between two checks of the reservations of one S-NSSAI and DNN
+// against the datastore. A check lists the stored sessions, and a pool that stays full would
+// otherwise list them for every session refused.
+var storedCheckInterval = 10 * time.Second
+
 // addressesInUse is the set of UE addresses in use on one S-NSSAI and DNN. Every allocator built
-// for the two shares it, whatever the subnet each was built with.
+// for the two shares it, whatever the subnet each was built with. An address can be in use in more
+// than one way, so each is recorded apart: a stored session can have an address that has been
+// configured as another subscriber's static one since.
 type addressesInUse struct {
-	// holders maps an address to the ref of the stored session it is reserved for, or to "" when it
-	// was allocated by this process or is a configured static address.
-	holders map[netip.Addr]string
-	mu      sync.Mutex
+	lastCheck time.Time // guarded by checkMu
+	allocated map[netip.Addr]struct{}
+	static    map[netip.Addr]struct{}
+	stored    map[netip.Addr][]storedHolder
+	registry  *ueAddressRegistry // nil for an allocator that belongs to no configured DNN
+	dnn       string
+	mu        sync.Mutex
+	checkMu   sync.Mutex // held for a check of the datastore, and taken before mu
+}
+
+// storedHolder is a stored session an address is reserved for.
+type storedHolder struct {
+	ref  string
+	supi string
 }
 
 func newAddressesInUse() *addressesInUse {
-	return &addressesInUse{holders: make(map[netip.Addr]string)}
+	return &addressesInUse{
+		allocated: make(map[netip.Addr]struct{}),
+		static:    make(map[netip.Addr]struct{}),
+		stored:    make(map[netip.Addr][]storedHolder),
+	}
 }
 
 // ueAddr is ip as a key of addressesInUse: a 4-byte and a 16-byte net.IP of one IPv4 address are
@@ -39,41 +63,81 @@ func ueAddr(ip net.IP) netip.Addr {
 	return addr.Unmap()
 }
 
+// inUseLocked reports whether addr is in use in any way. The caller holds mu.
+func (u *addressesInUse) inUseLocked(addr netip.Addr) bool {
+	_, allocated := u.allocated[addr]
+	_, static := u.static[addr]
+	return allocated || static || len(u.stored[addr]) > 0
+}
+
+// block keeps a configured static address out of dynamic allocation.
 func (u *addressesInUse) block(ip net.IP) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.holders[ueAddr(ip)] = ""
+	u.static[ueAddr(ip)] = struct{}{}
 }
 
+// release ends the use of an address this process allocated.
 func (u *addressesInUse) release(ip net.IP) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	delete(u.holders, ueAddr(ip))
+	delete(u.allocated, ueAddr(ip))
 }
 
-// reserve marks addr in use by the stored session ref, unless it is in use already.
-func (u *addressesInUse) reserve(addr netip.Addr, ref string) {
+// reserve marks addr in use by a stored session.
+func (u *addressesInUse) reserve(addr netip.Addr, holder storedHolder) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if _, inUse := u.holders[addr]; !inUse {
-		u.holders[addr] = ref
-	}
+	u.stored[addr] = append(u.stored[addr], holder)
 }
 
-// endReservation ends the reservation of addr for the stored session ref, and passes it to the
-// stored session next if there is one. An address held by anything else is left alone.
-func (u *addressesInUse) endReservation(addr netip.Addr, ref, next string) {
+// endReservation ends the reservation of addr for the stored session ref. Another stored session
+// with the same address keeps its own.
+func (u *addressesInUse) endReservation(addr netip.Addr, ref string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if holder, inUse := u.holders[addr]; !inUse || holder != ref {
+	holders := slices.DeleteFunc(u.stored[addr], func(h storedHolder) bool { return h.ref == ref })
+	if len(holders) == 0 {
+		delete(u.stored, addr)
 		return
 	}
-	if next == "" {
-		delete(u.holders, addr)
-		return
-	}
-	u.holders[addr] = next
+	u.stored[addr] = holders
 }
+
+// storedForAnother returns the ref of a stored session that has ip and is not supi's, or "".
+func (u *addressesInUse) storedForAnother(ip net.IP, supi string) string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, h := range u.stored[ueAddr(ip)] {
+		if h.supi != supi {
+			return h.ref
+		}
+	}
+	return ""
+}
+
+// endStaleReservations ends the reservations of stored sessions that no longer have their address in
+// the datastore. This process ends a reservation when it releases the session, but another SMF
+// instance can be the one that releases it. Called when a reservation may be what an allocation is
+// refused for.
+func (u *addressesInUse) endStaleReservations() {
+	u.mu.Lock()
+	reservations := len(u.stored)
+	u.mu.Unlock()
+	if u.registry == nil || reservations == 0 {
+		return
+	}
+
+	u.checkMu.Lock()
+	defer u.checkMu.Unlock()
+	if time.Since(u.lastCheck) < storedCheckInterval {
+		return
+	}
+	u.registry.endStaleReservations(u.dnn)
+	u.lastCheck = time.Now()
+}
+
+const dnnFilterKey = "dnn"
 
 type ueAddressKey struct {
 	dnn    string
@@ -83,6 +147,7 @@ type ueAddressKey struct {
 // storedUeAddress is the UE address of a session found in the datastore at startup.
 type storedUeAddress struct {
 	addr netip.Addr
+	supi string
 	key  ueAddressKey
 }
 
@@ -122,9 +187,11 @@ func (r *ueAddressRegistry) forDnn(snssai SNssai, dnn string) *addressesInUse {
 		return inUse
 	}
 	inUse := newAddressesInUse()
+	inUse.registry = r
+	inUse.dnn = dnn
 	for ref, s := range r.stored {
 		if s.on(key) {
-			inUse.reserve(s.addr, ref)
+			inUse.reserve(s.addr, storedHolder{ref: ref, supi: s.supi})
 		}
 	}
 	r.inUse[key] = inUse
@@ -138,13 +205,13 @@ func (r *ueAddressRegistry) reserveStored(ref string, s storedUeAddress) {
 	r.stored[ref] = s
 	for key, inUse := range r.inUse {
 		if s.on(key) {
-			inUse.reserve(s.addr, ref)
+			inUse.reserve(s.addr, storedHolder{ref: ref, supi: s.supi})
 		}
 	}
 }
 
 // releaseStored ends the reservation made for the stored session ref, and reports whether there was
-// one. Should another stored session have the same address, it stays reserved for that one.
+// one.
 func (r *ueAddressRegistry) releaseStored(ref string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -155,25 +222,57 @@ func (r *ueAddressRegistry) releaseStored(ref string) bool {
 	delete(r.stored, ref)
 
 	for key, inUse := range r.inUse {
-		if !released.on(key) {
-			continue
+		if released.on(key) {
+			inUse.endReservation(released.addr, ref)
 		}
-		next := ""
-		for otherRef, other := range r.stored {
-			if other.addr == released.addr && other.on(key) {
-				next = otherRef
-				break
-			}
-		}
-		inUse.endReservation(released.addr, ref, next)
 	}
 	return true
+}
+
+// endStaleReservations ends the reservations on dnn of the sessions the datastore no longer has with
+// their address. Sessions are only added to r.stored at startup, from the datastore, so one that is
+// missing from it now has been released.
+func (r *ueAddressRegistry) endStaleReservations(dnn string) {
+	docs, err := mongoapi.CommonDBClient.RestfulAPIGetMany(SmContextDataColl, bson.M{dnnFilterKey: dnn})
+	if err != nil {
+		logger.DataRepoLog.Warnf("stored sessions on DNN %s could not be listed; keeping their UE addresses reserved: %v", dnn, err)
+		return
+	}
+	current := make(map[string]netip.Addr, len(docs))
+	unread := make(map[string]bool)
+	for _, doc := range docs {
+		ref, s, err := storedUeAddressOf(doc)
+		if err != nil {
+			// What cannot be read cannot be said to be released.
+			if unreadRef, ok := doc[refFilterKey].(string); ok {
+				unread[unreadRef] = true
+			}
+			continue
+		}
+		current[ref] = s.addr
+	}
+
+	var stale []string
+	r.mu.Lock()
+	for ref, s := range r.stored {
+		if s.key.dnn == dnn && !unread[ref] && current[ref] != s.addr {
+			stale = append(stale, ref)
+		}
+	}
+	r.mu.Unlock()
+	for _, ref := range stale {
+		r.releaseStored(ref)
+	}
+	if len(stale) > 0 {
+		logger.DataRepoLog.Infof("ended the UE address reservations of %d stored session(s) on DNN %s released since startup", len(stale), dnn)
+	}
 }
 
 // storedSessionAddress is the part of a stored session document that tells which UE address it has.
 type storedSessionAddress struct {
 	PDUAddress *UeIpAddr `json:"pduAddress"`
 	Ref        string    `json:"ref"`
+	Supi       string    `json:"supi"`
 	Dnn        string    `json:"dnn"`
 	Snssai     struct {
 		Sd  string `json:"sd"`
@@ -181,10 +280,31 @@ type storedSessionAddress struct {
 	} `json:"snssai"`
 }
 
+// storedUeAddressOf returns the ref and the UE address of a stored session. The address is the zero
+// Addr if the session has none the SMF allocated: one the UPF allocated is not for the SMF's
+// allocator to reserve.
+func storedUeAddressOf(doc map[string]any) (ref string, address storedUeAddress, err error) {
+	var s storedSessionAddress
+	if err = gojson.Unmarshal(mapToByte(doc), &s); err != nil {
+		return "", storedUeAddress{}, err
+	}
+	if s.Ref == "" {
+		return "", storedUeAddress{}, errors.New("the document has no ref")
+	}
+	address = storedUeAddress{
+		supi: s.Supi,
+		key:  ueAddressKey{dnn: s.Dnn, snssai: SNssai{Sst: s.Snssai.Sst, Sd: s.Snssai.Sd}},
+	}
+	if s.PDUAddress != nil && !s.PDUAddress.UpfProvided {
+		if addr := ueAddr(s.PDUAddress.Ip); addr.IsValid() && !addr.IsUnspecified() {
+			address.addr = addr
+		}
+	}
+	return s.Ref, address, nil
+}
+
 // reserveStoredUeAddresses reserves the UE address of every session in the datastore. It must run
 // before the SMF serves requests: an address allocated earlier could be one a stored session has.
-//
-// An address the UPF allocated is not reserved, the SMF's allocator having no say over it.
 func reserveStoredUeAddresses() {
 	docs, err := mongoapi.CommonDBClient.RestfulAPIGetMany(SmContextDataColl, bson.M{})
 	if err != nil {
@@ -195,22 +315,15 @@ func reserveStoredUeAddresses() {
 
 	reserved := 0
 	for _, doc := range docs {
-		var s storedSessionAddress
-		if err := gojson.Unmarshal(mapToByte(doc), &s); err != nil || s.Ref == "" {
+		ref, s, err := storedUeAddressOf(doc)
+		if err != nil {
 			logger.DataRepoLog.Warnf("a stored session could not be read; its UE address is not reserved: %v", err)
 			continue
 		}
-		if s.PDUAddress == nil || s.PDUAddress.UpfProvided {
+		if !s.addr.IsValid() {
 			continue
 		}
-		addr := ueAddr(s.PDUAddress.Ip)
-		if !addr.IsValid() || addr.IsUnspecified() {
-			continue
-		}
-		ueAddresses.reserveStored(s.Ref, storedUeAddress{
-			addr: addr,
-			key:  ueAddressKey{dnn: s.Dnn, snssai: SNssai{Sst: s.Snssai.Sst, Sd: s.Snssai.Sd}},
-		})
+		ueAddresses.reserveStored(ref, s)
 		reserved++
 	}
 	logger.DataRepoLog.Infof("reserved the UE addresses of %d of %d stored session(s)", reserved, len(docs))

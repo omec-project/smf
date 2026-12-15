@@ -97,6 +97,14 @@ func (a *IPAllocator) Allocate(imsi string) (net.IP, error) {
 
 	// check if static IP already reserved for this IMSI
 	if ip := a.StaticIpForImsi(imsi); ip != nil {
+		// The address may have been made this IMSI's while a session of another subscriber that is
+		// still stored had it; two UEs cannot have it at once.
+		if a.g.inUse.storedForAnother(ip, imsi) != "" {
+			a.g.inUse.endStaleReservations()
+		}
+		if ref := a.g.inUse.storedForAnother(ip, imsi); ref != "" {
+			return nil, fmt.Errorf("ip allocation failed: static address %v of %s is in use by stored session %s of another subscriber", ip, imsi, ref)
+		}
 		return ip, nil
 	}
 
@@ -106,6 +114,10 @@ func (a *IPAllocator) Allocate(imsi string) (net.IP, error) {
 	// the pool either, and Release and BlockIp never applied it. Addresses that sessions from before
 	// a restart still have are skipped because they are reserved (see reserveStoredUeAddresses).
 	offset, err := a.g.allocate()
+	if err != nil {
+		a.g.inUse.endStaleReservations()
+		offset, err = a.g.allocate()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ip allocation failed: %w", err)
 	}
@@ -203,9 +215,9 @@ func (i *_IDPool) allocate() (id int64, err error) {
 // holds the lock of inUse.
 func (i *_IDPool) takeLocked(id int64) bool {
 	addr := ueAddr(IPAddrWithOffset(i.base, int(id)))
-	if _, exist := i.inUse.holders[addr]; exist {
+	if i.inUse.inUseLocked(addr) {
 		return false
 	}
-	i.inUse.holders[addr] = ""
+	i.inUse.allocated[addr] = struct{}{}
 	return true
 }

@@ -188,3 +188,104 @@ func TestAFailedListingReservesNothing(t *testing.T) {
 
 	wantAllocated(t, poolFromConfig(t, ueSubnet), firstAddress)
 }
+
+// A static address can be configured for one subscriber while a stored session of another has it.
+// The static subscriber is refused until that session is released, rather than given an address in
+// use, whichever of the configuration and the datastore is read first.
+func TestAStaticAddressAnotherStoredSessionHasIsRefusedUntilItsRelease(t *testing.T) {
+	for order, configFirst := range map[string]bool{"config first": true, "datastore first": false} {
+		t.Run(order, func(t *testing.T) {
+			db := withStore(t)
+			t.Cleanup(context.ForgetUeAddresses())
+			supi := freshSupi()
+			stored(t, db, supi, storedOpts{ip: firstAddress})
+			static := factory.StaticIpInfo{Dnn: dnn, ImsiIpInfo: map[string]string{otherSupi: firstAddress}}
+			if configFirst {
+				poolFromConfig(t, ueSubnet, static)
+			}
+			context.ReserveStoredUeAddresses()
+			pool := poolFromConfig(t, ueSubnet, static)
+
+			if ip, err := pool.Allocate(otherSupi); err == nil {
+				t.Errorf("allocated %v, which a stored session of another subscriber has", ip)
+			}
+			context.ReleaseStoredSessions(supi, 1)
+			wantAllocated(t, pool, firstAddress)
+		})
+	}
+}
+
+// A subscriber's own stored session does not keep its static address from it.
+func TestAStaticAddressTheSubscribersOwnSessionHasIsAllocated(t *testing.T) {
+	db := withStore(t)
+	t.Cleanup(context.ForgetUeAddresses())
+	stored(t, db, otherSupi, storedOpts{ip: firstAddress})
+	context.ReserveStoredUeAddresses()
+
+	wantAllocated(t, poolFromConfig(t, ueSubnet, factory.StaticIpInfo{
+		Dnn: dnn, ImsiIpInfo: map[string]string{otherSupi: firstAddress},
+	}), firstAddress)
+}
+
+// Another SMF instance can release a stored session, which this one is not told of. A pool that is
+// full is checked against the datastore before a session is refused for it.
+func TestAFullPoolTakesBackTheAddressesOfSessionsReleasedElsewhere(t *testing.T) {
+	const twoAddresses = "10.60.0.0/30"
+	for name, tc := range map[string]struct {
+		change func(*memDB, *context.SMContext)
+		want   bool
+	}{
+		"released": {change: func(db *memDB, s *context.SMContext) {
+			if err := db.RestfulAPIDeleteOne(context.SmContextDataColl, map[string]any{refKey: s.Ref}); err != nil {
+				t.Error(err)
+			}
+		}, want: true},
+		"given another address by the UPF": {change: func(db *memDB, _ *context.SMContext) {
+			db.colls[context.SmContextDataColl][0]["pduAddress"] = map[string]any{"Ip": "10.61.0.1", "UpfProvided": true}
+		}, want: true},
+		"still stored":   {change: func(*memDB, *context.SMContext) {}},
+		"listing fails":  {change: func(db *memDB, _ *context.SMContext) { db.listingFails = true }},
+		"unreadable now": {change: func(db *memDB, _ *context.SMContext) { db.colls[context.SmContextDataColl][0]["pduAddress"] = 1 }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := withStore(t)
+			t.Cleanup(context.ForgetUeAddresses())
+			session := stored(t, db, freshSupi(), storedOpts{ip: firstAddress})
+			context.ReserveStoredUeAddresses()
+			pool := poolFromConfig(t, twoAddresses)
+			wantAllocated(t, pool, secondAddress)
+
+			tc.change(db, session)
+
+			ip, err := pool.Allocate(otherSupi)
+			if got := err == nil; got != tc.want {
+				t.Fatalf("allocated %v, error %v; want an address: %t", ip, err, tc.want)
+			}
+			if tc.want && ip.String() != firstAddress {
+				t.Errorf("allocated %v, want %s", ip, firstAddress)
+			}
+		})
+	}
+}
+
+// A pool that stays full does not list the stored sessions for every session it refuses.
+func TestAFullPoolListsTheStoredSessionsOnce(t *testing.T) {
+	db := withStore(t)
+	t.Cleanup(context.ForgetUeAddresses())
+	session := stored(t, db, freshSupi(), storedOpts{ip: firstAddress})
+	context.ReserveStoredUeAddresses()
+	pool := poolFromConfig(t, "10.60.0.0/30")
+	wantAllocated(t, pool, secondAddress)
+	if _, err := pool.Allocate(otherSupi); err == nil {
+		t.Fatal("precondition: the pool is not full")
+	}
+
+	if err := db.RestfulAPIDeleteOne(context.SmContextDataColl, map[string]any{refKey: session.Ref}); err != nil {
+		t.Fatal(err)
+	}
+	if ip, err := pool.Allocate(otherSupi); err == nil {
+		t.Errorf("allocated %v: the datastore was listed again at once", ip)
+	}
+	t.Cleanup(context.SetStoredCheckInterval(0))
+	wantAllocated(t, pool, firstAddress)
+}
