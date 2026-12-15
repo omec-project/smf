@@ -4,6 +4,7 @@
 package producer
 
 import (
+	"maps"
 	"net"
 	"testing"
 
@@ -182,9 +183,7 @@ func TestCollectHoFARsForPFCPModifyMergeNotOverwrite(t *testing.T) {
 	existing := smf_context.PendingUPF{"192.168.1.1": true}
 
 	// Merge as the fixed caller does — must NOT overwrite.
-	for k, v := range pendingUPF {
-		existing[k] = v
-	}
+	maps.Copy(existing, pendingUPF)
 
 	if _, ok := existing["192.168.1.1"]; !ok {
 		t.Error("pre-existing PendingUPF entry was lost after merge")

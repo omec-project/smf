@@ -43,8 +43,8 @@ var SmfFsmHandler [smf_context.SmStateMax][SmEventMax]eventHandler
 
 func init() {
 	// Initilise with default invalid handler
-	for state := smf_context.SmStateInit; state < smf_context.SmStateMax; state++ {
-		for event := SmEventInvalid; event < SmEventMax; event++ {
+	for state := range smf_context.SmStateMax {
+		for event := range SmEventMax {
 			SmfFsmHandler[state][event] = EmptyEventHandler
 		}
 	}

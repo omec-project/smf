@@ -5,6 +5,7 @@
 package qos
 
 import (
+	"maps"
 	"reflect"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -100,15 +101,11 @@ func CommitSessionRulesUpdate(smCtxtPolData *SmCtxtPolicyData, update *SessRules
 
 	// Add new Rules
 	if len(update.add) > 0 {
-		for name, rule := range update.add {
-			smCtxtPolData.SmCtxtSessionRules.SessionRules[name] = rule
-		}
+		maps.Copy(smCtxtPolData.SmCtxtSessionRules.SessionRules, update.add)
 	}
 
 	// Mod rules
-	for name, rule := range update.mod {
-		smCtxtPolData.SmCtxtSessionRules.SessionRules[name] = rule
-	}
+	maps.Copy(smCtxtPolData.SmCtxtSessionRules.SessionRules, update.mod)
 
 	// Del Rules
 	if len(update.del) > 0 {

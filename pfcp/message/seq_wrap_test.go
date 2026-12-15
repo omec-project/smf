@@ -5,7 +5,6 @@ package message
 
 import (
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,11 +32,11 @@ func TestAResponseMatchesItsRequestAcrossTheSequenceWrap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SMF_COUNT", tc.smfCount)
 
-			saved := atomic.LoadUint32(&seq)
-			t.Cleanup(func() { atomic.StoreUint32(&seq, saved) })
+			saved := seq.Load()
+			t.Cleanup(func() { seq.Store(saved) })
 
 			// The next numbers are the last two below the wrap and the first two past it.
-			atomic.StoreUint32(&seq, maxSeqNumber-2-tc.offset)
+			seq.Store(maxSeqNumber - 2 - tc.offset)
 
 			for range 4 {
 				req := BuildPfcpHeartbeatRequest(getSeqNumber(), time.Now())

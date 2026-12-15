@@ -9,7 +9,6 @@ package context
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/omec-project/nas/v2/nasType"
@@ -475,36 +474,36 @@ func (dataPathPool DataPathPool) FindNode(nodeID NodeID, pdrID uint16, havePDRID
 func (dataPath *DataPath) String() string {
 	firstDPNode := dataPath.FirstDPNode
 
-	var str string
+	var str strings.Builder
 
-	str += "DataPath Meta Information\n"
-	str += "Activated: " + strconv.FormatBool(dataPath.Activated) + "\n"
-	str += "IsDefault Path: " + strconv.FormatBool(dataPath.IsDefaultPath) + "\n"
-	str += "Has Braching Point: " + strconv.FormatBool(dataPath.HasBranchingPoint) + "\n"
-	str += "Destination IP: " + dataPath.Destination.DestinationIP + "\n"
-	str += "Destination Port: " + dataPath.Destination.DestinationPort + "\n"
+	str.WriteString("DataPath Meta Information\n")
+	fmt.Fprintf(&str, "Activated: %t\n", dataPath.Activated)
+	fmt.Fprintf(&str, "IsDefault Path: %t\n", dataPath.IsDefaultPath)
+	fmt.Fprintf(&str, "Has Braching Point: %t\n", dataPath.HasBranchingPoint)
+	fmt.Fprintf(&str, "Destination IP: %s\n", dataPath.Destination.DestinationIP)
+	fmt.Fprintf(&str, "Destination Port: %s\n", dataPath.Destination.DestinationPort)
 
-	str += "DataPath Routing Information\n"
+	str.WriteString("DataPath Routing Information\n")
 	index := 1
 	for curDPNode := firstDPNode; curDPNode != nil; curDPNode = curDPNode.Next() {
-		str += strconv.Itoa(index) + "th Node in the Path\n"
-		str += "Current UPF IP: " + curDPNode.GetNodeIP() + "\n"
+		fmt.Fprintf(&str, "%dth Node in the Path\n", index)
+		fmt.Fprintf(&str, "Current UPF IP: %s\n", curDPNode.GetNodeIP())
 		if curDPNode.Prev() != nil {
-			str += "Previous UPF IP: " + curDPNode.Prev().GetNodeIP() + "\n"
+			fmt.Fprintf(&str, "Previous UPF IP: %s\n", curDPNode.Prev().GetNodeIP())
 		} else {
-			str += "Previous UPF IP: None\n"
+			str.WriteString("Previous UPF IP: None\n")
 		}
 
 		if curDPNode.Next() != nil {
-			str += "Next UPF IP: " + curDPNode.Next().GetNodeIP() + "\n"
+			fmt.Fprintf(&str, "Next UPF IP: %s\n", curDPNode.Next().GetNodeIP())
 		} else {
-			str += "Next UPF IP: None\n"
+			str.WriteString("Next UPF IP: None\n")
 		}
 
 		index++
 	}
 
-	return str
+	return str.String()
 }
 
 func (dataPath *DataPath) validateDataPathUpfStatus() error {

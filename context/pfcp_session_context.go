@@ -7,6 +7,7 @@ package context
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -45,17 +46,17 @@ type PFCPSessionContext struct {
 }
 
 func (pfcpSessionContext *PFCPSessionContext) String() string {
-	str := ""
+	var str strings.Builder
 	for pdrID, pdr := range pfcpSessionContext.PDRs {
-		str += fmt.Sprintln("PDR ID:", pdrID)
-		str += fmt.Sprintf("%+v\n", pdr)
+		fmt.Fprintln(&str, "PDR ID:", pdrID)
+		fmt.Fprintf(&str, "%+v\n", pdr)
 	}
 
-	str += fmt.Sprintln("Node ID:", pfcpSessionContext.NodeID.ResolveNodeIdToIp().String())
-	str += fmt.Sprintln("LocalSEID:", pfcpSessionContext.LocalSEID)
-	str += fmt.Sprintln("RemoteSEID:", pfcpSessionContext.RemoteSEID)
+	fmt.Fprintln(&str, "Node ID:", pfcpSessionContext.NodeID.ResolveNodeIdToIp().String())
+	fmt.Fprintln(&str, "LocalSEID:", pfcpSessionContext.LocalSEID)
+	fmt.Fprintln(&str, "RemoteSEID:", pfcpSessionContext.RemoteSEID)
 
-	return str
+	return str.String()
 }
 
 func (pfcpSessionResponseStatus PFCPSessionResponseStatus) String() string {

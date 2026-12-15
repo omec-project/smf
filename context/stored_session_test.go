@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,9 +135,7 @@ func (db *memDB) RestfulAPIPost(coll string, filter bson.M, data map[string]any)
 	data = normalise(data).(map[string]any)
 	for i, doc := range db.colls[coll] {
 		if matches(doc, filter) {
-			for k, v := range data {
-				doc[k] = v
-			}
+			maps.Copy(doc, data)
 			db.colls[coll][i] = doc
 			return true, nil
 		}
@@ -158,9 +158,7 @@ func (db *memDB) RestfulAPIDeleteOne(coll string, filter bson.M) error {
 
 func copyDoc(doc map[string]any) map[string]any {
 	out := make(map[string]any, len(doc))
-	for k, v := range doc {
-		out[k] = v
-	}
+	maps.Copy(out, doc)
 	return out
 }
 
@@ -1351,12 +1349,10 @@ func TestConcurrentRestoresOfOneSessionReleaseEachCopyOnce(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for _, ref := range []string{older.Ref, newer.Ref} {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				context.GetSMContext(ref)
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
@@ -1407,12 +1403,7 @@ func capturePublished(t *testing.T) func(imsi string) []mi.SubscriberOp {
 }
 
 func hasDel(ops []mi.SubscriberOp) bool {
-	for _, op := range ops {
-		if op == mi.SubsOpDel {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ops, mi.SubsOpDel)
 }
 
 // Releasing a stored session a later session replaced does not report the end of the subscriber's

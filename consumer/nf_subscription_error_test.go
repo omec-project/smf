@@ -28,10 +28,10 @@ func nrfRejecting(t *testing.T) *httptest.Server {
 	t.Helper()
 
 	body, err := json.Marshal(models.ProblemDetails{
-		Title:  ptr(subErrTitle),
-		Detail: ptr(subErrDetail),
-		Cause:  ptr(subErrCause),
-		Status: ptrInt32(http.StatusForbidden),
+		Title:  new(subErrTitle),
+		Detail: new(subErrDetail),
+		Cause:  new(subErrCause),
+		Status: new(int32(http.StatusForbidden)),
 	})
 	if err != nil {
 		t.Fatalf("marshalling the problem details: %v", err)
@@ -68,10 +68,6 @@ func nrfRejecting(t *testing.T) *httptest.Server {
 
 	return svr
 }
-
-func ptr(s string) *string { return &s }
-
-func ptrInt32(i int32) *int32 { return &i }
 
 // assertProblemDetails is the whole point of the change: the NRF's stated reason reaches the
 // caller instead of being replaced by a bare status.

@@ -4,7 +4,11 @@
 
 package context
 
-import "github.com/omec-project/openapi/v2/models"
+import (
+	"slices"
+
+	"github.com/omec-project/openapi/v2/models"
+)
 
 type SNssai struct {
 	Sd  string
@@ -33,10 +37,5 @@ func (d *DnnUPFInfoItem) ContainsDNAI(targetDnai string) bool {
 	if targetDnai == "" {
 		return len(d.DnaiList) == 0
 	}
-	for _, dnai := range d.DnaiList {
-		if dnai == targetDnai {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(d.DnaiList, targetDnai)
 }

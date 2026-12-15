@@ -7,6 +7,7 @@ package qos
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/omec-project/openapi/v2/models"
 )
@@ -210,25 +211,25 @@ func (obj PccRulesUpdate) String() string {
 	str := "\nPCC Rule Changes:"
 
 	// To be added
-	strAdd := ""
+	var strAdd strings.Builder
 	for name, rule := range obj.add {
-		strAdd += fmt.Sprintf("\n[name:[%v], %v", name, PccRuleString(rule))
+		fmt.Fprintf(&strAdd, "\n[name:[%v], %v", name, PccRuleString(rule))
 	}
-	str += fmt.Sprintf("\n[to add:[%v]]", strAdd)
+	str += fmt.Sprintf("\n[to add:[%v]]", strAdd.String())
 
 	// To be modified
-	strMod := ""
+	var strMod strings.Builder
 	for name, rule := range obj.mod {
-		strMod += fmt.Sprintf("\n[name:[%v], %v", name, PccRuleString(rule))
+		fmt.Fprintf(&strMod, "\n[name:[%v], %v", name, PccRuleString(rule))
 	}
-	str += fmt.Sprintf("\n[to mod:[%v]]", strMod)
+	str += fmt.Sprintf("\n[to mod:[%v]]", strMod.String())
 
 	// To be deleted
-	strDel := ""
+	var strDel strings.Builder
 	for name, rule := range obj.del {
-		strDel += fmt.Sprintf("\n[name:[%v], %v", name, PccRuleString(rule))
+		fmt.Fprintf(&strDel, "\n[name:[%v], %v", name, PccRuleString(rule))
 	}
-	str += fmt.Sprintf("\n[to del:[%v]]", strDel)
+	str += fmt.Sprintf("\n[to del:[%v]]", strDel.String())
 
 	return str
 }
@@ -237,25 +238,25 @@ func (obj SessRulesUpdate) String() string {
 	str := "\nSess Rule Changes:"
 
 	// To be added
-	strAdd := ""
+	var strAdd strings.Builder
 	for name, rule := range obj.add {
-		strAdd += fmt.Sprintf("\n[name:[%v], %v", name, SessRuleString(rule))
+		fmt.Fprintf(&strAdd, "\n[name:[%v], %v", name, SessRuleString(rule))
 	}
-	str += fmt.Sprintf("\n[to add:[%v]]", strAdd)
+	str += fmt.Sprintf("\n[to add:[%v]]", strAdd.String())
 
 	// To be modified
-	strMod := ""
+	var strMod strings.Builder
 	for name, rule := range obj.mod {
-		strMod += fmt.Sprintf("\n[name:[%v], %v", name, SessRuleString(rule))
+		fmt.Fprintf(&strMod, "\n[name:[%v], %v", name, SessRuleString(rule))
 	}
-	str += fmt.Sprintf("\n[to mod:[%v]]", strMod)
+	str += fmt.Sprintf("\n[to mod:[%v]]", strMod.String())
 
 	// To be deleted
-	strDel := ""
+	var strDel strings.Builder
 	for name, rule := range obj.del {
-		strDel += fmt.Sprintf("\n[name:[%v], %v", name, SessRuleString(rule))
+		fmt.Fprintf(&strDel, "\n[name:[%v], %v", name, SessRuleString(rule))
 	}
-	str += fmt.Sprintf("\n[to del:[%v]]", strDel)
+	str += fmt.Sprintf("\n[to del:[%v]]", strDel.String())
 
 	return str
 }
@@ -264,25 +265,25 @@ func (obj QosFlowsUpdate) String() string {
 	str := "\nQos Data Changes:"
 
 	// To be added
-	strAdd := ""
+	var strAdd strings.Builder
 	for name, val := range obj.add {
-		strAdd += fmt.Sprintf("\n[name:[%v], %v", name, QosDataString(val))
+		fmt.Fprintf(&strAdd, "\n[name:[%v], %v", name, QosDataString(val))
 	}
-	str += fmt.Sprintf("\n[to add:[%v]]", strAdd)
+	str += fmt.Sprintf("\n[to add:[%v]]", strAdd.String())
 
 	// To be modified
-	strMod := ""
+	var strMod strings.Builder
 	for name, val := range obj.mod {
-		strMod += fmt.Sprintf("\n[name:[%v], %v", name, QosDataString(val))
+		fmt.Fprintf(&strMod, "\n[name:[%v], %v", name, QosDataString(val))
 	}
-	str += fmt.Sprintf("\n[to mod:[%v]]", strMod)
+	str += fmt.Sprintf("\n[to mod:[%v]]", strMod.String())
 
 	// To be deleted
-	strDel := ""
+	var strDel strings.Builder
 	for name, val := range obj.del {
-		strDel += fmt.Sprintf("\n[name:[%v], %v", name, QosDataString(val))
+		fmt.Fprintf(&strDel, "\n[name:[%v], %v", name, QosDataString(val))
 	}
-	str += fmt.Sprintf("\n[to del:[%v]]", strDel)
+	str += fmt.Sprintf("\n[to del:[%v]]", strDel.String())
 
 	return str
 }
@@ -291,25 +292,25 @@ func (obj TrafficControlUpdate) String() string {
 	str := "\nTC Data Changes:"
 
 	// To be added
-	strAdd := ""
+	var strAdd strings.Builder
 	for name, val := range obj.add {
-		strAdd += fmt.Sprintf("\n[name:[%v], %v", name, TCDataString(val))
+		fmt.Fprintf(&strAdd, "\n[name:[%v], %v", name, TCDataString(val))
 	}
-	str += fmt.Sprintf("\n[to add:[%v]]", strAdd)
+	str += fmt.Sprintf("\n[to add:[%v]]", strAdd.String())
 
 	// To be modified
-	strMod := ""
+	var strMod strings.Builder
 	for name, val := range obj.mod {
-		strMod += fmt.Sprintf("\n[name:[%v], %v", name, TCDataString(val))
+		fmt.Fprintf(&strMod, "\n[name:[%v], %v", name, TCDataString(val))
 	}
-	str += fmt.Sprintf("\n[to mod:[%v]]", strMod)
+	str += fmt.Sprintf("\n[to mod:[%v]]", strMod.String())
 
 	// To be deleted
-	strDel := ""
+	var strDel strings.Builder
 	for name, val := range obj.del {
-		strDel += fmt.Sprintf("\n[name:[%v], %v", name, TCDataString(val))
+		fmt.Fprintf(&strDel, "\n[name:[%v], %v", name, TCDataString(val))
 	}
-	str += fmt.Sprintf("\n[to del:[%v]]", strDel)
+	str += fmt.Sprintf("\n[to del:[%v]]", strDel.String())
 
 	return str
 }

@@ -6,6 +6,8 @@
 package qos
 
 import (
+	"maps"
+
 	"github.com/omec-project/openapi/v2/models"
 )
 
@@ -52,16 +54,12 @@ func CommitPccRulesUpdate(smCtxtPolData *SmCtxtPolicyData, update *PccRulesUpdat
 
 	// Add new Rules
 	if len(update.add) > 0 {
-		for name, rule := range update.add {
-			smCtxtPolData.SmCtxtPccRules.PccRules[name] = rule
-		}
+		maps.Copy(smCtxtPolData.SmCtxtPccRules.PccRules, update.add)
 	}
 
 	// Modified rules replace what was committed, for the reason CommitQosFlowDescUpdate gives: a
 	// rule re-pointed at other QoS data would otherwise be recorded as still pointing at the old.
-	for name, rule := range update.mod {
-		smCtxtPolData.SmCtxtPccRules.PccRules[name] = rule
-	}
+	maps.Copy(smCtxtPolData.SmCtxtPccRules.PccRules, update.mod)
 
 	// Del Rules
 	if len(update.del) > 0 {

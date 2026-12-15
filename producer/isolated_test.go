@@ -152,7 +152,7 @@ func runThisBinary(t *testing.T, args []string, env ...string) (out []byte, dead
 // own start and result; repeated inside its log, they would read as a second run of it.
 func isolatedOutput(out []byte) string {
 	var kept []string
-	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimRight(string(out), "\n"), "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
 		switch {
 		case strings.HasPrefix(trimmed, "=== "), strings.HasPrefix(trimmed, "--- "),
@@ -332,7 +332,7 @@ func coveredIn(t *testing.T, profile, file string, line int) (instrumented, cove
 	}
 	blocks := 0
 	// After a "mode:" line, blocks read: <path>:<startLine>.<col>,<endLine>.<col> <statements> <count>
-	for _, entry := range strings.Split(string(data), "\n") {
+	for entry := range strings.SplitSeq(string(data), "\n") {
 		block, counts, ok := strings.Cut(entry, " ")
 		if !ok || strings.HasPrefix(entry, "mode:") {
 			continue

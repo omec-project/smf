@@ -316,7 +316,7 @@ func discoverKeyTakers(t *testing.T, files map[string]*ast.File) map[string]keyT
 
 	// Bounded: each round can only add information, and the call graph this follows is a
 	// handful of functions deep. Ten is far above what the module has and stops a cycle.
-	for round := 0; round < 10; round++ {
+	for range 10 {
 		changed := false
 
 		for _, file := range files {

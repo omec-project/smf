@@ -8,6 +8,7 @@ import (
 	"errors"
 	"maps"
 	"net"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -530,12 +531,7 @@ func TestAbandoningOnT3591ExpiryPutsTheUserPlaneBack(t *testing.T) {
 
 // touches reports whether the parameters program pdr.
 func (p *pfcpParam) touches(pdr *smf_context.PDR) bool {
-	for _, sent := range p.pdrList {
-		if sent == pdr {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.pdrList, pdr)
 }
 
 // Undoing a re-pointing changes no QoS data at all: the rule goes back to data that is still
