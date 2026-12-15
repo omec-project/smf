@@ -377,7 +377,7 @@ func buildSnssaiSmfInfo(sm *nfConfigApi.SessionManagement, staticIpInfo []factor
 			}
 		}
 		if subnet := ipdomain.GetUeSubnet(); subnet != "" {
-			allocator, err := NewIPAllocator(subnet)
+			allocator, err := newIPAllocator(subnet, ueAddresses.forDnn(info.Snssai, dnn))
 			if err != nil {
 				logger.CtxLog.Warnf("invalid subnet %s for DNN %s: %v", subnet, dnn, err)
 			} else {

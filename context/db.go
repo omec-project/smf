@@ -77,6 +77,8 @@ func SetupSmfCollection() {
 
 	setupSmfCount()
 
+	reserveStoredUeAddresses()
+
 	startSmContextWriteWorkers()
 }
 
