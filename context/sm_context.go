@@ -329,6 +329,14 @@ type SMContext struct {
 	// SMLock sync.Mutex `json:"smLock,omitempty" yaml:"smLock" bson:"smLock,omitempty"` // ignore
 	SMLock sync.Mutex `json:"-" yaml:"smLock" bson:"-"` // ignore
 
+	// stateLock guards SMContextState between ChangeState, its only writer once the context is
+	// published, and the readers that do not share a goroutine or SMLock with that writer. The PFCP
+	// modification/deletion response handlers are such readers: they cannot take SMLock (see
+	// LocalPurged and RevertOwed), and ChangeState is not always called with it held either. It is
+	// held for the one read or write only, so it can be taken with or without SMLock.
+	// Those readers go through CurrentState rather than the field.
+	stateLock sync.RWMutex `json:"-" yaml:"-" bson:"-"`
+
 	SMContextState                      SMContextState `json:"smContextState" yaml:"smContextState" bson:"smContextState"`
 	PDUSessionID                        int32          `json:"pduSessionID" yaml:"pduSessionID" bson:"pduSessionID"`
 	OldPduSessionId                     int32          `json:"oldPduSessionId,omitempty" yaml:"oldPduSessionId" bson:"oldPduSessionId,omitempty"`
@@ -618,14 +626,22 @@ func (smContext *SMContext) WaitForOwedRevert() {
 	}
 }
 
+// CurrentState returns the session's state. It is safe without SMLock; see stateLock.
+func (smContext *SMContext) CurrentState() SMContextState {
+	smContext.stateLock.RLock()
+	defer smContext.stateLock.RUnlock()
+	return smContext.SMContextState
+}
+
 func (smContext *SMContext) ChangeState(nextState SMContextState) {
-	if smContext.SMContextState == nextState {
+	currentState := smContext.CurrentState()
+	if currentState == nextState {
 		// Not a real transition (e.g. a retry/no-op ChangeState call with the same target
 		// state): skip the metrics/Kafka publish below so callers that re-invoke ChangeState
 		// for logging purposes don't emit duplicate terminal events.
 		return
 	}
-	if smContext.SMContextState == SmStateRelease {
+	if currentState == SmStateRelease {
 		// RemoveSMContext already deleted this session from the pool. The FSM handler that
 		// triggered it still returns a "next" state of its own (e.g. SmStateInit) and
 		// HandleEvent applies it unconditionally, so without this guard a released session
@@ -635,7 +651,7 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 	}
 
 	// Update Subscriber profile Metrics
-	if nextState == SmStateActive || smContext.SMContextState == SmStateActive {
+	if nextState == SmStateActive || currentState == SmStateActive {
 		if nextState == SmStateActive {
 			upf, _ := smContext.getSmCtxtUpf()
 
@@ -660,14 +676,16 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 			// re-deriving the ip/upf/enterprise labels now can disagree with what was recorded
 			// then (e.g. ReleaseUeIpAddr has already reset PDUAddress.Ip to 0.0.0.0 by this point)
 			// and leave the original "active" series behind forever, showing the session twice.
-			metrics.DeleteSessProfileStats(smContext.Identifier, smContext.activeIP, smContext.SMContextState.String(),
+			metrics.DeleteSessProfileStats(smContext.Identifier, smContext.activeIP, currentState.String(),
 				smContext.activeUpf, smContext.activeEnterprise)
 		}
 	}
 
 	smContext.SubCtxLog.Infof("context state change, current state[%v] next state[%v]",
-		smContext.SMContextState.String(), nextState.String())
+		currentState.String(), nextState.String())
+	smContext.stateLock.Lock()
 	smContext.SMContextState = nextState
+	smContext.stateLock.Unlock()
 	if nextState != SmStatePfcpCreatePending {
 		// After the state is written, not before: with the guard down while the state still read
 		// create-pending, a restoration sweep would find the session free in a state that makes a
@@ -799,8 +817,9 @@ func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*
 		// into a failure; the failure path then runs.
 		//
 		// Whether a create is in flight is read from the create's own lifecycle, guarded by
-		// PendingUPFLock, and not from SMContextState: ChangeState writes that without SMLock (see
-		// fsm/handler.go), so reading it here, SMLock held or not, would be a data race.
+		// PendingUPFLock, and not from the session's state: the loss has to be latched in the same hold
+		// that finds the create in flight, and ChangeState does not take SMLock (see fsm/handler.go),
+		// so a state read here, even through CurrentState, could have moved on before the latch.
 		lostAcceptedLeg := onThisNode && !neverAcknowledged && !acknowledgedByRestarted && !recovery.IsZero()
 		createInFlight := onThisNode && smContext.NoteRestartDuringCreate(lostAcceptedLeg)
 		if createInFlight && lostAcceptedLeg {

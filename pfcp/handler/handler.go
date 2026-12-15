@@ -465,7 +465,7 @@ func HandlePfcpSessionSetDeletionResponse(msg *udp.Message) {
 // tracked guard makes a response from a UPF outside the batch (a restoration or PSA/ULCL branch
 // establishment) a no-op.
 func failPendingEstablishment(smContext *smf_context.SMContext, upfKey string) {
-	if upfKey == "" || smContext.SMContextState != smf_context.SmStatePfcpCreatePending {
+	if upfKey == "" || smContext.CurrentState() != smf_context.SmStatePfcpCreatePending {
 		return
 	}
 	tracked, signal, verdict := smContext.AggregateEstablishmentResponse(upfKey, false)
@@ -651,7 +651,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 	// Gated on the state, like the modification and release handlers below. Restoration issues
 	// an establishment without waiting on this channel, so an unconditional send here would leave
 	// a stale value for whichever unrelated modification or release next waits on it.
-	awaited := smContext.SMContextState == smf_context.SmStatePfcpCreatePending
+	awaited := smContext.CurrentState() == smf_context.SmStatePfcpCreatePending
 
 	if !accepted {
 		smContext.SubPfcpLog.Errorf("PFCP Session Establishment rejected with cause [%v]", causeValue)
@@ -738,7 +738,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
-		if smContext.SMContextState == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
 			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
 			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
@@ -765,7 +765,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Success[%d]", SEID)
 	} else {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Failed[%d]", SEID)
-		if smContext.SMContextState == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
 			smContext.SBIPFCPCommunicationChan <- smf_context.SessionUpdateFailed
 		}
 	}
@@ -814,7 +814,7 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 	}
 
 	if causeValue == ie.CauseRequestAccepted {
-		if smContext.SMContextState == smf_context.SmStatePfcpRelease {
+		if smContext.CurrentState() == smf_context.SmStatePfcpRelease {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
 			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
 			// the deletion is in flight, and a re-resolved key would miss PendingUPF and leave the
@@ -831,7 +831,7 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 		}
 		smContext.SubPfcpLog.Infof("PFCP Session Deletion Success[%d]", SEID)
 	} else {
-		if smContext.SMContextState == smf_context.SmStatePfcpRelease {
+		if smContext.CurrentState() == smf_context.SmStatePfcpRelease {
 			// A refusal is the answer of one node, so it drains that node from the pending batch
 			// the way an acceptance does, and resumes the waiter only once the batch is empty.
 			// Resuming per refusal queued a second verdict behind the first, and with the verdict

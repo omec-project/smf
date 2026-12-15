@@ -852,7 +852,7 @@ func foldEstablishmentFailureIntoBatch(smContext *smf_context.SMContext, localSE
 // outstanding. tracked reports whether upfKey belonged to the pending batch, so the caller can fall back
 // to answering the waiter directly when it does not.
 func foldEstablishmentFailureIntoBatchByKey(smContext *smf_context.SMContext, upfKey string) (tracked bool) {
-	if upfKey == "" || smContext.SMContextState != smf_context.SmStatePfcpCreatePending {
+	if upfKey == "" || smContext.CurrentState() != smf_context.SmStatePfcpCreatePending {
 		return false
 	}
 
@@ -915,11 +915,11 @@ func awaitingEstablishment(smContext *smf_context.SMContext) bool {
 		return false
 	}
 
-	return smContext.SMContextState == smf_context.SmStatePfcpCreatePending
+	return smContext.CurrentState() == smf_context.SmStatePfcpCreatePending
 }
 
 func awaitingRelease(smContext *smf_context.SMContext) bool {
-	return smContext.SMContextState == smf_context.SmStatePfcpRelease && !smContext.LocalPurged.Load()
+	return smContext.CurrentState() == smf_context.SmStatePfcpRelease && !smContext.LocalPurged.Load()
 }
 
 // snapshotRuleStates records the states of the rules a request is about to be built from, and
@@ -1031,7 +1031,7 @@ func handleSendPfcpSessEstReqError(msg message.Message, pfcpErr error) {
 		nasMessage.Cause5GSMRequestRejectedUnspecified); err != nil {
 		smContext.SubPduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %s", err)
 		smContext.ChangeState(smf_context.SmStateInit)
-		smContext.SubCtxLog.Debugln("SMContextState Change State:", smContext.SMContextState.String())
+		smContext.SubCtxLog.Debugln("SMContextState Change State:", smContext.CurrentState().String())
 		smf_context.RemoveSMContext(smContext.Ref)
 		return
 	} else {
@@ -1039,7 +1039,7 @@ func handleSendPfcpSessEstReqError(msg message.Message, pfcpErr error) {
 		if fileErr != nil {
 			smContext.SubPduSessLog.Errorf("failed to create temp file: %v", fileErr)
 			smContext.ChangeState(smf_context.SmStateInit)
-			smContext.SubCtxLog.Debugln("SMContextState Change State:", smContext.SMContextState.String())
+			smContext.SubCtxLog.Debugln("SMContextState Change State:", smContext.CurrentState().String())
 			smf_context.RemoveSMContext(smContext.Ref)
 			return
 		} else {
@@ -1056,7 +1056,7 @@ func handleSendPfcpSessEstReqError(msg message.Message, pfcpErr error) {
 	smContext.SMLock.Lock()
 	rspData, err := consumer.SendN1N2TransferWithRediscovery(context.Background(), smContext, n1n2Request)
 	smContext.ChangeState(smf_context.SmStateInit)
-	smContext.SubCtxLog.Debugln("SMContextState Change State:", smContext.SMContextState.String())
+	smContext.SubCtxLog.Debugln("SMContextState Change State:", smContext.CurrentState().String())
 	smContext.SMLock.Unlock()
 	if err != nil {
 		smContext.SubPfcpLog.Warnln("send N1N2Transfer failed")
@@ -1122,7 +1122,7 @@ func handleSendPfcpSessRelReqError(msg message.Message, pfcpErr error, localSEID
 	// Success, as the response handler reports a refused deletion too: a session whose user plane
 	// will not confirm the deletion still has to be released here, or it is never released at all.
 	answerFailedRequest(smContext,
-		smContext.SMContextState == smf_context.SmStatePfcpRelease && !smContext.LocalPurged.Load(),
+		smContext.CurrentState() == smf_context.SmStatePfcpRelease && !smContext.LocalPurged.Load(),
 		smf_context.SessionReleaseSuccess)
 }
 
@@ -1146,7 +1146,7 @@ func handleSendPfcpSessModReqError(msg message.Message, pfcpErr error, localSEID
 	// whatever the state, which a transaction's trailing state change can move on while the revert is
 	// in flight; the response handlers deliver its answer by RevertOwed, and so does this.
 	answerFailedRequest(smContext,
-		awaited && (smContext.SMContextState == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()),
+		awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()),
 		smf_context.SessionUpdateTimeout)
 }
 
