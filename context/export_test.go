@@ -5,6 +5,7 @@ package context
 
 import (
 	"net"
+	"time"
 
 	mi "github.com/omec-project/util/metricinfo"
 )
@@ -59,9 +60,30 @@ func HoldSEID(seid uint64, smContext *SMContext) {
 
 // AllocatorHolds reports whether the allocator has ip marked in use.
 func AllocatorHolds(a *IPAllocator, ip net.IP) bool {
-	a.g.lock.Lock()
-	defer a.g.lock.Unlock()
-	return a.g.isUsed[int64(IPAddrOffset(ip.To4(), a.ipNetwork.IP))]
+	a.g.inUse.mu.Lock()
+	defer a.g.inUse.mu.Unlock()
+	return a.g.inUse.inUseLocked(ueAddr(ip))
+}
+
+var (
+	BuildSnssaiSmfInfo       = buildSnssaiSmfInfo
+	ReserveStoredUeAddresses = reserveStoredUeAddresses
+)
+
+// ForgetUeAddresses drops every record of a UE address in use, as a restart does. It returns a
+// function that puts them back.
+func ForgetUeAddresses() (restore func()) {
+	prev := ueAddresses
+	ueAddresses = newUeAddressRegistry()
+	return func() { ueAddresses = prev }
+}
+
+// SetStoredCheckInterval sets the least time between two checks of the reservations against the
+// datastore, returning a function that restores it.
+func SetStoredCheckInterval(d time.Duration) (restore func()) {
+	prev := storedCheckInterval
+	storedCheckInterval = d
+	return func() { storedCheckInterval = prev }
 }
 
 // HoldsQER reports whether the QER with this identifier is still allocated from the UPF's pool.

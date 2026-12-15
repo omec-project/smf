@@ -18,8 +18,9 @@ import (
 // created, and two things follow from that. Its subscriber may have established the same PDU
 // session again since, in which case it is superseded and must not be served as live (TS 24.501
 // clause 6.4.1.7 c) requires the older one to be released). And it is not re-installed on a user
-// plane that restarts: its UE address was allocated by an earlier start of the SMF, and this one's
-// allocator, which never reserved it, may have given it to another UE since.
+// plane that restarts: its UE address was allocated by an earlier start of the SMF. This one reserves
+// it at startup (reserveStoredUeAddresses), but where the stored sessions could not be read then it
+// may have given the address to another UE since.
 
 const (
 	identifierFilterKey   = "identifier"

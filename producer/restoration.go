@@ -407,9 +407,9 @@ func splitRestoredFromStore(anchored []*context.SMContext) (reinstall, fromStore
 // releaseRestoredFromStore resolves the sessions anchored on the restarted node that were read back
 // from the datastore after this SMF started, as sessions that cannot be restored: released, with the
 // AMF and the PCF told. Re-installing one would program the user plane for a UE address allocated
-// by an earlier start of the SMF, which this one's allocator never reserved and may have given to
-// another UE since; leaving one in place reports a session as active that carries nothing. It
-// returns how many could not be released, which are still without service.
+// by an earlier start of the SMF, which this one may have given to another UE since if it could not
+// read the stored sessions at startup to reserve it; leaving one in place reports a session as active
+// that carries nothing. It returns how many could not be released, which are still without service.
 func releaseRestoredFromStore(restored []*context.SMContext, nodeIP string) (notReleased int) {
 	if len(restored) == 0 {
 		return 0

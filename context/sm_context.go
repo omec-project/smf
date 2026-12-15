@@ -748,7 +748,8 @@ func GetSMContext(ref string) (smContext *SMContext) {
 // Sessions read back from the datastore after this process started are returned with the others,
 // whatever else would exclude them, unless a later session superseded them, and the caller tells
 // them apart by RestoredFromStore: they are not re-installed but released, since their UE addresses
-// were allocated by an earlier start of the SMF, which this one cannot vouch for.
+// were allocated by an earlier start of the SMF, and this one has them reserved only if it could
+// read the stored sessions at startup.
 func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*SMContext, couldNotExamine []string, stillEstablishing int) {
 	nodeIP := nodeID.ResolveNodeIdToIp().String()
 
@@ -1024,7 +1025,10 @@ func (smContext *SMContext) ReleaseUeIpAddr() error {
 		return nil
 	}
 	smContext.SubPduSessLog.Infof("Release IP[%s]", ip.String())
-	smContext.DNNInfo.UeIPAllocator.Release(smContext.Supi, ip)
+	// The allocator a restored session carries has no pool; its address is reserved by its ref.
+	if !ueAddresses.releaseStored(smContext.Ref) {
+		smContext.DNNInfo.UeIPAllocator.Release(smContext.Supi, ip)
+	}
 	smContext.PDUAddress.Ip = net.IPv4(0, 0, 0, 0)
 	return nil
 }

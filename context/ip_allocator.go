@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
-	"sync"
 
 	"github.com/omec-project/smf/logger"
 )
@@ -26,7 +24,14 @@ type IPAllocator struct {
 	g         *_IDPool
 }
 
+// NewIPAllocator returns an allocator for the subnet cidr with no address in use.
 func NewIPAllocator(cidr string) (*IPAllocator, error) {
+	return newIPAllocator(cidr, newAddressesInUse())
+}
+
+// newIPAllocator returns an allocator for the subnet cidr that shares inUse with the others of its
+// S-NSSAI and DNN.
+func newIPAllocator(cidr string, inUse *addressesInUse) (*IPAllocator, error) {
 	allocator := &IPAllocator{}
 
 	if _, ipnet, err := net.ParseCIDR(cidr); err != nil {
@@ -34,7 +39,7 @@ func NewIPAllocator(cidr string) (*IPAllocator, error) {
 	} else {
 		allocator.ipNetwork = ipnet
 	}
-	allocator.g = newIDPool(1, 1<<int64(32-maskBits(allocator.ipNetwork.Mask))-2)
+	allocator.g = newIDPool(allocator.ipNetwork.IP, 1, 1<<int64(32-maskBits(allocator.ipNetwork.Mask))-2, inUse)
 
 	return allocator, nil
 }
@@ -71,17 +76,6 @@ func IPAddrWithOffset(ip net.IP, offset int) net.IP {
 	return retIP
 }
 
-// IPAddrOffset calculate the input ip with base ip offset
-func IPAddrOffset(in, base net.IP) int {
-	offset := 0
-	exp := 1
-	for i, b := range slices.Backward(base) {
-		offset += int(in[i]-b) * exp
-		exp *= 256
-	}
-	return offset
-}
-
 // StaticIpForImsi returns the address configured for imsi in staticIpInfo, or nil for none.
 func (a *IPAllocator) StaticIpForImsi(imsi string) net.IP {
 	if a.g.staticIps == nil {
@@ -103,14 +97,27 @@ func (a *IPAllocator) Allocate(imsi string) (net.IP, error) {
 
 	// check if static IP already reserved for this IMSI
 	if ip := a.StaticIpForImsi(imsi); ip != nil {
+		// The address may have been made this IMSI's while a session of another subscriber that is
+		// still stored had it; two UEs cannot have it at once.
+		if a.g.inUse.storedForAnother(ip, imsi) != "" {
+			a.g.inUse.endStaleReservations()
+		}
+		if ref := a.g.inUse.storedForAnother(ip, imsi); ref != "" {
+			return nil, fmt.Errorf("ip allocation failed: static address %v of %s is in use by stored session %s of another subscriber", ip, imsi, ref)
+		}
 		return ip, nil
 	}
 
 	// The offset is the address's place in the pool; nothing is added to it. The old
 	// (SMF_COUNT-1)*5000 shift meant a range per instance, but SMF_COUNT counts starts and not
 	// instances (see SetupSmfCollection), so it did not survive a restart; nothing bounded it by
-	// the pool either, and Release and BlockIp never applied it.
+	// the pool either, and Release and BlockIp never applied it. Addresses that sessions from before
+	// a restart still have are skipped because they are reserved (see reserveStoredUeAddresses).
 	offset, err := a.g.allocate()
+	if err != nil {
+		a.g.inUse.endStaleReservations()
+		offset, err = a.g.allocate()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ip allocation failed: %w", err)
 	}
@@ -140,13 +147,13 @@ func (a *IPAllocator) BlockIp(ip net.IP) {
 		return
 	}
 
-	offset := IPAddrOffset(ip, a.ipNetwork.IP)
-	a.g.block(int64(offset))
+	a.g.inUse.block(ip)
 }
 
 func (a *IPAllocator) Release(imsi string, ip net.IP) {
 	// There is no pool to return the address to, so the release is skipped and logged rather
-	// than passed over. Reconciling the running pool with restored sessions is out of scope.
+	// than passed over. The address of a restored session is normally reserved by its ref, and
+	// ReleaseUeIpAddr ends that reservation without coming here.
 	if a == nil || a.g == nil || a.ipNetwork == nil {
 		logger.CtxLog.Warnf("cannot release UE address %v for %s: this allocator has no pool, "+
 			"so the release is skipped", ip, imsi)
@@ -159,43 +166,43 @@ func (a *IPAllocator) Release(imsi string, ip net.IP) {
 		return
 	}
 
-	offset := IPAddrOffset(ip, a.ipNetwork.IP)
-	a.g.release(int64(offset))
+	a.g.inUse.release(ip)
 }
 
+// _IDPool picks the addresses of one subnet in turn, by their offset in it. Which of them are in use
+// is not its own to say: see addressesInUse.
 type _IDPool struct {
 	staticIps *map[string]string // map of [imsi]ip
-	isUsed    map[int64]bool
+	inUse     *addressesInUse    // its lock also guards index
+	base      net.IP
 	minValue  int64
 	maxValue  int64
 	index     int64
-	lock      sync.Mutex
 }
 
-func newIDPool(minValue int64, maxValue int64) (idPool *_IDPool) {
+func newIDPool(base net.IP, minValue int64, maxValue int64, inUse *addressesInUse) (idPool *_IDPool) {
 	idPool = new(_IDPool)
+	idPool.base = base
 	idPool.minValue = minValue
 	idPool.maxValue = maxValue
-	idPool.isUsed = make(map[int64]bool)
+	idPool.inUse = inUse
 	idPool.index = 1
 	return
 }
 
 func (i *_IDPool) allocate() (id int64, err error) {
-	i.lock.Lock()
-	defer i.lock.Unlock()
+	i.inUse.mu.Lock()
+	defer i.inUse.mu.Unlock()
 
 	for id = i.index; id <= i.maxValue; id++ {
-		if _, exist := i.isUsed[id]; !exist {
-			i.isUsed[id] = true
+		if i.takeLocked(id) {
 			i.index = (id % i.maxValue) + 1
 			return id, nil
 		}
 	}
 
 	for id = 1; id < i.index; id++ {
-		if _, exist := i.isUsed[id]; !exist {
-			i.isUsed[id] = true
+		if i.takeLocked(id) {
 			i.index = id + 1
 			return id, nil
 		}
@@ -204,14 +211,13 @@ func (i *_IDPool) allocate() (id int64, err error) {
 	return 0, errors.New("no available value range to allocate id")
 }
 
-func (i *_IDPool) block(id int64) {
-	i.lock.Lock()
-	defer i.lock.Unlock()
-	i.isUsed[id] = true
-}
-
-func (i *_IDPool) release(id int64) {
-	i.lock.Lock()
-	defer i.lock.Unlock()
-	delete(i.isUsed, id)
+// takeLocked marks the address at offset id in use, and reports false if it already was. The caller
+// holds the lock of inUse.
+func (i *_IDPool) takeLocked(id int64) bool {
+	addr := ueAddr(IPAddrWithOffset(i.base, int(id)))
+	if i.inUse.inUseLocked(addr) {
+		return false
+	}
+	i.inUse.allocated[addr] = struct{}{}
+	return true
 }
