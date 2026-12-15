@@ -481,11 +481,18 @@ func DecodeFlowDescToIPFilters(flowDesc string) *IPFilterRule {
 	return ipfRule
 }
 
+// IsMatchAllIPFilter reports whether the filter matches every packet of the
+// PDU session: any protocol, any remote address, the UE's assigned address
+// and no port restriction. A "match-all type" component must be the only
+// component of a packet filter (TS 24.501 clause 9.11.4.13), so a filter that
+// restricts the protocol or a port must not collapse to match-all.
 func (ipf *IPFilterRule) IsMatchAllIPFilter() bool {
-	if ipf.sAddrv4.addr == "any" && ipf.dAddrv4.addr == "assigned" {
-		return true
-	}
-	return false
+	return ipf.protoId == "ip" &&
+		ipf.sAddrv4.addr == "any" &&
+		ipf.dAddrv4.addr == "assigned" &&
+		ipf.sPort == "" && ipf.dPort == "" &&
+		ipf.sPortRange == (IPFilterRulePortRange{}) &&
+		ipf.dPortRange == (IPFilterRulePortRange{})
 }
 
 func (ipfRule *IPFilterRule) decodeIpFilterPortInfo(source bool, tag string) {

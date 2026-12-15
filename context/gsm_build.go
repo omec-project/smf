@@ -9,14 +9,12 @@ package context
 import (
 	"encoding/hex"
 	"fmt"
-	"net"
 
 	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/nas/v2/nasConvert"
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/nas/v2/nasType"
 	"github.com/omec-project/openapi/v2/models"
-	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/nasconv"
 	"github.com/omec-project/smf/qos"
 	errors "github.com/omec-project/smf/smferrors"
@@ -148,17 +146,8 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 
 		// IPv4 P-CSCF
 		if smContext.ProtocolConfigurationOptions.PCSCFIPv4Request {
-			pcsfIpStr := factory.SmfConfig.Configuration.PCSCFInfo.IPv4Addr
-			smContext.SubGsmLog.Infof("PCSCF Info from configuration: %v", pcsfIpStr)
-			smContext.SubGsmLog.Infof("PCSCF Info: %v", SMF_Self().PCSCFInfo)
-			pcscfInfo := SMF_Self().PCSCFInfo
-			if pcscfInfo.IPv4Addr != "" {
-				pcsfIpStr = pcscfInfo.IPv4Addr
-			} else {
-				smContext.SubGsmLog.Warn("PCSCFInfo.IPv4Addr is empty in global SMF context, using config fallback")
-			}
-			smContext.SubGsmLog.Infof("PCSCF Ip: %v", pcsfIpStr)
-			pcscfIP := net.ParseIP(pcsfIpStr).To4()
+			pcscfIP := smContext.pcscfIPv4()
+			smContext.SubGsmLog.Infof("PCSCF Ip: %v", pcscfIP)
 			if pcscfIP == nil {
 				smContext.SubGsmLog.Warnln("Invalid P-CSCF IPv4 address")
 			} else {

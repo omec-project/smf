@@ -21,8 +21,11 @@ type SnssaiSmfInfo struct {
 // SnssaiSmfDnnInfo records the SMF per S-NSSAI DNN information
 type SnssaiSmfDnnInfo struct {
 	UeIPAllocator *IPAllocator
-	DNS           DNS
-	MTU           uint16
+	// PCSCFIPv4 is the DNN's P-CSCF IPv4 address from the network configuration. When it is
+	// nil the SMF-wide P-CSCF address is used instead.
+	PCSCFIPv4 net.IP
+	DNS       DNS
+	MTU       uint16
 }
 
 type DNS struct {
