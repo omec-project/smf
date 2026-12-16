@@ -4,6 +4,8 @@
 package qos
 
 import (
+	"maps"
+
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/logger"
 )
@@ -109,6 +111,36 @@ func (u *PolicyUpdate) RemoveFlows(refused map[uint8]bool) *PolicyUpdate {
 		SmPolicyDecision: u.SmPolicyDecision,
 		Corrective:       true,
 	}
+}
+
+// WithdrawRefused is RemoveFlows for a modification the radio refused as a whole: the PCC rules it
+// added go too when they are on flows the session already had, since the radio took nothing of it.
+func (u *PolicyUpdate) WithdrawRefused(flows map[uint8]bool) *PolicyUpdate {
+	corrective := u.RemoveFlows(flows)
+	if u == nil || len(u.PccRuleUpdate.GetAddPccRuleUpdate()) == 0 {
+		return corrective
+	}
+
+	if corrective == nil {
+		corrective = &PolicyUpdate{
+			QosFlowUpdate: &QosFlowsUpdate{
+				add: map[string]*models.QosData{},
+				mod: map[string]*models.QosData{},
+				del: map[string]*models.QosData{},
+			},
+			PccRuleUpdate: &PccRulesUpdate{
+				add: map[string]*models.PccRule{},
+				mod: map[string]*models.PccRule{},
+				del: map[string]*models.PccRule{},
+			},
+			SmPolicyDecision: u.SmPolicyDecision,
+			Corrective:       true,
+		}
+	}
+	maps.Copy(corrective.PccRuleUpdate.del, u.PccRuleUpdate.add)
+	clear(u.PccRuleUpdate.add)
+
+	return corrective
 }
 
 // RefusedFlowSet turns the radio access network's refused QoS flow identifiers into the form

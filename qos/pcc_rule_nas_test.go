@@ -39,7 +39,7 @@ func TestAPccRuleWithAFlowStillBuildsItsQosRule(t *testing.T) {
 	flowInfo := models.NewFlowInformation()
 	flowInfo.SetPackFiltId("1")
 	flowInfo.SetFlowDescription("permit out ip from any to assigned")
-	flowRule := models.NewPccRule("flow-rule")
+	flowRule := models.NewPccRule("2")
 	flowRule.SetRefQosData([]string{"QosData1"})
 	flowRule.SetFlowInfos([]models.FlowInformation{*flowInfo})
 
@@ -50,5 +50,33 @@ func TestAPccRuleWithAFlowStillBuildsItsQosRule(t *testing.T) {
 
 	if len(rule.PacketFilterList) != 1 {
 		t.Errorf("rule carries %d packet filters, want the one flow it names", len(rule.PacketFilterList))
+	}
+}
+
+// PCC rule and QoS data identifiers go to the UE as a QoS rule identifier and a QFI. One that is out
+// of range names no rule or flow of its own: narrowed, it named another one's.
+func TestAPccRuleWithAnUnusableIdentifierBuildsNoQosRule(t *testing.T) {
+	flowInfo := models.NewFlowInformation()
+	flowInfo.SetPackFiltId("1")
+	flowInfo.SetFlowDescription("permit out ip from any to assigned")
+
+	for _, tc := range []struct{ ruleID, qosID string }{
+		{"257", "2"}, {"0", "2"}, {"voice", "2"}, {"2", "257"}, {"2", "64"}, {"2", "voice"},
+	} {
+		pccRule := models.NewPccRule(tc.ruleID)
+		pccRule.SetFlowInfos([]models.FlowInformation{*flowInfo})
+		qosData := models.NewQosData(tc.qosID)
+
+		if rule := BuildAddQoSRuleFromPccRule(pccRule, qosData, OperationCodeCreateNewQoSRule); rule != nil {
+			t.Errorf("PCC rule %q on QoS data %q was created as QoS rule %d on QFI %d", tc.ruleID, tc.qosID, rule.Identifier, rule.QFI)
+		}
+		if rule := BuildModifyQosRuleFromPccRule(pccRule, qosData,
+			OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters); rule != nil {
+			t.Errorf("PCC rule %q on QoS data %q was modified as QoS rule %d on QFI %d", tc.ruleID, tc.qosID, rule.Identifier, rule.QFI)
+		}
+	}
+
+	if rule := BuildDeleteQosRuleFromPccRule("257"); rule != nil {
+		t.Errorf("deleting PCC rule 257 deletes QoS rule %d", rule.Identifier)
 	}
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/omec-project/ngap/v2/aper"
 	"github.com/omec-project/ngap/v2/ngapType"
 	"github.com/omec-project/openapi/v2/models"
-	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/util"
 )
@@ -281,8 +280,15 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 				return nil, fmt.Errorf("QoS flow %q: invalid GBR QoS parameters: %w", qosFlow.GetQosId(), err)
 			}
 
+			// Parsed at full width: narrowed to uint8, a QoS id of 257 set up flow 1, and one that is
+			// not a number flow 0, which TS 23.501 table 5.7.1.1 does not assign.
+			qfi, err := qos.ParseQosFlowId(qosFlow.GetQosId())
+			if err != nil {
+				return nil, fmt.Errorf("QoS flow to set up: %w", err)
+			}
+
 			qosFlowItem := ngapType.QosFlowSetupRequestItem{
-				QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qos.GetQosFlowIdFromQosId(qosFlow.GetQosId()))},
+				QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qfi)},
 				QosFlowLevelQosParameters: ngapType.QosFlowLevelQosParameters{
 					QosCharacteristics: ngapType.QosCharacteristics{
 						Present: ngapType.QosCharacteristicsPresentNonDynamic5QI,
@@ -384,107 +390,13 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 
 	resourceModifyRequestTransfer := ngapType.PDUSessionResourceModifyRequestTransfer{}
 
+	// There is no "release only" reading of a decision here, as there is none in BuildPfcpParam. A
+	// PCC rule the PCF deletes arrives as a NULL map entry (TS 29.512 clause 4.2.6.2.1), and taking
+	// any such entry, or an empty map, as "release only" released the session's default QoS flow and
+	// left out every flow the same decision added or modified. The flows a decision withdraws are
+	// named for release below (releasedQosFlowItems), beside whatever it adds or modifies.
 	// ----------------------------------------------------
-	// Step 1: Check if only QosFlowToReleaseList should be sent
-	// ----------------------------------------------------
-	shouldSendReleaseOnly := false
-	if len(ctx.SmPolicyUpdates) > 0 && ctx.SmPolicyUpdates[0].SmPolicyDecision.HasPccRules() {
-		// If PccRules map is empty → release only
-		if len(ctx.SmPolicyUpdates[0].SmPolicyDecision.GetPccRules()) == 0 {
-			shouldSendReleaseOnly = true
-			logger.PduSessLog.Warnln("PccRules map is empty, setting shouldSendReleaseOnly = true")
-		} else {
-			// If any PCC rule is invalid (nil or empty ID) → release only
-			for ruleId, rule := range ctx.SmPolicyUpdates[0].SmPolicyDecision.GetPccRules() {
-				if ruleId == "" || rule.GetPccRuleId() == "" {
-					shouldSendReleaseOnly = true
-					logger.PduSessLog.Warnf("Invalid PCC Rule found (ruleId='%s'), setting shouldSendReleaseOnly = true", ruleId)
-					break
-				}
-			}
-		}
-	}
-
-	// ----------------------------------------------------
-	// Step 2: Handle Release-Only Case
-	// ----------------------------------------------------
-	if shouldSendReleaseOnly {
-		ctx.SubPduSessLog.Info("PCC rule ID is nil, sending only QosFlowToReleaseList")
-
-		// Determine QFI to release from the existing SM context QoS data (QosId carries the QFI).
-		//
-		// Parsed at full width: GetQosFlowIdFromQosId narrows to uint8 before anything can
-		// range-check the result, so a default flow whose id is 257 asked the radio to release
-		// flow 1 -- some other session's flow, on this session.
-		var qfi int32
-		for _, qd := range ctx.SmPolicyData.SmCtxtQosData.QosData {
-			if qd != nil && qd.GetDefQosFlowIndication() {
-				defaultID, err := qos.ParseQosFlowId(qd.GetQosId())
-				if err != nil {
-					ctx.SubPduSessLog.Errorf("default QoS data %q carries no usable flow identifier: %v", qd.GetQosId(), err)
-
-					break
-				}
-
-				qfi = int32(defaultID)
-
-				break
-			}
-		}
-		if qfi == 0 {
-			ctx.SubPduSessLog.Error("could not determine default QFI to release from SM context")
-			return nil, fmt.Errorf("default QFI not found")
-		}
-
-		// Build QoS Flow Release List.
-		//
-		// The flows the decision withdraws go in it as well. This branch is taken for a decision
-		// whose PCC rules are empty or unusable, which says nothing about its QoS data: a decision
-		// that also deletes a dedicated flow had that deletion dropped here, and its bearer stayed
-		// up at the radio with nothing behind it -- the fault this list was added to fix, reached
-		// through the one path that returns before reaching it.
-		qosFlowToReleaseList := ngapType.QosFlowListWithCause{}
-		qosFlowToReleaseList.List = append(qosFlowToReleaseList.List, ngapType.QosFlowWithCauseItem{
-			QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qfi)},
-			Cause: ngapType.Cause{
-				Present: ngapType.CausePresentNas,
-				Nas:     &ngapType.CauseNas{Value: ngapType.CauseNasPresentNormalRelease},
-			},
-		})
-
-		for _, released := range releasedQosFlowItems(ctx) {
-			if released.QosFlowIdentifier.Value == int64(qfi) {
-				continue
-			}
-
-			qosFlowToReleaseList.List = append(qosFlowToReleaseList.List, released)
-		}
-
-		// Add IE to NGAP transfer message
-		ie := ngapType.PDUSessionResourceModifyRequestTransferIEs{
-			Id:          ngapType.ProtocolIEID{Value: ngapType.ProtocolIEIDQosFlowToReleaseList},
-			Criticality: ngapType.Criticality{Value: ngapType.CriticalityPresentReject},
-			Value: ngapType.PDUSessionResourceModifyRequestTransferIEsValue{
-				Present:              ngapType.PDUSessionResourceModifyRequestTransferIEsPresentQosFlowToReleaseList,
-				QosFlowToReleaseList: &qosFlowToReleaseList,
-			},
-		}
-		resourceModifyRequestTransfer.ProtocolIEs.List = append(resourceModifyRequestTransfer.ProtocolIEs.List, ie)
-		ctx.SubPduSessLog.Infof("Appended QosFlowToReleaseList with %d entries", len(qosFlowToReleaseList.List))
-
-		// Encode the NGAP message and return
-		ctx.SubPduSessLog.Info("Encoding PDUSessionResourceModifyRequestTransfer structure (QosFlowToReleaseList only)")
-		if buf, err := aper.MarshalWithParams(resourceModifyRequestTransfer, "valueExt"); err != nil {
-			ctx.SubPduSessLog.Errorf("Failed to encode PDUSessionResourceModifyRequestTransfer: %v", err)
-			return nil, fmt.Errorf("encode resourceModifyRequestTransfer failed: %w", err)
-		} else {
-			ctx.SubPduSessLog.Infof("Successfully built and encoded PDUSessionResourceModifyRequestTransfer (QosFlowToReleaseList only)")
-			return buf, nil
-		}
-	}
-
-	// ----------------------------------------------------
-	// Step 3: Normal QoS Add/Modify Case
+	// Step 1: Read the session-level parameters
 	// ----------------------------------------------------
 
 	// Get selected session rule
@@ -542,7 +454,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 
 	// ----------------------------------------------------
-	// Step 4: Check QoS Policy Decision overrides
+	// Step 2: Check QoS Policy Decision overrides
 	// ----------------------------------------------------
 	if len(ctx.SmPolicyUpdates) > 0 {
 		policyDecision := ctx.SmPolicyUpdates[0].SmPolicyDecision
@@ -599,7 +511,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	arpPreemptVul := ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
 
 	// ----------------------------------------------------
-	// Step 5: Handle policy updates (QoS flow add/modify)
+	// Step 3: Handle policy updates (QoS flow add/modify)
 	// ----------------------------------------------------
 	if len(ctx.SmPolicyUpdates) > 0 {
 		policyUpdate := ctx.SmPolicyUpdates[0]
@@ -814,8 +726,8 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	// nothing here builds one yet, and the exclusion belongs with the change that does rather than
 	// as an unreachable branch written in advance of it.
 	//
-	// The default-flow case is untouched. It is handled by the release-only path above, which this
-	// does not reach.
+	// The default flow is named only when the decision itself deletes its QoS data: one left without
+	// a PCC rule is not orphaned (qos.PolicyUpdate.OrphanedFlows).
 	if released := releasedQosFlowItems(ctx); len(released) > 0 {
 		ctx.SubPduSessLog.Infof("asking the radio to release %d QoS flow(s)", len(released))
 		resourceModifyRequestTransfer.ProtocolIEs.List = append(resourceModifyRequestTransfer.ProtocolIEs.List,
@@ -823,7 +735,7 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 
 	// ----------------------------------------------------
-	// Step 6: Encode NGAP message
+	// Step 4: Encode NGAP message
 	// ----------------------------------------------------
 	ctx.SubPduSessLog.Info("Encoding PDUSessionResourceModifyRequestTransfer structure")
 	if buf, err := aper.MarshalWithParams(resourceModifyRequestTransfer, "valueExt"); err != nil {
@@ -968,8 +880,8 @@ func buildQosFlowAddOrModifyIE(flows []ngapType.QosFlowAddOrModifyRequestItem) n
 
 // releasedQosFlowItems names the QoS flows the pending update withdraws, for the radio to release.
 //
-// The cause is a NAS normal release, matching the release-only path above: the flow is going away
-// because the policy no longer has it, not because anything failed.
+// The cause is a NAS normal release: the flow is going away because the policy no longer has it,
+// not because anything failed.
 func releasedQosFlowItems(ctx *SMContext) []ngapType.QosFlowWithCauseItem {
 	if len(ctx.SmPolicyUpdates) == 0 {
 		return nil
@@ -999,14 +911,11 @@ func releasedQosFlowItems(ctx *SMContext) []ngapType.QosFlowWithCauseItem {
 	}
 
 	if update.QosFlowUpdate == nil {
-		// The NAS descriptions fall back to the PCC rule deletions when a decision carries no
-		// QoS-flow update at all, taking each rule id for the flow it names. This side falls back
-		// with them: told to drop the flow and not told to release the bearer, the UE and the
-		// radio disagree exactly as they did before this list existed. Whether a PCC rule id is a
-		// flow identifier in the first place is a question that predates both halves; what
-		// matters here is that they answer it the same way.
-		for pccRuleID := range update.PccRuleUpdate.GetDelPccRuleUpdate() {
-			release(pccRuleID, pccRuleID)
+		// A decision that deletes PCC rules and carries no QoS data leaves flows without a rule. The
+		// NAS descriptions name the same ones: told to drop the flow and not told to release the
+		// bearer, the UE and the radio would disagree.
+		for name, flow := range update.OrphanedFlows {
+			release(name, flow.GetQosId())
 		}
 
 		sort.Slice(items, func(i, j int) bool {
@@ -1071,6 +980,10 @@ func policyUpdateDeletesFlows(ctx *SMContext) bool {
 	update := ctx.SmPolicyUpdates[0]
 	if update == nil {
 		return false
+	}
+	// A correction only withdraws, if only PCC rules on a flow that stays.
+	if update.Corrective {
+		return true
 	}
 
 	if update.QosFlowUpdate == nil {

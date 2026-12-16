@@ -17,6 +17,11 @@ type PolicyUpdate struct {
 	TCUpdate       *TrafficControlUpdate
 	CondDataUpdate *CondDataUpdate
 
+	// OrphanedFlows are the QoS flows left without a PCC rule by a decision that deletes rules and says
+	// nothing of QoS data. The UE and the radio are told to drop them. The QoS data itself stays on the
+	// record, as the PCF has not deleted it.
+	OrphanedFlows map[string]*models.QosData
+
 	// relevant SM Policy Decision from PCF
 	SmPolicyDecision *models.SmPolicyDecision
 
@@ -51,6 +56,21 @@ type SmCtxtPccRulesInfo struct {
 
 type SmCtxtQosData struct {
 	QosData map[string]*models.QosData
+
+	// Unconfirmed names the QoS data whose last change the radio refused or never answered. What is
+	// on the record for it is not known to be what the radio enforces, so a decision that repeats it
+	// is a change to make and not one already in force.
+	Unconfirmed map[string]bool
+}
+
+// MarkUnconfirmed records that the radio is not known to enforce the named QoS data.
+func (obj *SmCtxtQosData) MarkUnconfirmed(names ...string) {
+	if obj.Unconfirmed == nil {
+		obj.Unconfirmed = make(map[string]bool)
+	}
+	for _, name := range names {
+		obj.Unconfirmed[name] = true
+	}
 }
 
 type SmCtxtTrafficControlData struct {
@@ -125,9 +145,13 @@ func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *mode
 
 	// Qos Flows update
 	update.QosFlowUpdate = GetQosFlowDescUpdate(smPolicyDecision.GetQosDecs(), smCtxtPolData.SmCtxtQosData.QosData)
+	update.QosFlowUpdate.redriveUnconfirmed(smPolicyDecision.GetQosDecs(), smCtxtPolData.SmCtxtQosData.Unconfirmed)
 
 	// Pcc Rules update
 	update.PccRuleUpdate = GetPccRulesUpdate(smPolicyDecision.GetPccRules(), smCtxtPolData.SmCtxtPccRules.PccRules)
+	if update.QosFlowUpdate == nil {
+		update.OrphanedFlows = orphanedFlows(smCtxtPolData, update.PccRuleUpdate)
+	}
 
 	// Session Rules update
 	update.SessRuleUpdate = GetSessionRulesUpdate(smPolicyDecision.GetSessRules(),

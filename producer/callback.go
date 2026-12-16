@@ -974,6 +974,8 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		if err := smContext.CommitSmPolicyDecisionLocked(true); err != nil {
 			smContext.SubPduSessLog.Errorf("recording the unchanged policy decision failed: %v", err)
 		}
+		// The resources of the rules it asks about are the ones the session already has.
+		reportAnsweredLocked(smContext, update, radioAnswer{committed: true})
 		startDeferredModificationLocked(smContext)
 		smContext.SMLock.Unlock()
 
@@ -998,7 +1000,8 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	// user plane has accepted it, so a rule left without its PDR or flow QER, or a PDR left on its
 	// old rates, would be enforced differently from what the UE and the policy record say -- a rate
 	// decrease not enforced at all. The revert refuses a partial build for the same reason.
-	if err := errors.Join(pfcpParam.unbuilt...); err != nil {
+	// Nor when the UE cannot be given one of its rules for want of a usable identifier.
+	if err := errors.Join(append(pfcpParam.unbuilt, qos.CheckRuleIDs(update))...); err != nil {
 		smContext.SubPduSessLog.Errorf("the modification could not be built, and is not sent: %v", err)
 		undoRequalified(pfcpParam)
 		discardBuiltRules(smContext)
@@ -1007,6 +1010,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		if discardErr := smContext.CommitSmPolicyDecisionLocked(false); discardErr != nil {
 			smContext.SubPduSessLog.Errorf("discarding the unbuilt modification failed: %v", discardErr)
 		}
+		reportAbandonedLocked(smContext, update, models.FAILURECODE_NF_MAL)
 		smContext.ResetPendingUPF(nil)
 		startDeferredModificationLocked(smContext)
 		smContext.SMLock.Unlock()
@@ -1035,6 +1039,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		if discardErr := smContext.CommitSmPolicyDecisionLocked(false); discardErr != nil {
 			smContext.SubPduSessLog.Errorf("discarding the unprogrammed modification failed: %v", discardErr)
 		}
+		reportAbandonedLocked(smContext, update, models.FAILURECODE_NF_MAL)
 		// Back to active, and the pending user-plane entry cleared with it: an entry left behind
 		// is waited on by the next modification, which would then wait for an answer to this one.
 		abandonPendingModify(smContext, smfContext.SmStateActive)
@@ -1080,6 +1085,12 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	// and its timer now, so this one leaves both alone.
 	if smContext.NwModificationGen != gen {
 		smContext.SubPduSessLog.Infoln("the UE acknowledged the modification before the transfer returned, and the next one has started; leaving the session to it")
+		return nil
+	}
+
+	// Its answer may also have been that the UE has no such session, which released it.
+	if smContext.SMContextState == smfContext.SmStateRelease {
+		smContext.SubPduSessLog.Infoln("the session was released before the transfer returned; leaving it so")
 		return nil
 	}
 
@@ -1343,6 +1354,7 @@ func lockAfterRevert(smContext *smfContext.SMContext) {
 func abandonForRevertLocked(smContext *smfContext.SMContext) *qos.PolicyUpdate {
 	abandoned := pendingUpdateLocked(smContext)
 	abandonModificationLocked(smContext)
+	reportAbandonedLocked(smContext, abandoned, models.FAILURECODE_RES_ALLO_FAIL)
 	if abandoned != nil && smContext.RevertInFlight == nil {
 		smContext.RevertInFlight = make(chan struct{})
 		smContext.RevertOwed.Store(true)
@@ -1591,6 +1603,14 @@ func runDeferredModification(smContext *smfContext.SMContext) {
 		(smContext.SMContextState != smfContext.SmStateActive && smContext.SMContextState != smfContext.SmStatePfcpModify) {
 		smContext.SubPduSessLog.Warnf("dropping %d held policy decisions: the session is %s and will not be modified",
 			len(smContext.DeferredPolicyDecisions), smContext.SMContextState.String())
+		// The PCF was answered when they were held, so it learns only from a report that a session
+		// that goes on does so without them. One being released takes its rules with it.
+		if smContext.RevertFailed && smContext.Tunnel != nil &&
+			(smContext.SMContextState == smfContext.SmStateActive || smContext.SMContextState == smfContext.SmStatePfcpModify) {
+			for _, decision := range smContext.DeferredPolicyDecisions {
+				reportAbandonedLocked(smContext, qos.BuildSmPolicyUpdate(&smContext.SmPolicyData, decision), models.FAILURECODE_NF_MAL)
+			}
+		}
 		smContext.DeferredPolicyDecisions = nil
 		smContext.SMLock.Unlock()
 
@@ -1656,6 +1676,7 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 
 		smContext.SubPduSessLog.Warnf("the radio did not answer the modification within %s of the UE's completion; no longer waiting for it", interval)
 		smContext.RanAnswerPending = false
+		reportUnansweredLocked(smContext, smContext.CommittedBeforeRanAnswer)
 		smContext.CommittedBeforeRanAnswer = nil
 		startDeferredModificationLocked(smContext)
 	})

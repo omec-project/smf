@@ -7,6 +7,9 @@ package qos
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -31,9 +34,10 @@ const (
 )
 
 const (
-	// DQR is the "Delete QoS Rule" flag (TS 24.501). It must be set when encoding
-	// OperationCodeDeleteExistingQoSRule.
-	DefaultDQR uint8 = 1
+	// DefaultDQR is the default QoS rule indication of a rule that is not the session's default one
+	// (TS 24.501 table 9.11.4.13.1). A rule being deleted never is: the UE answers the deletion of
+	// the default QoS rule by releasing the PDU session (TS 24.501 clause 6.3.2.4, item a) 4)).
+	DefaultDQR uint8 = 0
 
 	// QFI is not included for delete (see MarshalBinary), keep as zero for clarity.
 	DefaultQFI uint8 = 0
@@ -149,7 +153,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 			refQosData := GetQoSDataFromPolicyDecision(smPolicyDecision, pccRuleVal.RefQosData[0])
 			qosRule := BuildAddQoSRuleFromPccRule(pccRuleVal, refQosData, OperationCodeCreateNewQoSRule)
 			if qosRule == nil {
-				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: no QoS data, or no flows to build packet filters from", pccRuleName)
+				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
 				continue
 			}
 			qosRules = append(qosRules, *qosRule)
@@ -166,7 +170,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 			refQosData := GetQoSDataFromPolicyDecision(smPolicyDecision, pccRuleVal.RefQosData[0])
 			qosRule := BuildModifyQosRuleFromPccRule(pccRuleVal, refQosData, OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters)
 			if qosRule == nil {
-				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: no QoS data, or no flows to build packet filters from", pccRuleName)
+				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
 				continue
 			}
 			qosRules = append(qosRules, *qosRule)
@@ -214,7 +218,7 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 			// Build a new QoS rule from the PCC rule and reference QoS data
 			qosRule := BuildAddQoSRuleFromPccRule(pccRuleVal, refQosData, OperationCodeCreateNewQoSRule)
 			if qosRule == nil {
-				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: no QoS data, or no flows to build packet filters from", pccRuleName)
+				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
 				continue
 			}
 			// Append the constructed rule to the list
@@ -239,7 +243,7 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 			// Build a QoS rule for modification (OperationCode can be same as create depending on implementation)
 			qosRule := BuildModifyQosRuleFromPccRule(pccRuleVal, refQosData, OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters)
 			if qosRule == nil {
-				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: no QoS data, or no flows to build packet filters from", pccRuleName)
+				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
 				continue
 			}
 
@@ -283,6 +287,52 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 	return qosRules
 }
 
+// CheckRuleIDs reports the PCC rules the update adds or changes whose identifier cannot be a QoS
+// rule identifier. Such a rule cannot be described to the UE, so it must not be given to the user
+// plane and the radio as though the UE had it. A rule that names no QoS data gets no QoS rule, and
+// its identifier is not used.
+func CheckRuleIDs(update *PolicyUpdate) error {
+	if update == nil {
+		return nil
+	}
+
+	var errs []error
+	for _, rules := range []map[string]*models.PccRule{
+		update.PccRuleUpdate.GetAddPccRuleUpdate(), update.PccRuleUpdate.GetModPccRuleUpdate(),
+	} {
+		for _, rule := range rules {
+			if len(rule.GetRefQosData()) == 0 {
+				continue
+			}
+			if _, err := ParseQosRuleId(rule.GetPccRuleId()); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// qosRuleIdentity is the QoS rule identifier and the QFI a PCC rule's QoS rule carries, and whether it
+// has both. The identifiers are read at full width: narrowed to uint8, rule 257 replaced the UE's
+// rule 1, and one that is not a number became rule 0, which TS 24.501 subclause 9.11.4.13 does not
+// allow the network to set.
+func qosRuleIdentity(pccRule *models.PccRule, qosData *models.QosData) (ruleID, qfi uint8, ok bool) {
+	ruleID, err := ParseQosRuleId(pccRule.GetPccRuleId())
+	if err != nil {
+		logger.QosLog.Errorf("not telling the UE about PCC rule %q: %v", pccRule.GetPccRuleId(), err)
+		return 0, 0, false
+	}
+
+	qfi, err = ParseQosFlowId(qosData.GetQosId())
+	if err != nil {
+		logger.QosLog.Errorf("not telling the UE about PCC rule %q: %v", pccRule.GetPccRuleId(), err)
+		return 0, 0, false
+	}
+
+	return ruleID, qfi, true
+}
+
 func BuildAddQoSRuleFromPccRule(pccRule *models.PccRule, qosData *models.QosData, pccRuleOpCode uint8) *QosRule {
 	if pccRule == nil || qosData == nil {
 		return nil
@@ -296,12 +346,17 @@ func BuildAddQoSRuleFromPccRule(pccRule *models.PccRule, qosData *models.QosData
 		return nil
 	}
 
+	qosRuleID, qfi, ok := qosRuleIdentity(pccRule, qosData)
+	if !ok {
+		return nil
+	}
+
 	qRule := QosRule{
-		Identifier:    GetQosRuleIdFromPccRuleId(pccRule.GetPccRuleId()),
+		Identifier:    qosRuleID,
 		DQR:           btou(qosData.GetDefQosFlowIndication()),
 		OperationCode: pccRuleOpCode,
 		Precedence:    uint8(pccRule.GetPrecedence()),
-		QFI:           GetQosFlowIdFromQosId(qosData.GetQosId()),
+		QFI:           qfi,
 	}
 
 	qRule.BuildPacketFilterListFromPccRule(pccRule)
@@ -324,12 +379,17 @@ func BuildModifyQosRuleFromPccRule(pccRule *models.PccRule, qosData *models.QosD
 		return nil
 	}
 
+	qosRuleID, qfi, ok := qosRuleIdentity(pccRule, qosData)
+	if !ok {
+		return nil
+	}
+
 	qRule := QosRule{
-		Identifier:    GetQosRuleIdFromPccRuleId(pccRule.GetPccRuleId()),
+		Identifier:    qosRuleID,
 		DQR:           0,
 		OperationCode: pccRuleOpCode,
 		Precedence:    uint8(pccRule.GetPrecedence()),
-		QFI:           GetQosFlowIdFromQosId(qosData.GetQosId()),
+		QFI:           qfi,
 	}
 
 	// Only build packet filter list if the operation involves packet filter changes
@@ -354,9 +414,9 @@ func BuildDeleteQosRuleFromPccRule(pccRuleId string) *QosRule {
 		return nil
 	}
 
-	qosRuleID := GetQosRuleIdFromPccRuleId(pccRuleId)
-	if qosRuleID == 0 {
-		logger.QosLog.Warnf("BuildDeleteQosRuleFromPccRule: invalid PCC rule ID %q (cannot derive QoS Rule Identifier), skipping", pccRuleId)
+	qosRuleID, err := ParseQosRuleId(pccRuleId)
+	if err != nil {
+		logger.QosLog.Warnf("BuildDeleteQosRuleFromPccRule: invalid PCC rule ID (cannot derive QoS Rule Identifier), skipping: %v", err)
 		return nil
 	}
 	qRule := QosRule{
@@ -376,13 +436,18 @@ func btou(b bool) uint8 {
 	return 0
 }
 
-func GetQosRuleIdFromPccRuleId(pccRuleId string) uint8 {
-	if id, err := strconv.Atoi(pccRuleId); err != nil {
-		// TODO: Error Log
-		return 0
-	} else {
-		return uint8(id)
+// ParseQosRuleId reads a PCC rule identifier as the QoS rule identifier this SMF gives its rule,
+// which is 1 to 255 (TS 24.501 subclause 9.11.4.13).
+func ParseQosRuleId(pccRuleId string) (uint8, error) {
+	id, err := strconv.Atoi(pccRuleId)
+	if err != nil {
+		return 0, fmt.Errorf("PCC rule id %q is not a number: %w", pccRuleId, err)
 	}
+	if id < 1 || id > math.MaxUint8 {
+		return 0, fmt.Errorf("%d is not an assignable QoS rule identifier", id)
+	}
+
+	return uint8(id), nil
 }
 
 func (q *QosRule) BuildPacketFilterListFromPccRule(pccRule *models.PccRule) {

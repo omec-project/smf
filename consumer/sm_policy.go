@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -175,8 +176,6 @@ func SendSMPolicyAssociationUpdateUeIpChange(smContext *smf_context.SMContext, n
 		smPolicyUpdateData.SetRelIpv4Address(released)
 	}
 
-	smPolicyID := fmt.Sprintf("%s-%d", smContext.Supi, smContext.PDUSessionID)
-
 	// Bounded, unlike the create and delete calls in this file, because this one
 	// runs on the establishment path while the PFCP handler holds SMLock and
 	// before the establishment response is signalled. A PCF that accepts the
@@ -185,12 +184,29 @@ func SendSMPolicyAssociationUpdateUeIpChange(smContext *smf_context.SMContext, n
 	// take the session's release path down with it. The report is worth a short
 	// wait and not an unbounded one: losing it costs the PCF an application-function
 	// binding, where blocking costs the session.
-	ctx, cancel := context.WithTimeout(context.Background(), ueIpChangeReportTimeout)
+	_, statusCode, err := updateSMPolicyAssociation(smContext, smPolicyUpdateData, ueIpChangeReportTimeout)
+	if err != nil {
+		return statusCode, err
+	}
+
+	// Only after the PCF has accepted it. Recording the address before the call would make a failed
+	// report look like a delivered one, and the next establishment response would send nothing.
+	smContext.PolicyReportedIpv4 = newIpv4
+
+	return statusCode, nil
+}
+
+// updateSMPolicyAssociation sends one SMF-initiated update of the session's SM policy association
+// (TS 29.512 clause 4.2.4.2), waiting at most timeout for the PCF's answer, and returns the decision in it.
+func updateSMPolicyAssociation(smContext *smf_context.SMContext, data models.SmPolicyUpdateContextData, timeout time.Duration) (*models.SmPolicyDecision, int, error) {
+	smPolicyID := fmt.Sprintf("%s-%d", smContext.Supi, smContext.PDUSessionID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	apiUpdateSMPolicyRequest := smContext.SMPolicyClient.IndividualSMPolicyDocumentAPI.UpdateSMPolicy(ctx, smPolicyID)
-	apiUpdateSMPolicyRequest = apiUpdateSMPolicyRequest.SmPolicyUpdateContextData(smPolicyUpdateData)
-	_, httpRsp, err := smContext.SMPolicyClient.IndividualSMPolicyDocumentAPI.UpdateSMPolicyExecute(apiUpdateSMPolicyRequest)
+	apiUpdateSMPolicyRequest = apiUpdateSMPolicyRequest.SmPolicyUpdateContextData(data)
+	decision, httpRsp, err := smContext.SMPolicyClient.IndividualSMPolicyDocumentAPI.UpdateSMPolicyExecute(apiUpdateSMPolicyRequest)
 	if httpRsp != nil {
 		defer func() {
 			if rspCloseErr := httpRsp.Body.Close(); rspCloseErr != nil {
@@ -203,14 +219,52 @@ func SendSMPolicyAssociationUpdateUeIpChange(smContext *smf_context.SMContext, n
 		if httpRsp != nil {
 			statusCode = httpRsp.StatusCode
 		}
-		return statusCode, fmt.Errorf("sm policy association update failed: %s", err.Error())
+		return nil, statusCode, fmt.Errorf("sm policy association update failed: %s", err.Error())
 	}
 
-	// Only after the PCF has accepted it. Recording the address before the call would make a failed
-	// report look like a delivered one, and the next establishment response would send nothing.
-	smContext.PolicyReportedIpv4 = newIpv4
+	return decision, httpRsp.StatusCode, nil
+}
 
-	return httpRsp.StatusCode, nil
+// ruleReportTimeout bounds one report of PCC rule outcomes.
+const ruleReportTimeout = 5 * time.Second
+
+// SendSMPolicyAssociationUpdateRuleReports reports to the PCF what became of PCC rules it installed
+// or modified (TS 29.512 clauses 4.2.4.14 and 4.2.4.15). A report of rules that are active without a
+// failure code is the successful resource allocation the PCF asked to be told of, and carries its
+// policy control request trigger.
+//
+// The decision the PCF answers with is not applied, which is a limitation: TS 29.512 clause 4.2.4.2
+// has it carry the policies the PCF updated. A PCF may answer with all the policy it holds, a change
+// the radio has just refused included, and applying that would ask the radio again, be refused, and
+// report again without end. A PCC rule the answer removes is logged, as the session keeps it until the
+// PCF removes it in a notification.
+func SendSMPolicyAssociationUpdateRuleReports(smContext *smf_context.SMContext, reports []models.RuleReport) (int, error) {
+	if smContext.SMPolicyClient == nil {
+		return http.StatusInternalServerError, fmt.Errorf("smContext not selected PCF")
+	}
+
+	var smPolicyUpdateData models.SmPolicyUpdateContextData
+	if slices.ContainsFunc(reports, func(report models.RuleReport) bool {
+		return report.GetRuleStatus() == models.RULESTATUS_ACTIVE && !report.HasFailureCode()
+	}) {
+		smPolicyUpdateData.SetRepPolicyCtrlReqTriggers([]models.PolicyControlRequestTrigger{
+			models.POLICYCONTROLREQUESTTRIGGER_SUCC_RES_ALLO,
+		})
+	}
+	smPolicyUpdateData.SetRuleReports(reports)
+
+	decision, statusCode, err := updateSMPolicyAssociation(smContext, smPolicyUpdateData, ruleReportTimeout)
+	if err != nil {
+		return statusCode, err
+	}
+
+	for ruleID, rule := range decision.GetPccRules() {
+		if rule.GetPccRuleId() == "" {
+			smContext.SubConsumerLog.Warnf("the PCF removed PCC rule %q in its answer to a rule report; the removal is not applied", ruleID)
+		}
+	}
+
+	return statusCode, nil
 }
 
 func SendSMPolicyAssociationDelete(smContext *smf_context.SMContext, smDelReq *models.ReleaseSmContextRequest) (int, error) {

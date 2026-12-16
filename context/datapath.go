@@ -539,6 +539,32 @@ func (dataPath *DataPath) ActivateUlDlTunnel(smContext *SMContext) error {
 	return nil
 }
 
+// gateStatusOf is the gates a PCC rule's traffic control data describes: its flow status says whether
+// the uplink gate, the downlink gate or both are open (TS 29.512 clause 4.2.6.2.2, with the values of
+// TS 29.514 clause 5.6.3.12). A flow on hold in one direction has only the other open. With no
+// traffic control data, or no status in it, both gates are open: the attribute's default is ENABLED
+// (TS 29.512 clause 5.6.2.10).
+//
+// REMOVED asks for the flow to be removed, which is not a gate. It closes both: the flow it describes
+// is not authorized.
+func gateStatusOf(tc *models.TrafficControlData) *GateStatus {
+	gates := &GateStatus{ULGate: GateOpen, DLGate: GateOpen}
+	if tc == nil {
+		return gates
+	}
+
+	switch tc.GetFlowStatus() {
+	case models.FLOWSTATUS_ENABLED_UPLINK:
+		gates.DLGate = GateClose
+	case models.FLOWSTATUS_ENABLED_DOWNLINK:
+		gates.ULGate = GateClose
+	case models.FLOWSTATUS_DISABLED, models.FLOWSTATUS_REMOVED:
+		gates.ULGate, gates.DLGate = GateClose, GateClose
+	}
+
+	return gates
+}
+
 func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData string, tcData string) (*QER, error) {
 	// A rule's QER is built from the update that carries the rule, so there is nothing to build
 	// from when none is pending. Reported rather than returned as an empty success: the caller
@@ -556,11 +582,14 @@ func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData strin
 		return nil, fmt.Errorf("missing QoS data reference %q", qosData)
 	}
 
-	// Get Flow Status
-	gateStatus := GateOpen
-	if tc != nil && tc.GetFlowStatus() == models.FLOWSTATUS_DISABLED {
-		gateStatus = GateClose
+	// Parsed at full width, as the radio's and the UE's descriptions of the flow are: an identifier
+	// that only narrows into one would mark the rule's packets with another flow's QFI.
+	qfi, err := qos.ParseQosFlowId(refQos.GetQosId())
+	if err != nil {
+		return nil, fmt.Errorf("QoS data reference %q: %w", qosData, err)
 	}
+
+	gateStatus := gateStatusOf(tc)
 
 	var flowQER *QER
 
@@ -568,13 +597,10 @@ func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData strin
 		logger.PduSessLog.Errorln("new QER failed")
 		return nil, err
 	} else {
-		newQER.QFI.QFI = qos.GetQosFlowIdFromQosId(refQos.QosId)
+		newQER.QFI.QFI = qfi
 
 		// Flow Status
-		newQER.GateStatus = &GateStatus{
-			ULGate: gateStatus,
-			DLGate: gateStatus,
-		}
+		newQER.GateStatus = gateStatus
 
 		// The session rule supplies the fallback rate when the QoS data names none. It can be
 		// absent: a modification that adds a PCC rule without changing session rules leaves
@@ -659,11 +685,16 @@ func (dpNode *DataPathNode) CreateSessRuleQer(smContext *SMContext) (*QER, error
 	if defQosData == nil {
 		return nil, fmt.Errorf("no default QoS flow for UE [%s]: the session QER cannot be built", smContext.Supi)
 	}
+	// Parsed at full width, and before a QER is allocated, as CreatePccRuleQer does.
+	qfi, err := qos.ParseQosFlowId(defQosData.GetQosId())
+	if err != nil {
+		return nil, fmt.Errorf("default QoS flow: %w", err)
+	}
 	if newQER, err := dpNode.UPF.AddQER(); err != nil {
 		logger.PduSessLog.Errorln("new QER failed")
 		return nil, err
 	} else {
-		newQER.QFI.QFI = qos.GetQosFlowIdFromQosId(defQosData.QosId)
+		newQER.QFI.QFI = qfi
 		newQER.GateStatus = &GateStatus{
 			ULGate: GateOpen,
 			DLGate: GateOpen,

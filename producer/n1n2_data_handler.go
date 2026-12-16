@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/omec-project/nas/v2"
+	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
 	"github.com/omec-project/smf/context"
@@ -252,6 +253,7 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			// network-requested modification and must not be used here.
 			pduSessIDModReq := int32(m.PDUSessionModificationRequest.GetPDUSessionID())
 			pti := m.PDUSessionModificationRequest.GetPTI()
+			logModificationRequestCause(smContext, m.PDUSessionModificationRequest)
 
 			// TS 24.501 subclause 6.3.2.5 item d: a UE request for the session the network is
 			// already modifying is disregarded, not refused. The network's own procedure carries
@@ -345,6 +347,15 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			realign := smContext.Realign
 			smContext.Realign = nil
 			var corrective *qos.PolicyUpdate
+			// Both have answered once the radio has, so the PCF is told the outcome -- before the
+			// refused flows are pruned, as the report names what was refused.
+			if len(smContext.SmPolicyUpdates) > 0 && !smContext.RanAnswerPending {
+				answer := radioAnswer{}
+				if realign != nil {
+					answer.refusedQFIs = realign.RefusedQFIs
+				}
+				reportAnsweredLocked(smContext, smContext.SmPolicyUpdates[0], answer)
+			}
 			if realign != nil && len(smContext.SmPolicyUpdates) > 0 {
 				corrective = smContext.SmPolicyUpdates[0].RemoveFlows(qos.RefusedFlowSet(realign.RefusedQFIs))
 			}
@@ -432,6 +443,9 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			context.RemoveSMContextLocked(smContext)
 			smContext.SubPduSessLog.Debugln("PDUSessionSMContextUpdate, sent SMContext Status Notification successfully")
 
+		case nas.MsgTypeStatus5GSM:
+			handle5GSMStatus(smContext, response, m.Status5GSM)
+
 		default:
 			// Every unhandled type before this branch existed was decoded, debug-logged and
 			// dropped, and the SMF answered 200 with no N1 or N2 content. The UE then retransmits
@@ -485,22 +499,7 @@ func buildPDUSessionReleaseN1N2(smContext *context.SMContext, response *models.U
 		}
 	}
 
-	if buf, err := context.BuildPDUSessionResourceReleaseCommandTransfer(smContext); err != nil {
-		smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSessionResourceReleaseCommandTransfer failed: %+v", err)
-	} else {
-		tmpFile, err := util.CreatePayloadTempFile(buf)
-		if err != nil {
-			smContext.SubPduSessLog.Errorln(err)
-		} else {
-			response.SetBinaryDataN2SmInformation(tmpFile)
-			var refToBinaryData models.RefToBinaryData
-			refToBinaryData.SetContentId("PDUResourceReleaseCommand")
-			jsonData := response.GetJsonData()
-			jsonData.SetN2SmInfo(refToBinaryData)
-			jsonData.SetN2SmInfoType(models.N2SMINFOTYPE_PDU_RES_REL_CMD)
-			response.SetJsonData(jsonData)
-		}
-	}
+	addN2ReleaseCommand(smContext, response)
 }
 
 // buildPDUSessionReleaseReject fills response with a GSM PDU Session Release Reject (N1) carrying
@@ -1159,7 +1158,7 @@ func handleModifyResponse(smContext *context.SMContext, body models.UpdateSmCont
 	// that reads one has been and gone -- so the correction is built and started here instead.
 	if committed := smContext.CommittedBeforeRanAnswer; committed != nil {
 		smContext.CommittedBeforeRanAnswer = nil
-		correctCommittedModification(smContext, committed, result)
+		correctCommittedModification(smContext, committed, result, false)
 		return nil
 	}
 
@@ -1230,20 +1229,11 @@ func handleModifyFailure(smContext *context.SMContext, body models.UpdateSmConte
 	// has already completed was committed whole, and the abandonment below has nothing to discard:
 	// the pending update it would have dropped was popped by that commit. Refusing the modification
 	// outright therefore left every flow of it in force, on the record, on the UE and in the user
-	// plane. Withdrawing the flows it added takes those back out; the flows it changed are left as
-	// they are, as RemoveFlows leaves them on any refusal.
+	// plane. Withdrawing the flows and rules it added takes those back out; what it changed is left as
+	// it is, as RemoveFlows leaves it on any refusal.
 	if committed := smContext.CommittedBeforeRanAnswer; committed != nil {
 		smContext.CommittedBeforeRanAnswer = nil
-		flows := flowsCarriedBy(committed)
-		if len(flows) == 0 {
-			// A modification that only released flows or changed session-level parameters has no
-			// flow to withdraw, and putting those back would take the record from before it, which
-			// the committed update does not carry. Said here rather than reported as an acceptance.
-			smContext.SubPduSessLog.Warnf("radio access network refused a modification the UE had already completed, which added or changed no flow; nothing is withdrawn, and what it released or changed for the session stays in force")
-
-			return nil
-		}
-		correctCommittedModification(smContext, committed, context.ModifyResponse{RejectedQFIs: flows})
+		correctCommittedModification(smContext, committed, context.ModifyResponse{RejectedQFIs: flowsCarriedBy(committed)}, true)
 
 		return nil
 	}
@@ -1293,13 +1283,32 @@ func flowsCarriedBy(update *qos.PolicyUpdate) []int64 {
 // A response refusing every flow is corrected the same way, as it is in the other order;
 // withdrawing the flows the modification added takes them back out. Flows it changed stay on the
 // changed parameters on the UE and in the user plane.
-func correctCommittedModification(smContext *context.SMContext, committed *qos.PolicyUpdate, result context.ModifyResponse) {
-	if len(result.RejectedQFIs) == 0 {
+//
+// wholly says the radio refused the modification itself, and not flows of it: then the PCC rules it
+// added on flows the session already had are withdrawn as well.
+func correctCommittedModification(smContext *context.SMContext, committed *qos.PolicyUpdate, result context.ModifyResponse, wholly bool) {
+	reportAnsweredLocked(smContext, committed, radioAnswer{refusedQFIs: result.RejectedQFIs, wholly: wholly, committed: true})
+
+	if len(result.RejectedQFIs) == 0 && !wholly {
 		smContext.SubPduSessLog.Infof("radio access network established all modified flows %v", result.AcceptedQFIs)
 		return
 	}
 
-	corrective := committed.RemoveFlows(qos.RefusedFlowSet(result.RejectedQFIs))
+	refused := qos.RefusedFlowSet(result.RejectedQFIs)
+	var corrective *qos.PolicyUpdate
+	if wholly {
+		corrective = committed.WithdrawRefused(refused)
+	} else {
+		corrective = committed.RemoveFlows(refused)
+	}
+
+	if corrective == nil && len(result.RejectedQFIs) == 0 {
+		// A modification that only released flows or changed session-level parameters or rules has
+		// nothing to withdraw, and putting those back would take the record from before it, which
+		// the committed update does not carry. Said here rather than reported as an acceptance.
+		smContext.SubPduSessLog.Warnf("radio access network refused a modification the UE had already completed, which added no flow or rule; nothing is withdrawn, and what it released or changed for the session stays in force")
+		return
+	}
 	if corrective != nil {
 		smContext.SubPduSessLog.Warnf("radio access network refused flows %v for a modification the UE had already completed; withdrawing the ones it added from the session, the UE and the user plane",
 			result.RejectedQFIs)
@@ -1409,6 +1418,32 @@ func correct(smContext *context.SMContext, corrective *qos.PolicyUpdate, refused
 		}
 		smContext.SubPduSessLog.Infof("corrective modification sent, withdrawing flows %v", refused)
 	}
+}
+
+// maxLoggedRequestBytes bounds what is logged of each element of a UE's request, whose size the UE
+// chooses. It is enough for the few rules or flows a UE asks to have deleted.
+const maxLoggedRequestBytes = 64
+
+// logModificationRequestCause logs the 5GSM cause a UE-requested modification carries, if any, and
+// what it asks for. A UE that finds an error in the QoS rules or flows it was given completes that
+// modification and then asks for them to be deleted, with the error as the cause (TS 24.501 clause
+// 6.3.2.4). Without the cause in the log, that looks like any other request.
+func logModificationRequestCause(smContext *context.SMContext, request *nasMessage.PDUSessionModificationRequest) {
+	cause := request.Cause5GSM
+	if cause == nil {
+		return
+	}
+
+	var rules, flows []byte
+	if requested := request.RequestedQosRules; requested != nil {
+		rules = requested.GetQoSRules()
+	}
+	if requested := request.RequestedQosFlowDescriptions; requested != nil {
+		flows = requested.GetQoSFlowDescriptions()
+	}
+	smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, the Modification Request (pti %d) reports 5GSM cause %d; requested QoS rules [%x], QoS flow descriptions [%x]",
+		request.GetPTI(), cause.GetCauseValue(),
+		rules[:min(len(rules), maxLoggedRequestBytes)], flows[:min(len(flows), maxLoggedRequestBytes)])
 }
 
 // refuseUeRequestedModification answers a UE-requested PDU session modification with a

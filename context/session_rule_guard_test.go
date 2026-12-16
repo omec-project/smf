@@ -103,3 +103,45 @@ func TestTheEstablishmentAcceptIsRefusedWithoutASessionRule(t *testing.T) {
 		t.Error("the accept was built for a session with no active rule, so it carries no Session-AMBR and the builder read one that is not there")
 	}
 }
+
+// The session QER marks with the default flow's QFI. An identifier that only narrows into one would
+// mark the session's packets as another flow's.
+func TestSessionQerRefusesADefaultFlowThatIsNotAQfi(t *testing.T) {
+	for _, id := range []string{"257", "64", "0", "default"} {
+		ctx := modifyingContext(t, nil)
+		ctx.SmPolicyUpdates = nil
+		ctx.SmPolicyData.SmCtxtQosData.QosData["1"].SetQosId(id)
+
+		if qer, err := (&DataPathNode{UPF: qerCapableUPF()}).CreateSessRuleQer(ctx); err == nil {
+			t.Errorf("default QoS data %q was given a session QER with QFI %d, want an error", id, qer.QFI.QFI)
+		}
+	}
+}
+
+// A session whose only PCC rule has no usable identifier would be accepted with no QoS rule at all.
+func TestEstablishmentAcceptIsNotBuiltWithoutAUsableQosRule(t *testing.T) {
+	for _, tc := range []struct {
+		ruleID  string
+		wantErr bool
+	}{{"1", false}, {"default-rule", true}} {
+		ctx := modifyingContext(t, nil)
+		ctx.Snssai = models.NewSnssai(1)
+		ctx.PDUAddress = &UeIpAddr{}
+		ctx.ProtocolConfigurationOptions = &ProtocolConfigurationOptions{}
+		flowInfo := models.NewFlowInformation()
+		flowInfo.SetPackFiltId("1")
+		flowInfo.SetFlowDescription("permit out ip from any to assigned")
+		pccRule := models.NewPccRule(tc.ruleID)
+		pccRule.SetRefQosData([]string{"1"})
+		pccRule.SetFlowInfos([]models.FlowInformation{*flowInfo})
+
+		decision := models.NewSmPolicyDecision()
+		decision.SetPccRules(map[string]*models.PccRule{tc.ruleID: pccRule})
+		decision.SetQosDecs(ctx.SmPolicyData.SmCtxtQosData.QosData)
+		ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
+
+		if _, err := BuildGSMPDUSessionEstablishmentAccept(ctx); (err != nil) != tc.wantErr {
+			t.Errorf("PCC rule %q: error = %v, want one: %v", tc.ruleID, err, tc.wantErr)
+		}
+	}
+}

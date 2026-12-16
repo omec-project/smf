@@ -1542,8 +1542,7 @@ func (smContext *SMContext) CommitSmPolicyDecisionLocked(status bool) error {
 		smContext.SmPolicyUpdates = smContext.SmPolicyUpdates[1:]
 	}
 
-	// Notify PCF of failure ?
-	// TODO
+	// The PCF is told of a discarded update by the caller, which knows why it was discarded.
 	return nil
 }
 
