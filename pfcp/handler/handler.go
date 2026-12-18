@@ -228,6 +228,14 @@ func HandlePfcpAssociationSetupRequest(msg *udp.Message) {
 	upf.SessionsRetained = false
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
 
+	// An association the node sets up carries its features in the request (TS 29.244 Table
+	// 7.4.4.1-1), and the response the SMF sends carries none back. An IE that cannot be decoded
+	// leaves no features recorded but does not refuse the association: every feature is optional.
+	if err = ies.RecordUPFunctionFeatures(upf, req.UPFunctionFeatures); err != nil {
+		logger.PfcpLog.Warnf("failed to get UPFunctionFeatures: %+v", err)
+	}
+	logger.PfcpLog.Debugf("handle PFCP Association Setup Request, UPFunctionFeatures= %+v", upf.UPFunctionFeatures)
+
 	// Response with PFCP Association Setup Response
 	err = pfcp_message.SendPfcpAssociationSetupResponse(*nodeID, ie.CauseRequestAccepted, upf.Port)
 	if err != nil {
@@ -340,15 +348,11 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 			}
 		}
 
-		if rsp.UPFunctionFeatures != nil {
-			UPFunctionFeatures, err := ies.UnmarshalUserPlaneFunctionFeatures(rsp.UPFunctionFeatures.Payload)
-			if err != nil {
-				logger.PfcpLog.Warnf("failed to get UPFunctionFeatures: %+v", err)
-				return
-			}
-			logger.PfcpLog.Debugf("handle PFCP Association Setup success Response, received UPFunctionFeatures= %v ", UPFunctionFeatures)
-			upf.UPFunctionFeatures = UPFunctionFeatures
+		if err := ies.RecordUPFunctionFeatures(upf, rsp.UPFunctionFeatures); err != nil {
+			logger.PfcpLog.Warnf("failed to get UPFunctionFeatures: %+v", err)
+			return
 		}
+		logger.PfcpLog.Debugf("handle PFCP Association Setup success Response, UPFunctionFeatures= %+v", upf.UPFunctionFeatures)
 	}
 }
 
