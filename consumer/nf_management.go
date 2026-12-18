@@ -346,13 +346,18 @@ func SendNrfForNfInstance(ctx context.Context, nrfUri string, targetNfType, requ
 			nrfSubscriptionData.SetSubscrCond(models.SubscrCond{NfInstanceIdCond: nfInstanceIdCond})
 			nrfSubscriptionData.SetReqNfType(requestNfType)
 			logger.ConsumerLog.Debugf("Preparing NRF Subscription to %s with payload: %+v", nrfUri, nrfSubscriptionData)
-			nrfSubData, problemDetails, err := SendCreateSubscription(nrfUri, *nrfSubscriptionData)
+			nrfSubData, problemDetails, err := SendCreateSubscription(ctx, nrfUri, *nrfSubscriptionData)
+			// Not recorded unless it was made: a recorded instance is not subscribed to again, so a
+			// failed subscription recorded once -- one that ran out of the discovery's time, say --
+			// left the SMF never told when that instance deregisters.
 			if problemDetails != nil {
 				logger.ConsumerLog.Errorf("SendCreateSubscription to NRF, Problem[%+v]", problemDetails)
+				continue
 			} else if err != nil {
 				logger.ConsumerLog.Errorf("SendCreateSubscription error[%+v]", err)
-			} else if nrfSubData == nil {
-				logger.ConsumerLog.Warnln("SendCreateSubscription returned nil subscription data")
+				continue
+			} else if nrfSubData.GetSubscriptionId() == "" {
+				logger.ConsumerLog.Warnln("SendCreateSubscription returned no subscription identifier")
 				continue
 			}
 			smfSelf.NfStatusSubscriptions.Store(nfProfile.GetNfInstanceId(), nrfSubData.GetSubscriptionId())
@@ -710,10 +715,12 @@ func selectAmfFromNrf(ctx context.Context, smContext *smfContext.SMContext) erro
 	return useAmfProfile(smContext, candidates[0])
 }
 
-func SendCreateSubscription(nrfUri string, nrfSubscriptionData models.SubscriptionData) (nrfSubData *models.SubscriptionData, problemDetails *models.ProblemDetails, err error) {
+// SendCreateSubscription subscribes to an NF instance's status at the NRF, within ctx: the
+// discovery that found the instance waits for it.
+func SendCreateSubscription(ctx context.Context, nrfUri string, nrfSubscriptionData models.SubscriptionData) (nrfSubData *models.SubscriptionData, problemDetails *models.ProblemDetails, err error) {
 	logger.ConsumerLog.Debugln("send Create Subscription")
 
-	nrfSubData, problemDetails, err = newNrfClient(nrfUri).CreateSubscription(context.TODO(), nrfSubscriptionData)
+	nrfSubData, problemDetails, err = newNrfClient(nrfUri).CreateSubscription(ctx, nrfSubscriptionData)
 	if problemDetails != nil {
 		// a decoded ProblemDetails is reported as a problem, not as an error
 		return nrfSubData, problemDetails, nil
