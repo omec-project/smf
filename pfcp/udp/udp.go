@@ -424,7 +424,11 @@ func removeTransaction(tx *Transaction) error {
 	txTable, _ := server.ConsumerTable.Load(consumerAddr)
 
 	if txTmp, exist := txTable.Load(tx.SequenceNumber); exist {
-		tx = txTmp
+		// Only this transaction: ForgetResponsesTo may have dropped it, and a new one under the same
+		// sequence number taken its place.
+		if txTmp != tx {
+			return fmt.Errorf("remove tx error: transaction [%d] was replaced", tx.SequenceNumber)
+		}
 		switch tx.TxType {
 		case SendingRequest:
 			logger.PfcpLog.Debugf("Remove Request Transaction [%d]", tx.SequenceNumber)
@@ -434,9 +438,35 @@ func removeTransaction(tx *Transaction) error {
 			logger.PfcpLog.Debugf("Remove Transaction [%d]", tx.SequenceNumber)
 		}
 
-		txTable.Delete(tx.SequenceNumber)
+		txTable.m.CompareAndDelete(tx.SequenceNumber, tx)
 	} else {
 		return fmt.Errorf("remove tx error: transaction [%d] doesn't exist", tx.SequenceNumber)
 	}
 	return nil
+}
+
+// ForgetResponsesTo drops the responses kept to answer retransmitted requests from the peer at ip,
+// for a peer that has restarted. Its sequence numbers start again, and a new request carrying one an
+// earlier incarnation used would be taken for a retransmission, answered with the earlier response,
+// and never handled (TS 29.244 clause 6.4 matches a request to its response by sequence number and
+// address alone).
+func ForgetResponsesTo(ip net.IP) {
+	server := GetServer()
+	if server == nil {
+		return
+	}
+	server.ConsumerTable.m.Range(func(key, value any) bool {
+		host, _, err := net.SplitHostPort(key.(string))
+		if err != nil || !net.ParseIP(host).Equal(ip) {
+			return true
+		}
+		txTable := value.(*TxTable)
+		txTable.m.Range(func(seq, tx any) bool {
+			if tx.(*Transaction).TxType == SendingResponse {
+				txTable.m.CompareAndDelete(seq, tx)
+			}
+			return true
+		})
+		return true
+	})
 }

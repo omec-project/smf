@@ -215,6 +215,10 @@ func HandlePfcpAssociationSetupRequest(msg *udp.Message) {
 	if upf.HasRestarted(recoveryTimestamp) {
 		logger.PfcpLog.Warnf("PFCP Association Setup Request, upf [%v] recovery timestamp changed, previous [%v], new [%v]",
 			upf.NodeID, upf.RecoveryTimeStamp.RecoveryTimeStamp, recoveryTimestamp)
+		// Its requests are new whatever their sequence numbers; see udp.ForgetResponsesTo.
+		if msg.RemoteAddr != nil {
+			udp.ForgetResponsesTo(msg.RemoteAddr.IP)
+		}
 		if smf_context.OnRestart != nil {
 			smf_context.OnRestart(upf.NodeID, recoveryTimestamp)
 		}
@@ -323,6 +327,10 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 		if upf.HasRestarted(recoveryTimestamp) {
 			logger.PfcpLog.Warnf("PFCP Association Setup Response, upf [%v] recovery timestamp changed, previous [%v], new [%v]",
 				upf.NodeID, upf.RecoveryTimeStamp.RecoveryTimeStamp, recoveryTimestamp)
+			// Its requests are new whatever their sequence numbers; see udp.ForgetResponsesTo.
+			if msg.RemoteAddr != nil {
+				udp.ForgetResponsesTo(msg.RemoteAddr.IP)
+			}
 			if smf_context.OnRestart != nil {
 				smf_context.OnRestart(upf.NodeID, recoveryTimestamp)
 			}
