@@ -10,8 +10,8 @@ import (
 )
 
 // A PCF that modifies a PCC rule, a session rule or a policy decision data instance (QoS data,
-// traffic control data) need only send the attributes it changes: "Previously supplied
-// attribute(s) not supplied in the modified PCC rule instance shall remain valid" (TS 29.512
+// traffic control data, charging data) need only send the attributes it changes: "Previously
+// supplied attribute(s) not supplied in the modified PCC rule instance shall remain valid" (TS 29.512
 // clause 4.2.6.2.1, and NOTE 3 there for the policy decision data; TS 29.512 clause 4.2.6.3.1 for
 // session rules). Within an attribute that is itself an object the same holds: the PCF modifies
 // the authorized default QoS by sending the attributes of it that change (TS 29.512 clause
@@ -51,6 +51,10 @@ func completeDecision(decision *models.SmPolicyDecision, committed *SmCtxtPolicy
 	if decision.HasSessRules() {
 		completed.SetSessRules(completeEntries(decision.GetSessRules(),
 			committed.SmCtxtSessionRules.SessionRules, (*models.SessionRule).GetSessRuleId))
+	}
+	if decision.HasChgDecs() {
+		completed.SetChgDecs(completeEntries(decision.GetChgDecs(),
+			committed.SmCtxtChargingData.ChargingData, (*models.ChargingData).GetChgId))
 	}
 	// Condition data is left as it is: the session keeps none yet (GetConditionDataUpdate).
 	// TODO: complete it too once the session keeps it. A modification of a condition data instance

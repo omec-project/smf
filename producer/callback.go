@@ -421,7 +421,10 @@ func requalifiedPccRules(smContext *smfContext.SMContext) map[string]string {
 			continue
 		}
 
+		// A change to the charging data a rule refers to, and to nothing else of the rule, does not
+		// requalify it: the UE and the radio carry no charging data.
 		_, ok := update.PccRuleUpdate.GetModPccRuleUpdate()[name]
+		ok = ok && !update.PccRuleUpdate.ChangesOnlyChargingOf(name)
 		qosRef := ""
 		if len(rule.GetRefQosData()) > 0 {
 			qosRef = rule.GetRefQosData()[0]
@@ -995,7 +998,10 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	// subclause 9.11.4.12 does not allow. A UE discards such a Command without answering, so
 	// T3591 ran out its retransmissions, every decision behind it was held for as long, and the
 	// IMS call whose re-authorization it was failed.
-	if update.ChangesNothing() {
+	//
+	// So is a change to charging data alone: neither the UE, the radio nor the user plane carries
+	// charging data.
+	if update.ChangesNothing() || update.ChangesOnlyCharging() {
 		smContext.SubPduSessLog.Infof("the policy decision changes nothing the session carries; recording it without a modification procedure")
 		// A procedure the caller reserved is released, as ApplyModification's refusal releases it:
 		// nothing will run it now.
