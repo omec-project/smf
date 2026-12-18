@@ -23,6 +23,9 @@ const (
 	SessionEstablishSuccess
 	SessionEstablishFailed
 	SessionEstablishTimeout
+	// SessionUpdateNotSent is a modification whose request never reached the user plane: its first
+	// datagram could not be written.
+	SessionUpdateNotSent
 )
 
 type PFCPSessionContext struct {
@@ -73,6 +76,8 @@ func (pfcpSessionResponseStatus PFCPSessionResponseStatus) String() string {
 		return "SessionUpdateTimeout"
 	case SessionReleaseTimeout:
 		return "SessionReleaseTimeout"
+	case SessionUpdateNotSent:
+		return "SessionUpdateNotSent"
 	default:
 		return "Unknown PFCP Session Response Status"
 	}

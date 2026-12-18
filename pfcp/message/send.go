@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,12 @@ import (
 	mi "github.com/omec-project/util/metricinfo"
 	"github.com/wmnsk/go-pfcp/message"
 )
+
+// ErrModificationNotSent is a Session Modification Request that never left the SMF: its user plane
+// had no PFCP context, the request could not be built or handed to the UDP layer, or its first
+// datagram could not be written (SessionUpdateNotSent). The user plane received none of it, unlike a
+// request that went unanswered, which it may have applied.
+var ErrModificationNotSent = errors.New("the pfcp session modification request was not sent")
 
 var seq atomic.Uint32
 
@@ -511,7 +518,7 @@ func sendPfcpSessionModificationRequest(
 	upNodeIDStr := upNodeID.ResolveNodeIdToIp().String()
 	pfcpContext, ok := ctx.PFCPContext[upNodeIDStr]
 	if !ok {
-		return fmt.Errorf("PFCP Context not found for NodeID[%s]", upNodeIDStr)
+		return fmt.Errorf("%w: PFCP Context not found for NodeID[%s]", ErrModificationNotSent, upNodeIDStr)
 	}
 
 	// The builder marks every rule it is handed as applied while it builds, so a request that then
@@ -524,7 +531,7 @@ func sendPfcpSessionModificationRequest(
 	if err != nil {
 		restoreRuleStates()
 
-		return err
+		return fmt.Errorf("%w: %w", ErrModificationNotSent, err)
 	}
 	upaddr := &net.UDPAddr{
 		IP:   upNodeID.ResolveNodeIdToIp(),
@@ -575,7 +582,7 @@ func sendPfcpSessionModificationRequest(
 			FetchPfcpTxn(pfcpMsg.Sequence())
 			restoreRuleStates()
 
-			return err
+			return fmt.Errorf("%w: %w", ErrModificationNotSent, err)
 		}
 	}
 	ctx.SubPfcpLog.Infof("sent PFCP Session Modify Request to NodeID[%s]", upNodeID.ResolveNodeIdToIp().String())
@@ -1145,9 +1152,15 @@ func handleSendPfcpSessModReqError(msg message.Message, pfcpErr error, localSEID
 	// alone is shared by every modification in flight on the session, awaited or not. A revert waits
 	// whatever the state, which a transaction's trailing state change can move on while the revert is
 	// in flight; the response handlers deliver its answer by RevertOwed, and so does this.
+	// A request whose first datagram was never written is one the user plane never received; one that
+	// went out at least once may have been applied, whatever came of its retransmissions.
+	verdict := smf_context.SessionUpdateTimeout
+	if errors.Is(pfcpErr, udp.ErrRequestNotSent) {
+		verdict = smf_context.SessionUpdateNotSent
+	}
 	answerFailedRequest(smContext,
 		awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()),
-		smf_context.SessionUpdateTimeout)
+		verdict)
 }
 
 type adapterMessage struct {
