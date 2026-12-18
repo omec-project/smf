@@ -999,8 +999,16 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 	} else if req.ReportType.HasDLDR() && req.DownlinkDataReport == nil {
 		smContext.SubPfcpLog.Warnln("PFCP Session Report Request announces a Downlink Data Report but carries none")
 		malformedReport = true
+	} else if req.ReportType.HasUSAR() && len(req.UsageReport) == 0 {
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request announces a Usage Report but carries none")
+		malformedReport = true
+	} else if req.ReportType.HasUSAR() && malformedUsageReport(req.UsageReport) {
+		// Rejected whole: the UPF keeps the usage of a report the SMF refuses for its next one.
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request carries a Usage Report without its URR ID, UR-SEQN or Usage Report Trigger, or with a measurement that does not decode")
+		malformedReport = true
 	}
 	if malformedReport {
+		// Counted as a missing mandatory IE, a usage report's measurement that does not decode included.
 		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, req.MessageTypeName(), "In", "Failure", missingMandatoryIE)
 	}
 	// A session whose release awaits the UE's answer is not given radio resources again (TS 24.501
@@ -1082,9 +1090,21 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 		} else {
 			smContext.SubPfcpLog.Warnln("skipping N1N2 transfer because N2 SM information is unavailable")
 		}
-	} else {
+	} else if malformedReport || req.ReportType.HasDLDR() || !req.ReportType.HasUSAR() {
 		smContext.SubPfcpLog.Warnf("session report not actionable: UP connection state %v, report type %v",
 			smContext.UpCnxState, req.ReportType)
+	}
+
+	// A well-formed usage report is accepted. Refused, it had the omec UPF keep its usage for the
+	// next report, and the DROBU that went with the refusal dropped the downlink the UPF buffers for
+	// an idle UE, although the report was not about it. Buffered downlink is still dropped when the
+	// report is also about downlink data that was not acted on.
+	if !malformedReport && req.ReportType.HasUSAR() {
+		smContext.SubPfcpLog.Infof("accepting %d usage report(s)", len(req.UsageReport))
+		cause = ie.CauseRequestAccepted
+		if !req.ReportType.HasDLDR() {
+			pfcpSRflag.Drobu = false
+		}
 	}
 
 	// TS 23.502 4.2.3.3 2b. Data Notification Ack, SMF->UPF. Sent on every path: the
