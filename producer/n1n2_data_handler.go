@@ -182,6 +182,24 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			smContext.SubPduSessLog.Infof("PDUSessionSMContextUpdate, N1 Msg PDU Session Release Request received")
 			pduSessIDRelReq := int32(m.PDUSessionReleaseRequest.GetPDUSessionID())
 			smContext.SubPduSessLog.Debugln("PDU Session ID in Rel Req:", pduSessIDRelReq)
+			// The session is being released and T3592 is running. Checked before the PTI is
+			// recorded below, so that T3592's repeats keep the PTI of the Command they repeat.
+			if smContext.T3592 != nil && pduSessIDRelReq == smContext.PDUSessionID {
+				if m.PDUSessionReleaseRequest.GetPTI() == smContext.ReleasePti {
+					// The UE repeating the request the Command answers (its T3582 expired, TS 24.501
+					// subclause 6.4.3.5 item a), so the Command did not reach it. That is the same
+					// procedure, not a collision: send the Command again now rather than wait for
+					// T3592, which keeps running so that the release still ends in bounded time.
+					smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, retransmitted PDU Session Release Request while T3592 runs: resending Release Command")
+					buildPDUSessionReleaseN1N2(smContext, response)
+					break
+				}
+				// A new request: TS 24.501 subclause 6.3.3.5 item c) has it ignored, and the
+				// network's release goes on.
+				smContext.SubPduSessLog.Infof("PDUSessionSMContextUpdate, ignoring PDU Session Release Request for pdu session %d: its release is in progress (TS 24.501 subclause 6.3.3.5 item c)",
+					pduSessIDRelReq)
+				break
+			}
 			// Record the procedure transaction identity before the PDU session id is compared: the
 			// mismatch branch answers with a release reject built from the SM context but never
 			// reaches HandlePDUSessionReleaseRequest, which is otherwise the only place it is
@@ -197,16 +215,19 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			if pduSessIDRelReq == pduSessIDSmCxt {
 				if isSmContextInactive(smContext.SMContextState) {
 					if smContext.SMContextState == context.SmStateInActivePending {
-						// The release is already in progress: HandlePDUSessionReleaseRequest (UE IP
+						// The release is already in progress but T3592 is not running: it is disabled,
+						// or the context was restored without it. HandlePDUSessionReleaseRequest (UE IP
 						// release) and the PFCP delete it triggers below must only run once, but the
 						// UE only retransmits here because the first PDU Session Release Command
 						// (TS 24.501 clause 6.3.3.3) never reached it, e.g. it was lost over the air.
 						// Resend the N1/N2 Release Command so the retry can still complete the
 						// handshake, without repeating the cleanup or disturbing the state the
-						// pending PFCP delete answer still needs.
+						// pending PFCP delete answer still needs, and start T3592 for it.
 						smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, retransmitted PDU Session Release Request: resending Release Command, SM context state[%v]",
 							smContext.SMContextState.String())
-						buildPDUSessionReleaseN1N2(smContext, response)
+						if buildPDUSessionReleaseN1N2(smContext, response) {
+							startT3592Locked(smContext)
+						}
 						break
 					}
 					if smContext.SMContextState == context.SmStateInit {
@@ -229,7 +250,11 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 					break
 				}
 				smContext.HandlePDUSessionReleaseRequest(m.PDUSessionReleaseRequest)
-				buildPDUSessionReleaseN1N2(smContext, response)
+				// TS 24.501 subclause 6.4.3.3: the network answers with its own release procedure,
+				// whose Command starts T3592 (subclause 6.3.3.2).
+				if buildPDUSessionReleaseN1N2(smContext, response) {
+					startT3592Locked(smContext)
+				}
 
 				if smContext.Tunnel != nil {
 					smContext.ChangeState(context.SmStatePfcpModify)
@@ -264,6 +289,14 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			// Read directly: HandlePDUSessionSMContextUpdate holds SMLock across this whole
 			// function, and taking it again would deadlock the session permanently.
 			sessionID, state := smContext.PDUSessionID, smContext.SMContextState
+			// TS 24.501 subclause 6.3.3.5 item b): a UE request for the session the network is
+			// releasing is likewise disregarded while the release awaits the UE's answer.
+			if smContext.T3592 != nil && pduSessIDModReq == sessionID {
+				smContext.SubPduSessLog.Infof(
+					"PDUSessionSMContextUpdate, N1 Msg PDU Session Modification Request received for pdu session %d (pti %d) while the network is releasing it; disregarding it per TS 24.501 subclause 6.3.3.5 item b",
+					pduSessIDModReq, pti)
+				break
+			}
 			// NwModificationPending and not modificationInProgressLocked: TS 24.501 subclause
 			// 6.3.2.5 d) is about the network's procedure in PDU SESSION MODIFICATION PENDING,
 			// which ends with the UE's own answer. Waiting for the radio's answer after that is this
@@ -434,7 +467,8 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			jsonData.SetUpCnxState(models.UPCNXSTATE_DEACTIVATED)
 			response.SetJsonData(jsonData)
 			// This is the UE's confirmation that the release procedure it started has completed
-			// (TS 23.502 clause 4.3.4), so the session is torn down here rather than left
+			// (TS 23.502 clause 4.3.4), and it stops T3592 (TS 24.501 subclause 6.3.3.3), which
+			// RemoveSMContextLocked does. So the session is torn down here rather than left
 			// registered in SmStateInit forever: RemoveSMContextLocked both removes the pool/
 			// canonicalRef entries and publishes the terminal Kafka event via its own
 			// ChangeState(SmStateRelease). RemoveSMContextLocked, not RemoveSMContext, since
@@ -481,8 +515,9 @@ func isSmContextInactive(state context.SMContextState) bool {
 // matching PDUSessionResourceReleaseCommandTransfer (N2) that TS 23.502 clause 4.3.4 has the AMF
 // relay together to the UE/gNB. Used both for the first PDU Session Release Request and, without
 // the cleanup that must only run once, to resend the same pair on a retransmission that never saw
-// either arrive.
-func buildPDUSessionReleaseN1N2(smContext *context.SMContext, response *models.UpdateSmContext200Response) {
+// either arrive. It reports whether the Command was put in the response, which is what T3592 is
+// started for.
+func buildPDUSessionReleaseN1N2(smContext *context.SMContext, response *models.UpdateSmContext200Response) (n1Added bool) {
 	if buf, err := context.BuildGSMPDUSessionReleaseCommand(smContext); err != nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build GSM PDUSessionReleaseCommand failed: %+v", err)
 	} else {
@@ -496,10 +531,12 @@ func buildPDUSessionReleaseN1N2(smContext *context.SMContext, response *models.U
 			jsonData := response.GetJsonData()
 			jsonData.SetN1SmMsg(refToBinaryData)
 			response.SetJsonData(jsonData)
+			n1Added = true
 		}
 	}
 
 	addN2ReleaseCommand(smContext, response)
+	return n1Added
 }
 
 // buildPDUSessionReleaseReject fills response with a GSM PDU Session Release Reject (N1) carrying
@@ -531,7 +568,9 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 
 	switch smContextUpdateData.GetUpCnxState() {
 	case models.UPCNXSTATE_ACTIVATING:
-		if isSmContextInactive(smContext.SMContextState) {
+		// Nor while a release awaits the UE's answer: TS 24.501 subclause 6.3.3.5 item d) has the
+		// SMF not re-establish the user plane and proceed with the release.
+		if isSmContextInactive(smContext.SMContextState) || smContext.T3592 != nil {
 			smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, ignoring UP cnx state %v: SM context state[%v] has no active user plane",
 				smContextUpdateData.GetUpCnxState(), smContext.SMContextState.String())
 			break

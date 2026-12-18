@@ -74,6 +74,9 @@ type Configuration struct {
 	ULCL                     bool              `yaml:"ulcl,omitempty"`
 	PCSCFInfo                PCSCFInfo         `yaml:"pcscfInfos,omitempty"`
 	T3591                    *TimerValue       `yaml:"t3591,omitempty"`
+	// T3592 supervises the PDU SESSION RELEASE COMMAND (TS 24.501 subclause 6.3.3). Same shape and
+	// same defaulting as T3591.
+	T3592 *TimerValue `yaml:"t3592,omitempty"`
 }
 
 // TimerValue configures a NAS retransmission timer. It follows the shape the AMF uses for

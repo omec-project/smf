@@ -62,6 +62,12 @@ func sessionWhoseModificationEnds(t *testing.T, outcome modificationOutcome) *sm
 	smContext.Tunnel.DataPathPool[1] = path
 	smContext.PDUAddress = &smf_context.UeIpAddr{Ip: net.ParseIP("10.1.0.7")}
 	smContext.SMContextState = smf_context.SmStateActive
+	// The UE-initiated path answers a failure with a Release Command, which starts T3592.
+	t.Cleanup(func() {
+		smContext.SMLock.Lock()
+		smContext.StopT3592()
+		smContext.SMLock.Unlock()
+	})
 
 	if outcome.sendErr == nil {
 		smContext.SBIPFCPCommunicationChan <- outcome.verdict

@@ -567,6 +567,13 @@ func HandlePDUSessionSMContextUpdate(eventData any) error {
 
 				// Form Modify err rsp
 				httpResponse = makePduCtxtModifyErrRsp(smContext, err.Error())
+				// This answer goes to the AMF, and the PDU Session Release Command in it starts the
+				// network-requested release procedure (TS 24.501 subclause 6.3.3.2). Started here
+				// and not in makePduCtxtModifyErrRsp, which also answers the PCF's notification,
+				// whose Command reaches no UE.
+				if body, ok := httpResponse.Body.(*models.UpdateSmContext400Response); ok && body.HasBinaryDataN1SmMessage() {
+					startT3592Locked(smContext)
+				}
 
 				/*
 					// TODO: Add Ctxt cleanup if PFCP response is context not found,

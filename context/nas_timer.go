@@ -24,6 +24,15 @@ const (
 	T3591MaxRetriesDefault = 4
 )
 
+// T3592 values from the same table. The release timer takes the values the modification timer
+// does, and the same NOTE 1 and NOTE 5; TS 24.501 subclause 6.3.3.5 item a) spells the abort on
+// the fifth expiry out for this procedure.
+const (
+	T3592Default           = T3591Default
+	T3592Satellite         = T3591Satellite
+	T3592MaxRetriesDefault = T3591MaxRetriesDefault
+)
+
 // NasTimerSource records which layer decided a NAS timer value. The value alone is not enough
 // to diagnose with: a session running the terrestrial value over a geostationary link aborts
 // procedures early, and the symptom is indistinguishable from a UE that did not answer. Knowing
@@ -51,13 +60,24 @@ const (
 // that has had to configure the value has usually done so because the automatic path did not
 // work, and a site is one orbit.
 func ResolveT3591(cfg *factory.TimerValue, extendedNasSmTimer bool) (time.Duration, NasTimerSource) {
+	return resolveNasSmTimer(cfg, extendedNasSmTimer, T3591Default, T3591Satellite)
+}
+
+// ResolveT3592 returns the T3592 value for a session and the layer that decided it, by the same
+// precedence as ResolveT3591. It is resolved when the release procedure starts, which is when
+// TS 24.501 subclause 4.23.4 has the value calculated.
+func ResolveT3592(cfg *factory.TimerValue, extendedNasSmTimer bool) (time.Duration, NasTimerSource) {
+	return resolveNasSmTimer(cfg, extendedNasSmTimer, T3592Default, T3592Satellite)
+}
+
+func resolveNasSmTimer(cfg *factory.TimerValue, extendedNasSmTimer bool, terrestrial, satellite time.Duration) (time.Duration, NasTimerSource) {
 	if cfg != nil && cfg.ExpireTime > 0 {
 		return cfg.ExpireTime, NasTimerSourceConfig
 	}
 	if extendedNasSmTimer {
-		return T3591Satellite, NasTimerSourceIndication
+		return satellite, NasTimerSourceIndication
 	}
-	return T3591Default, NasTimerSourceDefault
+	return terrestrial, NasTimerSourceDefault
 }
 
 // EffectiveT3591 reports whether the retransmission timer should run for a session and how many
@@ -68,13 +88,24 @@ func ResolveT3591(cfg *factory.TimerValue, extendedNasSmTimer bool) (time.Durati
 // unacknowledged modification from being recorded as applied, so whether it runs must not depend
 // on init-time defaulting having been reached. Only an explicit enable: false turns it off.
 func EffectiveT3591(cfg *factory.TimerValue) (enabled bool, maxRetries int) {
+	return effectiveNasSmTimer(cfg, T3591MaxRetriesDefault)
+}
+
+// EffectiveT3592 is EffectiveT3591 for the release timer. An absent block means defaults here too:
+// without the timer a Release Command the UE never receives leaves the session waiting for an
+// answer that will not come.
+func EffectiveT3592(cfg *factory.TimerValue) (enabled bool, maxRetries int) {
+	return effectiveNasSmTimer(cfg, T3592MaxRetriesDefault)
+}
+
+func effectiveNasSmTimer(cfg *factory.TimerValue, defaultRetries int) (enabled bool, maxRetries int) {
 	if cfg == nil {
-		return true, T3591MaxRetriesDefault
+		return true, defaultRetries
 	}
 	enabled = cfg.Enable == nil || *cfg.Enable
 	maxRetries = cfg.MaxRetryTimes
 	if maxRetries <= 0 {
-		maxRetries = T3591MaxRetriesDefault
+		maxRetries = defaultRetries
 	}
 	return enabled, maxRetries
 }

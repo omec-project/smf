@@ -229,6 +229,15 @@ type SMContext struct {
 
 	T3591 *Timer `json:"-" yaml:"-" bson:"-"`
 
+	// T3592 is the live retransmission timer for a PDU SESSION RELEASE COMMAND awaiting the UE's
+	// PDU SESSION RELEASE COMPLETE (TS 24.501 subclause 6.3.3). Non-nil is what puts the session in
+	// PDU SESSION INACTIVE PENDING for the collision rules of subclause 6.3.3.5. ReleasePti is the
+	// PTI the Command was sent with, kept apart from Pti because a later UE request that is refused
+	// overwrites Pti, and a retransmission must carry the PTI of the Command it repeats.
+	// Read and written under SMLock. Not persisted, for the reason T3591 is not.
+	T3592      *Timer `json:"-" yaml:"-" bson:"-"`
+	ReleasePti uint8  `json:"-" yaml:"-" bson:"-"`
+
 	// Realign is set when the radio access network established only part of a modification. It is
 	// acted on once the UE acknowledges that modification, not before.
 	Realign *PendingRealignment `json:"-" yaml:"-" bson:"-"`
@@ -963,6 +972,9 @@ func RemoveSMContextLocked(smContext *SMContext) {
 	// session go with it.
 	smContext.StopT3591()
 	smContext.DeferredPolicyDecisions = nil
+	// So does a release awaiting the UE's answer: whatever removed the context, the Command has
+	// nothing left to repeat.
+	smContext.StopT3592()
 
 	for _, pfcpSessionContext := range smContext.PFCPContext {
 		// Only this session's own entries: the index is keyed by the SEID alone, so an entry may be
@@ -1691,6 +1703,17 @@ func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.Subscri
 	default:
 		return "unknown", mi.SubsOpDel
 	}
+}
+
+// StopT3592 stops the release retransmission timer if one is running. The caller must hold
+// SMLock, and it is idempotent, for the reasons given on StopT3591; Cancel rather than Stop for
+// the same reason too.
+func (smContext *SMContext) StopT3592() {
+	if smContext.T3592 == nil {
+		return
+	}
+	smContext.T3592.Cancel()
+	smContext.T3592 = nil
 }
 
 // StopT3591 stops the modification retransmission timer if one is running.

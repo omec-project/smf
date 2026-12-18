@@ -30,6 +30,15 @@ func handle5GSMStatus(smContext *context.SMContext, response *models.UpdateSmCon
 		return
 	}
 
+	// A release awaiting the UE's answer is a procedure these causes end and whose T3592 they stop
+	// (TS 24.501 clause 6.5.3). The SMF has already decided the session goes, so ending the release
+	// is releasing the session locally, as T3592's last expiry would.
+	if smContext.T3592 != nil && statusEndsRelease(cause, pti, smContext.ReleasePti) {
+		smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, the 5GSM STATUS ends the release in progress")
+		releaseLocallyLocked(smContext, response)
+		return
+	}
+
 	switch cause {
 	case nasMessage.Cause5GSMInvalidPDUSessionIdentity:
 		releaseLocallyLocked(smContext, response)
@@ -53,6 +62,22 @@ func handle5GSMStatus(smContext *context.SMContext, response *models.UpdateSmCon
 	default:
 		// Left to the implementation by TS 24.501 clause 6.5.3: a procedure in progress runs on, and
 		// ends with the UE's answer or with its timer.
+	}
+}
+
+// statusEndsRelease reports whether a 5GSM STATUS ends a release whose Command carried releasePti
+// (TS 24.501 clause 6.5.3): #47 and #81 end the procedure of the PTI they carry, #43, #96 and #97
+// the procedure of the PDU session whatever the PTI.
+func statusEndsRelease(cause, pti, releasePti uint8) bool {
+	switch cause {
+	case nasMessage.Cause5GSMPTIMismatch, nasMessage.Cause5GSMInvalidPTIValue:
+		return pti == releasePti
+	case nasMessage.Cause5GSMInvalidPDUSessionIdentity,
+		nasMessage.Cause5GSMInvalidMandatoryInformation,
+		nasMessage.Cause5GSMMessageTypeNonExistentOrNotImplemented:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -87,15 +112,8 @@ func releaseLocallyLocked(smContext *context.SMContext, response *models.UpdateS
 		return
 	}
 	smContext.SubPduSessLog.Warnln("PDUSessionSMContextUpdate, the UE does not have this PDU session; releasing it locally")
-	smContext.StopT3591()
 
-	deleteSmPolicyAssociationLocked(smContext, models.NewReleaseSmContextRequest())
-
-	if smContext.Tunnel != nil {
-		smContext.ChangeState(context.SmStatePfcpRelease)
-		if err := releaseTunnelBounded(smContext); err != nil {
-			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, PFCP session release failed: %v", err)
-		}
+	if releaseSessionLocallyLocked(smContext) {
 		addN2ReleaseCommand(smContext, response)
 	}
 
@@ -105,6 +123,26 @@ func releaseLocallyLocked(smContext *context.SMContext, response *models.UpdateS
 
 	context.RemoveSMContextLocked(smContext)
 	notifyReleased(smContext)
+}
+
+// releaseSessionLocallyLocked ends the session's NAS timers, terminates its policy association and
+// releases its user plane, waiting a bounded time for the user plane's verdict. It reports whether
+// there was a user plane to release, so that a caller with a response to fill can ask the radio to
+// release its resources too. The caller holds SMLock and removes the context afterwards.
+func releaseSessionLocallyLocked(smContext *context.SMContext) (hadUserPlane bool) {
+	smContext.StopT3591()
+	smContext.StopT3592()
+
+	deleteSmPolicyAssociationLocked(smContext, models.NewReleaseSmContextRequest())
+
+	if smContext.Tunnel == nil {
+		return false
+	}
+	smContext.ChangeState(context.SmStatePfcpRelease)
+	if err := releaseTunnelBounded(smContext); err != nil {
+		smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, PFCP session release failed: %v", err)
+	}
+	return true
 }
 
 // notifyReleased tells the AMF that the session is gone. Not waited for: the AMF takes what concerns

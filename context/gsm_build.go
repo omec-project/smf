@@ -221,6 +221,13 @@ func BuildGSMPDUSessionModificationRejectWithCause(pduSessionID int32, pti uint8
 }
 
 func BuildGSMPDUSessionReleaseCommand(smContext *SMContext) ([]byte, error) {
+	return BuildGSMPDUSessionReleaseCommandWithPTI(smContext, smContext.Pti)
+}
+
+// BuildGSMPDUSessionReleaseCommandWithPTI builds the Command with the given PTI rather than the
+// session's current one. T3592 retransmits the Command the UE was first sent (TS 24.501 subclause
+// 6.3.3.5 item a), and the UE recognises a retransmission by its PTI (subclause 6.3.3.3).
+func BuildGSMPDUSessionReleaseCommandWithPTI(smContext *SMContext, pti uint8) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GsmMessage = nas.NewGsmMessage()
 	m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionReleaseCommand)
@@ -231,7 +238,7 @@ func BuildGSMPDUSessionReleaseCommand(smContext *SMContext) ([]byte, error) {
 	pDUSessionReleaseCommand.SetMessageType(nas.MsgTypePDUSessionReleaseCommand)
 	pDUSessionReleaseCommand.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
 	pDUSessionReleaseCommand.SetPDUSessionID(uint8(smContext.PDUSessionID))
-	pDUSessionReleaseCommand.SetPTI(smContext.Pti)
+	pDUSessionReleaseCommand.SetPTI(pti)
 	pDUSessionReleaseCommand.SetCauseValue(0x0)
 
 	return m.PlainNasEncode()

@@ -98,6 +98,12 @@ func sessionTheUserPlaneAnswers(t *testing.T, verdict smf_context.PFCPSessionRes
 	smContext.PDUAddress = &smf_context.UeIpAddr{Ip: net.ParseIP("10.1.0.12")}
 	smContext.SMContextState = smf_context.SmStateActive
 	smContext.SBIPFCPCommunicationChan <- verdict
+	// The UE-initiated path answers a failure with a Release Command, which starts T3592.
+	t.Cleanup(func() {
+		smContext.SMLock.Lock()
+		smContext.StopT3592()
+		smContext.SMLock.Unlock()
+	})
 
 	return smContext
 }
