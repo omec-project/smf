@@ -372,12 +372,20 @@ func unbuiltAddedRules(smContext *smfContext.SMContext, node *smfContext.DataPat
 // addedPccRules names the rules the pending update adds. Their PDRs are built by
 // ActivateUlDlTunnel, under the same names.
 func addedPccRules(smContext *smfContext.SMContext) map[string]*models.PccRule {
-	if len(smContext.SmPolicyUpdates) == 0 || smContext.SmPolicyUpdates[0] == nil ||
-		smContext.SmPolicyUpdates[0].PccRuleUpdate == nil {
+	if len(smContext.SmPolicyUpdates) == 0 {
 		return nil
 	}
 
-	return smContext.SmPolicyUpdates[0].PccRuleUpdate.GetAddPccRuleUpdate()
+	return rulesAddedBy(smContext.SmPolicyUpdates[0])
+}
+
+// rulesAddedBy names the rules update adds.
+func rulesAddedBy(update *qos.PolicyUpdate) map[string]*models.PccRule {
+	if update == nil || update.PccRuleUpdate == nil {
+		return nil
+	}
+
+	return update.PccRuleUpdate.GetAddPccRuleUpdate()
 }
 
 // requalifiedPccRules names the established rules whose QoS data or traffic control data the pending
@@ -1035,7 +1043,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	if err := errors.Join(append(pfcpParam.unbuilt, qos.CheckRuleIDs(update))...); err != nil {
 		smContext.SubPduSessLog.Errorf("the modification could not be built, and is not sent: %v", err)
 		undoRequalified(pfcpParam)
-		discardBuiltRules(smContext)
+		discardBuiltRules(smContext, addedPccRules(smContext))
 		smContext.NwModificationPending = false
 		smContext.NwModificationUnsent = false
 		if discardErr := smContext.CommitSmPolicyDecisionLocked(false); discardErr != nil {
@@ -1058,6 +1066,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		smContext.SubCtxLog.Errorf("PFCP session modify error: %v", err)
 		smContext.SMLock.Lock()
 		undoRequalified(pfcpParam)
+		takeBackUnapplied(smContext, err)
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
 		smContext.NwModificationPending = false
@@ -1494,6 +1503,8 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	// empty one is not the no-op below. Its parameters were never put back either way.
 	if err := errors.Join(pfcpParam.unbuilt...); err != nil {
 		undoRequalified(pfcpParam)
+		// A rule the revert brings back is built afresh.
+		discardBuiltRules(smContext, rulesAddedBy(revert))
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, fmt.Errorf("building the revert: %w", err), "not_built")
 
@@ -1517,6 +1528,11 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SMLock.Lock()
 		undoRequalified(pfcpParam)
+		// The rules the revert brings back are not at the user plane if it refused the revert or was
+		// never sent it; one that went unanswered may have created them.
+		if notApplied(err) {
+			discardBuiltRules(smContext, rulesAddedBy(revert))
+		}
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, err, "upf_unreachable")
 
@@ -1801,12 +1817,25 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 	}
 }
 
+// takeBackUnapplied takes back what a modification the user plane refused, or was never sent, added,
+// as for one that could not be built: the user plane holds none of it (TS 29.244 clause 6.3.3.3).
+// The added rules' PDRs and FARs leave the tunnels, so the next request builds them afresh. Left
+// behind, the PDRs would be restored by a UPF restart and named in later requests, which the user
+// plane refuses for naming rules it does not hold. A modification that went unanswered is not taken
+// back: the user plane may hold it. The caller holds SMLock, and calls this before the pending update
+// is discarded, since the added rules are read from it.
+func takeBackUnapplied(smContext *smfContext.SMContext, err error) {
+	if !notApplied(err) {
+		return
+	}
+	discardBuiltRules(smContext, addedPccRules(smContext))
+}
+
 // discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR and FAR identifiers, of
-// the rules the pending update adds, for a modification that is not sent. BuildPfcpParam makes
-// them in the tunnels before anything is sent, and a rule the user plane never received would
-// otherwise stay in the maps restoration re-installs from. The caller holds SMLock.
-func discardBuiltRules(smContext *smfContext.SMContext) {
-	added := addedPccRules(smContext)
+// added, the rules an update adds, for a modification or revert the user plane does not hold.
+// BuildPfcpParam makes them in the tunnels before anything is sent, and a rule the user plane never
+// received would otherwise stay in the maps restoration re-installs from. The caller holds SMLock.
+func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule) {
 	if len(added) == 0 || smContext.Tunnel == nil {
 		return
 	}

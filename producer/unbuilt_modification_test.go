@@ -152,7 +152,7 @@ func TestDiscardBuiltRulesGivesBackOnlyTheAddedRulesPDRs(t *testing.T) {
 		t.Fatal("the build left the added rule without a PDR in a tunnel")
 	}
 
-	discardBuiltRules(s.sm)
+	discardBuiltRules(s.sm, addedPccRules(s.sm))
 
 	for dir, tunnel := range tunnelsOf(node) {
 		if tunnel.PDR["app"] != nil {
@@ -217,7 +217,7 @@ func TestDiscardBuiltRulesGivesBackEveryNodeOfThePath(t *testing.T) {
 	}
 	s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.addAppRule())}
 
-	discardBuiltRules(s.sm)
+	discardBuiltRules(s.sm, addedPccRules(s.sm))
 
 	for name, node := range map[string]*smf_context.DataPathNode{"first": first, "second": second} {
 		for dir, tunnel := range tunnelsOf(node) {
