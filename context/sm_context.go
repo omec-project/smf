@@ -91,6 +91,22 @@ type UeIpAddr struct {
 	Static      bool // Ip was allocated from staticIpInfo; ask HasStaticUeIpAddr, which UpfProvided overrides
 }
 
+// DeferredPolicyDecision is a policy decision held until the session can be modified.
+type DeferredPolicyDecision struct {
+	Decision *models.SmPolicyDecision
+	// Reported is the update whose outcome was reported, when the decision came in the PCF's answer to
+	// that report, and nil when it came in a notification.
+	Reported *qos.PolicyUpdate
+	// Answered are the PCC rules reported on in the chain the answer belongs to (qos.ReportedRules).
+	Answered map[string]bool
+}
+
+// PendingRuleReport is a report of PCC rule outcomes that is still to be sent to the PCF.
+type PendingRuleReport struct {
+	Reports []models.RuleReport
+	Update  *qos.PolicyUpdate // what they are the outcome of
+}
+
 type SMContext struct {
 	Ref string `json:"ref" yaml:"ref" bson:"ref"`
 
@@ -150,7 +166,13 @@ type SMContext struct {
 	// Command it answers. Read and written under SMLock. Not persisted: like NwModificationPending,
 	// it belongs to a procedure in flight, and a session restored without that procedure would
 	// never start the next one.
-	DeferredPolicyDecisions []*models.SmPolicyDecision `json:"-" yaml:"-" bson:"-"`
+	DeferredPolicyDecisions []DeferredPolicyDecision `json:"-" yaml:"-" bson:"-"`
+
+	// PendingRuleReports are the reports of PCC rule outcomes to send to the PCF, oldest first, and
+	// SendingRuleReports is true while a goroutine is sending them. One at a time: a rule's later
+	// outcome must not be overtaken by an earlier one. Read and written under SMLock; not persisted.
+	PendingRuleReports []PendingRuleReport `json:"-" yaml:"-" bson:"-"`
+	SendingRuleReports bool                `json:"-" yaml:"-" bson:"-"`
 
 	// NwModificationQuietFor is the T3591 interval of the pending modification once its Command has
 	// been retransmitted, and zero before; NwModificationQuietUntil is when the session may start the next

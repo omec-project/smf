@@ -1287,7 +1287,7 @@ func flowsCarriedBy(update *qos.PolicyUpdate) []int64 {
 // wholly says the radio refused the modification itself, and not flows of it: then the PCC rules it
 // added on flows the session already had are withdrawn as well.
 func correctCommittedModification(smContext *context.SMContext, committed *qos.PolicyUpdate, result context.ModifyResponse, wholly bool) {
-	reportAnsweredLocked(smContext, committed, radioAnswer{refusedQFIs: result.RejectedQFIs, wholly: wholly, committed: true})
+	reportAnsweredLocked(smContext, committed, radioAnswer{refusedQFIs: result.RejectedQFIs, wholly: wholly})
 
 	if len(result.RejectedQFIs) == 0 && !wholly {
 		smContext.SubPduSessLog.Infof("radio access network established all modified flows %v", result.AcceptedQFIs)
@@ -1301,6 +1301,9 @@ func correctCommittedModification(smContext *context.SMContext, committed *qos.P
 	} else {
 		corrective = committed.RemoveFlows(refused)
 	}
+	// The record has the update, so a flow whose rules it deleted, and whose rules it added are
+	// withdrawn now, is left with none.
+	corrective.ReleaseOrphanedFlows(&smContext.SmPolicyData)
 
 	if corrective == nil && len(result.RejectedQFIs) == 0 {
 		// A modification that only released flows or changed session-level parameters or rules has

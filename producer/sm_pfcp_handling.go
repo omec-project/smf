@@ -98,16 +98,27 @@ func awaitPfcpReleaseVerdict(smContext *smf_context.SMContext, timeout <-chan ti
 	}
 }
 
-// rollbackVerdictTimeout bounds how long RollbackFailedCreate waits for the deletions' verdict.
+// releaseTunnelBounded is SendPfcpSessionReleaseReq for a caller that holds SMLock and removes the context
+// whatever the verdict: it waits at most rollbackVerdictTimeout for it.
+func releaseTunnelBounded(smContext *smf_context.SMContext) error {
+	releaseTunnel(smContext)
+	expired, stop := newRollbackVerdictTimer(rollbackVerdictTimeout)
+	defer stop()
+
+	return awaitPfcpReleaseVerdict(smContext, expired)
+}
+
+// rollbackVerdictTimeout bounds how long RollbackFailedCreate, and the local release of a session the UE
+// does not have, wait for the deletions' verdict.
 //
 // The wait is normally ended by the UDP layer, which answers a deletion that went unanswered when its
 // retries run out. It cannot be relied on to be: a response that arrives and is parseable completes
-// the transaction, and the handler may then find it unusable and queue nothing. The rollback holds
-// SMLock for the whole wait and the failed create's context is only removed after it returns, so an
-// unbounded wait would leave that context, and the lock, held for good.
+// the transaction, and the handler may then find it unusable and queue nothing. Both hold SMLock for the
+// whole wait and the context is only removed after it returns, so an unbounded wait would leave that
+// context, and the lock, held for good.
 const rollbackVerdictTimeout = 30 * time.Second
 
-// newRollbackVerdictTimer arms the bound on RollbackFailedCreate's wait, returning the channel that
+// newRollbackVerdictTimer arms the bound on such a wait, returning the channel that
 // ends it and the function that disarms it. A variable so a test can see what bound the wait was
 // given, at the point the wait is armed, and end it at once instead of waiting it out.
 var newRollbackVerdictTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
@@ -157,10 +168,7 @@ func RollbackFailedCreate(smContext *smf_context.SMContext) {
 		smContext.SubPfcpLog.Debugf("discarded a verdict %v left from the failed create", stale)
 	default:
 	}
-	releaseTunnel(smContext)
-	expired, stop := newRollbackVerdictTimer(rollbackVerdictTimeout)
-	defer stop()
-	if err := awaitPfcpReleaseVerdict(smContext, expired); err != nil {
+	if err := releaseTunnelBounded(smContext); err != nil {
 		smContext.SubPfcpLog.Warnf("rolling back the failed create: %v", err)
 	}
 }

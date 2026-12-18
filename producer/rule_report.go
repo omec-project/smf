@@ -22,15 +22,90 @@ import (
 // An outcome is final when both the UE and the radio have answered, in either order, so each is
 // reported where the later of the two answers is handled, or where the modification is given up.
 
-// sendRuleReports is behind a seam so a test can see the reports without a PCF. It returns at once:
-// its callers hold SMLock, and the PCF's answer is not waited for under it.
-var sendRuleReports = func(smContext *smfContext.SMContext, reports []models.RuleReport) {
-	go func() {
-		if statusCode, err := consumer.SendSMPolicyAssociationUpdateRuleReports(smContext, reports); err != nil {
-			smContext.SubPduSessLog.Errorf("reporting %d PCC rule outcome(s) to the PCF failed, http status %d: %v",
-				len(reports), statusCode, err)
+// sendRuleReports is behind a seam so a test can see the reports without a PCF. update is what they
+// report on. It returns at once: its callers hold SMLock, and the PCF's answer is not waited for under
+// it.
+var sendRuleReports func(smContext *smfContext.SMContext, reports []models.RuleReport, update *qos.PolicyUpdate)
+
+// Assigned here and not where it is declared: applying the PCF's answer can lead to another report, which
+// the compiler takes for an initialization cycle.
+func init() {
+	sendRuleReports = reportRuleOutcomes
+}
+
+// updateRuleReports sends one report and returns what the PCF answers. A seam for tests.
+var updateRuleReports = consumer.SendSMPolicyAssociationUpdateRuleReports
+
+// reportRuleOutcomes queues the reports behind the session's earlier ones. The caller holds SMLock.
+func reportRuleOutcomes(smContext *smfContext.SMContext, reports []models.RuleReport, update *qos.PolicyUpdate) {
+	smContext.PendingRuleReports = append(smContext.PendingRuleReports, smfContext.PendingRuleReport{Reports: reports, Update: update})
+	if smContext.SendingRuleReports {
+		return
+	}
+	smContext.SendingRuleReports = true
+	go sendPendingRuleReports(smContext)
+}
+
+// sendPendingRuleReports sends the session's reports until none is left, each once the PCF's answer to
+// the one before it has been taken. Sent side by side, the allocation of a rule could reach the PCF after
+// the later failure of the same rule, and the PCF would take it as installed.
+func sendPendingRuleReports(smContext *smfContext.SMContext) {
+	for {
+		smContext.SMLock.Lock()
+		// Read through CurrentState: the fsm changes the state without SMLock.
+		if state := smContext.CurrentState(); len(smContext.PendingRuleReports) > 0 && isSmContextInactive(state) {
+			smContext.SubPduSessLog.Infof("dropping %d report(s) of PCC rule outcomes: the session is %s, and its rules go with it",
+				len(smContext.PendingRuleReports), state.String())
+			smContext.PendingRuleReports = nil
 		}
-	}()
+		if len(smContext.PendingRuleReports) == 0 {
+			smContext.PendingRuleReports = nil
+			smContext.SendingRuleReports = false
+			smContext.SMLock.Unlock()
+
+			return
+		}
+		next := smContext.PendingRuleReports[0]
+		smContext.PendingRuleReports = smContext.PendingRuleReports[1:]
+		smContext.SMLock.Unlock()
+
+		decision, statusCode, err := updateRuleReports(smContext, next.Reports)
+		if err != nil {
+			smContext.SubPduSessLog.Errorf("reporting %d PCC rule outcome(s) to the PCF failed, http status %d: %v",
+				len(next.Reports), statusCode, err)
+			continue
+		}
+		applyReportAnswer(smContext, next.Update, next.Reports, decision)
+	}
+}
+
+// applyReportAnswer carries out what the PCF changes in its answer to reports, the reports of update's
+// outcome (TS 29.512 clause 4.2.4.2), as a modification of its own behind whatever is in progress. The
+// caller must not hold SMLock.
+func applyReportAnswer(smContext *smfContext.SMContext, update *qos.PolicyUpdate, reports []models.RuleReport,
+	decision *models.SmPolicyDecision,
+) {
+	answered := qos.ReportedRules(update, reports)
+	answer := qos.ReportAnswer(decision, update, answered)
+	if answer == nil {
+		return
+	}
+
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+
+	// Released, or being released, meanwhile: its policy goes with it. The mark of a failed revert keeps
+	// modifications off the session, as it does for a notification.
+	if smContext.Tunnel == nil || smContext.RevertFailed || isSmContextInactive(smContext.CurrentState()) {
+		return
+	}
+
+	// Whether it changes anything is for its turn to say: it can delete a rule that a modification in
+	// progress, or a decision held before it, is still adding, or QoS data that only the record has.
+	smContext.SubPduSessLog.Infoln("holding the policy in the PCF's answer to a report of PCC rule outcomes, to apply it in turn")
+	smContext.DeferredPolicyDecisions = append(smContext.DeferredPolicyDecisions,
+		smfContext.DeferredPolicyDecision{Decision: answer, Reported: update, Answered: answered})
+	startDeferredModificationLocked(smContext)
 }
 
 // radioAnswer is what the radio made of a modification.
@@ -39,9 +114,6 @@ type radioAnswer struct {
 	refusedQFIs []int64
 	// wholly says it refused the modification itself, with the rules that add or change no flow.
 	wholly bool
-	// committed says the update was already on the session's record when the radio answered, so that
-	// withdrawing a refused flow takes its rules with it rather than leaving them as they were.
-	committed bool
 }
 
 // reportAnsweredLocked reports the outcome of a modification the UE has accepted and the radio has
@@ -76,9 +148,11 @@ func reportAnsweredLocked(smContext *smfContext.SMContext, update *qos.PolicyUpd
 			if !isRefused {
 				continue
 			}
-			// A rule on a flow that was never built is gone, unless it had an earlier version to keep.
-			// One on an established flow whose change was refused stays.
-			if _, isNew := added[ruleID]; flowAdded && (isNew || answer.committed) {
+			// A rule on a flow that was never built is withdrawn with it, one the update moved there
+			// included (qos.PolicyUpdate.RemoveFlows); so is every rule the update added when the radio
+			// refused the whole of it (WithdrawRefused). Any other rule on an established flow whose
+			// change was refused stays.
+			if _, isNew := added[ruleID]; flowAdded || (isNew && answer.wholly) {
 				outcome.fail(ruleID, models.RULESTATUS_INACTIVE)
 			} else {
 				outcome.fail(ruleID, models.RULESTATUS_ACTIVE)
@@ -98,9 +172,15 @@ func reportAnsweredLocked(smContext *smfContext.SMContext, update *qos.PolicyUpd
 	}
 	// After the allocations are read: the marks are of this answer.
 	outcome.markUnconfirmed(smContext, rules)
+	// And the changed flows refused, which can have no rule left that stays.
+	for qosID, flowAdded := range refused {
+		if !flowAdded {
+			smContext.SmPolicyData.SmCtxtQosData.MarkUnconfirmed(qosID)
+		}
+	}
 
 	if reports := outcome.reports(models.FAILURECODE_RES_ALLO_FAIL); len(reports) > 0 {
-		sendRuleReports(smContext, reports)
+		sendRuleReports(smContext, reports, update)
 	}
 }
 
@@ -126,9 +206,14 @@ func reportUnansweredLocked(smContext *smfContext.SMContext, update *qos.PolicyU
 	outcome := ruleOutcome{}
 	outcome.failUpdate(smContext, update, models.RULESTATUS_ACTIVE)
 	outcome.markUnconfirmed(smContext, smContext.SmPolicyData.SmCtxtPccRules.PccRules)
+	// And every flow it adds or changes, which can have no rule to fail: the default flow of a session
+	// established without PCC rules has none, and a decision repeating its change has to be made again.
+	for _, flows := range []map[string]*models.QosData{update.QosFlowUpdate.GetAdded(), update.QosFlowUpdate.GetModified()} {
+		smContext.SmPolicyData.SmCtxtQosData.MarkUnconfirmed(slices.Collect(maps.Keys(flows))...)
+	}
 
 	if reports := outcome.reports(models.FAILURECODE_RES_ALLO_FAIL); len(reports) > 0 {
-		sendRuleReports(smContext, reports)
+		sendRuleReports(smContext, reports, update)
 	}
 }
 
@@ -143,7 +228,7 @@ func reportAbandonedLocked(smContext *smfContext.SMContext, update *qos.PolicyUp
 	outcome.failUpdate(smContext, update, models.RULESTATUS_INACTIVE)
 
 	if reports := outcome.reports(failureCode); len(reports) > 0 {
-		sendRuleReports(smContext, reports)
+		sendRuleReports(smContext, reports, update)
 	}
 }
 

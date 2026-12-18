@@ -127,15 +127,12 @@ func BuildAuthorizedQosFlowDescriptions(smPolicyUpdates *PolicyUpdate) *QosFlowD
 	hasUpdates := false // Track if any QoS flows were processed
 
 	// ===============================
-	// Handle PCC rule deletions if QoS flow updates are nil
+	// Handle the flows left without a PCC rule. The update can add, modify and delete other flows as
+	// well, which is below
 	// ===============================
-	if smPolicyUpdates == nil || smPolicyUpdates.QosFlowUpdate == nil {
-		logger.QosLog.Warn("QosFlowUpdate is nil, processing PCC rule deletions only")
-
+	if smPolicyUpdates == nil || smPolicyUpdates.QosFlowUpdate == nil || len(smPolicyUpdates.OrphanedFlows) > 0 {
 		if smPolicyUpdates != nil && smPolicyUpdates.PccRuleUpdate != nil {
-			logger.QosLog.Warn("smPolicyUpdates or QosFlowUpdate is nil, processing PCC rule deletions only")
-
-			// The flows the deleted rules leave unused, and not the rule identifiers read as flow
+			// The flows the deleted and moved rules leave unused, and not the rule identifiers read as flow
 			// identifiers: a rule can be on a flow of another number, or on one other rules still use.
 			for name, flow := range smPolicyUpdates.OrphanedFlows {
 				// Range-checked before narrowing, like every other identifier here. The check
@@ -155,7 +152,7 @@ func BuildAuthorizedQosFlowDescriptions(smPolicyUpdates *PolicyUpdate) *QosFlowD
 			}
 
 			if hasUpdates {
-				logger.QosLog.Infof("Completed building delete QoS flow descriptions for %d PCC rules", len(smPolicyUpdates.PccRuleUpdate.del))
+				logger.QosLog.Infof("Completed building delete QoS flow descriptions for %d flows without a PCC rule", len(smPolicyUpdates.OrphanedFlows))
 			} else {
 				logger.QosLog.Warn("No QoS flow deletions were processed")
 			}
@@ -637,10 +634,11 @@ func (q *QosFlowsUpdate) redriveUnconfirmed(decided map[string]*models.QosData, 
 }
 
 // orphanedFlows are the committed QoS flows whose every PCC rule the update deletes or moves
-// elsewhere. The default flow is never one: it lasts as long as the session.
-func orphanedFlows(committed *SmCtxtPolicyData, rules *PccRulesUpdate) map[string]*models.QosData {
-	deleted := rules.GetDelPccRuleUpdate()
-	if len(deleted) == 0 {
+// elsewhere. The default flow is never one: it lasts as long as the session. Nor is a flow the decision
+// deletes itself, which flows names, or one released already.
+func orphanedFlows(committed *SmCtxtPolicyData, rules *PccRulesUpdate, flows *QosFlowsUpdate) map[string]*models.QosData {
+	deleted, modified := rules.GetDelPccRuleUpdate(), rules.GetModPccRuleUpdate()
+	if len(deleted)+len(modified) == 0 {
 		return nil
 	}
 
@@ -648,7 +646,7 @@ func orphanedFlows(committed *SmCtxtPolicyData, rules *PccRulesUpdate) map[strin
 	if remaining == nil {
 		return nil
 	}
-	maps.Copy(remaining, rules.GetModPccRuleUpdate())
+	maps.Copy(remaining, modified)
 	maps.Copy(remaining, rules.GetAddPccRuleUpdate())
 	for name := range deleted {
 		delete(remaining, name)
@@ -662,17 +660,100 @@ func orphanedFlows(committed *SmCtxtPolicyData, rules *PccRulesUpdate) map[strin
 	}
 
 	orphaned := make(map[string]*models.QosData)
-	for ruleName := range deleted {
-		for _, name := range committed.SmCtxtPccRules.PccRules[ruleName].GetRefQosData() {
-			flow := committed.SmCtxtQosData.QosData[name]
-			if flow == nil || used[name] || flow.GetDefQosFlowIndication() {
-				continue
+	for _, left := range []map[string]*models.PccRule{deleted, modified} {
+		for ruleName := range left {
+			for _, name := range committed.SmCtxtPccRules.PccRules[ruleName].GetRefQosData() {
+				flow := committed.SmCtxtQosData.QosData[name]
+				if flow == nil || used[name] || flow.GetDefQosFlowIndication() ||
+					flows.GetDeleted()[name] != nil || committed.SmCtxtQosData.Released[name] {
+					continue
+				}
+				orphaned[name] = flow
 			}
-			orphaned[name] = flow
 		}
 	}
 
 	return orphaned
+}
+
+// resolveRuleQosData records the QoS data the added and changed rules refer to.
+func (u *PolicyUpdate) resolveRuleQosData(committed *SmCtxtPolicyData) {
+	u.ruleQosData = make(map[string]*models.QosData)
+	for _, rules := range []map[string]*models.PccRule{
+		u.PccRuleUpdate.GetAddPccRuleUpdate(), u.PccRuleUpdate.GetModPccRuleUpdate(),
+	} {
+		for _, rule := range rules {
+			for _, name := range rule.GetRefQosData() {
+				if flow := DecidedQosData(u.SmPolicyDecision, committed, name); flow != nil {
+					u.ruleQosData[name] = flow
+				}
+			}
+		}
+	}
+}
+
+// qosDataOf is the QoS data called name that a rule of the update refers to, or nil.
+func (u *PolicyUpdate) qosDataOf(name string) *models.QosData {
+	if flow := u.ruleQosData[name]; flow != nil {
+		return flow
+	}
+
+	return GetQoSDataFromPolicyDecision(u.SmPolicyDecision, name)
+}
+
+// recordQosData makes data what the record has under name once the update is committed, with no flow for
+// it, or nothing when data is nil.
+func (u *PolicyUpdate) recordQosData(name string, data *models.QosData) {
+	if u.recordedQosData == nil {
+		u.recordedQosData = make(map[string]*models.QosData)
+	}
+	u.recordedQosData[name] = data
+}
+
+// settleReleasedFlows makes the update say of the flows released before, and of the ones it releases
+// itself, what the UE and the radio have to be told. Compared with the record, which keeps their QoS
+// data, a released flow a rule uses again comes out as unchanged or as one to modify. It is one to
+// create, as a UE rejects a Command that modifies a flow description it does not have (TS 24.501 clause
+// 6.3.2.4, item a) 13)). Data that changes or is deleted with no rule using it has no flow to signal,
+// and only the record follows.
+func (u *PolicyUpdate) settleReleasedFlows(released map[string]bool) {
+	if len(released)+len(u.OrphanedFlows) == 0 {
+		return
+	}
+
+	for name, flow := range u.ruleQosData {
+		if !released[name] || u.QosFlowUpdate.GetAdded()[name] != nil {
+			continue
+		}
+		if u.QosFlowUpdate == nil {
+			u.QosFlowUpdate = &QosFlowsUpdate{
+				add: make(map[string]*models.QosData),
+				mod: make(map[string]*models.QosData),
+				del: make(map[string]*models.QosData),
+			}
+		}
+		created := *flow
+		u.QosFlowUpdate.add[name] = &created
+		delete(u.QosFlowUpdate.mod, name)
+		if u.recreatedFlows == nil {
+			u.recreatedFlows = make(map[string]bool)
+		}
+		u.recreatedFlows[name] = true
+	}
+
+	for name, flow := range u.QosFlowUpdate.GetModified() {
+		if released[name] || u.OrphanedFlows[name] != nil {
+			u.recordQosData(name, flow)
+			delete(u.QosFlowUpdate.mod, name)
+		}
+	}
+
+	for name := range u.QosFlowUpdate.GetDeleted() {
+		if released[name] {
+			u.recordQosData(name, nil)
+			delete(u.QosFlowUpdate.del, name)
+		}
+	}
 }
 
 func CommitQosFlowDescUpdate(smCtxtPolData *SmCtxtPolicyData, update *QosFlowsUpdate) {
@@ -683,6 +764,7 @@ func CommitQosFlowDescUpdate(smCtxtPolData *SmCtxtPolicyData, update *QosFlowsUp
 	for _, flows := range []map[string]*models.QosData{update.add, update.mod, update.del} {
 		for name := range flows {
 			delete(smCtxtPolData.SmCtxtQosData.Unconfirmed, name)
+			delete(smCtxtPolData.SmCtxtQosData.Released, name)
 		}
 	}
 

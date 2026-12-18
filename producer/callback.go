@@ -117,7 +117,7 @@ func HandleSMPolicyUpdateNotify(eventData any) error {
 	// queue. Applied now, it would be overtaken, and then overwritten, by the older decision.
 	if modificationInProgressLocked(smContext) || time.Now().Before(smContext.NwModificationQuietUntil) ||
 		len(smContext.DeferredPolicyDecisions) > 0 {
-		smContext.DeferredPolicyDecisions = append(smContext.DeferredPolicyDecisions, request.SmPolicyDecision)
+		smContext.DeferredPolicyDecisions = append(smContext.DeferredPolicyDecisions, smfContext.DeferredPolicyDecision{Decision: request.SmPolicyDecision})
 		smContext.SubPduSessLog.Infof("a modification is in progress or decisions are already held; holding this policy decision behind them (%d held)",
 			len(smContext.DeferredPolicyDecisions))
 		// Nothing may be in progress to start the oldest when it ends. Starting it here is harmless if
@@ -975,7 +975,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 			smContext.SubPduSessLog.Errorf("recording the unchanged policy decision failed: %v", err)
 		}
 		// The resources of the rules it asks about are the ones the session already has.
-		reportAnsweredLocked(smContext, update, radioAnswer{committed: true})
+		reportAnsweredLocked(smContext, update, radioAnswer{})
 		startDeferredModificationLocked(smContext)
 		smContext.SMLock.Unlock()
 
@@ -1607,8 +1607,8 @@ func runDeferredModification(smContext *smfContext.SMContext) {
 		// that goes on does so without them. One being released takes its rules with it.
 		if smContext.RevertFailed && smContext.Tunnel != nil &&
 			(smContext.SMContextState == smfContext.SmStateActive || smContext.SMContextState == smfContext.SmStatePfcpModify) {
-			for _, decision := range smContext.DeferredPolicyDecisions {
-				reportAbandonedLocked(smContext, qos.BuildSmPolicyUpdate(&smContext.SmPolicyData, decision), models.FAILURECODE_NF_MAL)
+			for _, held := range smContext.DeferredPolicyDecisions {
+				reportAbandonedLocked(smContext, deferredUpdateLocked(smContext, held), models.FAILURECODE_NF_MAL)
 			}
 		}
 		smContext.DeferredPolicyDecisions = nil
@@ -1617,14 +1617,29 @@ func runDeferredModification(smContext *smfContext.SMContext) {
 		return
 	}
 
-	decision := smContext.DeferredPolicyDecisions[0]
+	held := smContext.DeferredPolicyDecisions[0]
 	smContext.DeferredPolicyDecisions = smContext.DeferredPolicyDecisions[1:]
 	smContext.SubPduSessLog.Infof("applying a policy decision held while the previous modification was pending (%d still held)",
 		len(smContext.DeferredPolicyDecisions))
 
-	if err := applyModificationLocked(smContext, qos.BuildSmPolicyUpdate(&smContext.SmPolicyData, decision)); err != nil {
+	if err := applyModificationLocked(smContext, deferredUpdateLocked(smContext, held)); err != nil {
 		smContext.SubPduSessLog.Errorf("the held policy decision could not be applied: %v", err)
 	}
+}
+
+// deferredUpdateLocked is the update a held decision makes to the session as it is now. The caller holds
+// SMLock.
+func deferredUpdateLocked(smContext *smfContext.SMContext, held smfContext.DeferredPolicyDecision) *qos.PolicyUpdate {
+	decision := held.Decision
+	if held.Reported != nil {
+		decision = qos.WithoutAbsentRemovals(&smContext.SmPolicyData, decision)
+		decision = qos.WithOmittedData(&smContext.SmPolicyData, decision, held.Reported)
+	}
+	update := qos.BuildSmPolicyUpdate(&smContext.SmPolicyData, decision)
+	update.AnswersReport = held.Reported != nil
+	update.AnsweredRules = held.Answered
+
+	return update
 }
 
 // recordDuplicateCommandLocked records that the pending modification's Command may have reached the
@@ -1667,10 +1682,10 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 
 	time.AfterFunc(interval, func() {
 		smContext.SMLock.Lock()
-		defer smContext.SMLock.Unlock()
 
 		// Answered meanwhile, or a later modification owns the session now.
 		if !smContext.RanAnswerPending || smContext.NwModificationGen != gen {
+			smContext.SMLock.Unlock()
 			return
 		}
 
@@ -1679,6 +1694,14 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 		reportUnansweredLocked(smContext, smContext.CommittedBeforeRanAnswer)
 		smContext.CommittedBeforeRanAnswer = nil
 		startDeferredModificationLocked(smContext)
+		smContext.SMLock.Unlock()
+
+		// This is no transaction, which would store the session when it ends, and the one that brought
+		// the UE's completion has stored it already. The QoS data marked unconfirmed since would be lost
+		// with a restart, and a decision repeating it taken for one in force.
+		if factory.SmfConfig.Configuration.EnableDbStore {
+			storeSmContext(smContext)
+		}
 	})
 }
 

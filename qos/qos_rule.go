@@ -139,7 +139,6 @@ func BuildAddDefaultQosRule(defQFI uint8) *QosRule {
 func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 	qosRules := QoSRules{}
 
-	smPolicyDecision := smPolicyUpdates.SmPolicyDecision
 	pccRulesUpdate := smPolicyUpdates.PccRuleUpdate
 
 	// New Rules to be added
@@ -150,7 +149,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			refQosData := GetQoSDataFromPolicyDecision(smPolicyDecision, pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
 			qosRule := BuildAddQoSRuleFromPccRule(pccRuleVal, refQosData, OperationCodeCreateNewQoSRule)
 			if qosRule == nil {
 				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
@@ -167,7 +166,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			refQosData := GetQoSDataFromPolicyDecision(smPolicyDecision, pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
 			qosRule := BuildModifyQosRuleFromPccRule(pccRuleVal, refQosData, OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters)
 			if qosRule == nil {
 				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
@@ -197,8 +196,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 	qosRules := QoSRules{}
 
-	// Extract the SM Policy Decision and PCC Rule updates
-	smPolicyDecision := smPolicyUpdates.SmPolicyDecision
+	// Extract the PCC Rule updates
 	pccRulesUpdate := smPolicyUpdates.PccRuleUpdate
 
 	// ===============================
@@ -212,8 +210,8 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			// Get reference QoS data from SM Policy Decision using the RefQosData index
-			refQosData := GetQoSDataFromPolicyDecision(smPolicyDecision, pccRuleVal.RefQosData[0])
+			// Get reference QoS data using the RefQosData index
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
 
 			// Build a new QoS rule from the PCC rule and reference QoS data
 			qosRule := BuildAddQoSRuleFromPccRule(pccRuleVal, refQosData, OperationCodeCreateNewQoSRule)
@@ -238,7 +236,7 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			refQosData := GetQoSDataFromPolicyDecision(smPolicyDecision, pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
 
 			// Build a QoS rule for modification (OperationCode can be same as create depending on implementation)
 			qosRule := BuildModifyQosRuleFromPccRule(pccRuleVal, refQosData, OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters)

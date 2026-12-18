@@ -276,3 +276,53 @@ func TestARadioFailureAfterTheUeCompletedWithdrawsTheModification(t *testing.T) 
 		t.Error("the session is still waiting on a radio answer it has already had")
 	}
 }
+
+// A modification that moves an established flow from one PCC rule to another -- deleting rule 2 and
+// adding rule 3 on flow 7, with no change to the flow -- and that the radio refuses outright after
+// the UE completed it leaves flow 7 with no rule once rule 3 is withdrawn. The UE and the radio still
+// have the flow, so the correction releases it, as a decision that took its last rule would.
+func TestAWholeRefusalReleasesAnEstablishedFlowItLeavesWithoutARule(t *testing.T) {
+	original := applyModification
+	t.Cleanup(func() { applyModification = original })
+
+	corrected := make(chan *qos.PolicyUpdate, 1)
+	applyModification = func(_ *smf_context.SMContext, u *qos.PolicyUpdate) error {
+		corrected <- u
+		return nil
+	}
+
+	ruleOn := func(id, qosID string) *models.PccRule {
+		rule := models.NewPccRule(id)
+		rule.SetRefQosData([]string{qosID})
+		return rule
+	}
+	smContext := modifyingCommittableSmContext(t)
+	defaultFlow := models.NewQosData("1")
+	defaultFlow.SetVar5qi(9)
+	defaultFlow.SetDefQosFlowIndication(true)
+	flow := models.NewQosData("7")
+	flow.SetVar5qi(1)
+	smContext.SmPolicyData.SmCtxtQosData.QosData = map[string]*models.QosData{"1": defaultFlow, "7": flow}
+	smContext.SmPolicyData.SmCtxtPccRules.PccRules = map[string]*models.PccRule{"2": ruleOn("2", "7")}
+	decision := models.NewSmPolicyDecision()
+	decision.SetPccRules(map[string]*models.PccRule{"2": nil, "3": ruleOn("3", "7")})
+	smContext.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&smContext.SmPolicyData, decision)}
+
+	deliverModificationComplete(t, smContext)
+	deliverModifyFailure(t, smContext)
+
+	select {
+	case update := <-corrected:
+		if update == nil {
+			t.Fatal("no correction")
+		}
+		if _, withdrawn := update.PccRuleUpdate.GetDelPccRuleUpdate()["3"]; !withdrawn {
+			t.Errorf("rule 3 was refused with the whole modification and is still in force")
+		}
+		if update.OrphanedFlows["7"] == nil {
+			t.Errorf("flow 7 is left without a rule and is not released; released = %v", update.OrphanedFlows)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no corrective modification was issued for a modification the radio refused outright")
+	}
+}

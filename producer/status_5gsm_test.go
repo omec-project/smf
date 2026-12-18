@@ -5,6 +5,7 @@ package producer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/nas/v2/nasMessage"
@@ -152,16 +153,15 @@ func TestA5GSMStatusIsActedOnByItsCause(t *testing.T) {
 	}
 }
 
-// A status that finds no Command of the network's to be about changes nothing, and neither does one
-// that arrives while the next modification is being programmed: it answers an earlier Command.
+// A status that finds no Command of the network's to be about changes nothing, and neither does one that
+// gives up on a Command while the next one is not sent yet: it answers an earlier Command.
 func TestA5GSMStatusAboutNoCommandInProgressIsIgnored(t *testing.T) {
 	for name, tc := range map[string]struct {
 		pending, unsent bool
 		cause           uint8
 	}{
-		"abort with none pending":    {false, false, nasMessage.Cause5GSMPTIMismatch},
-		"abort before it was sent":   {true, true, nasMessage.Cause5GSMPTIMismatch},
-		"release before it was sent": {true, true, nasMessage.Cause5GSMInvalidPDUSessionIdentity},
+		"abort with none pending":  {false, false, nasMessage.Cause5GSMPTIMismatch},
+		"abort before it was sent": {true, true, nasMessage.Cause5GSMPTIMismatch},
 	} {
 		t.Run(name, func(t *testing.T) {
 			smContext, notified, reverted := statusSession(t)
@@ -176,6 +176,63 @@ func TestA5GSMStatusAboutNoCommandInProgressIsIgnored(t *testing.T) {
 				t.Error("the modification was ended")
 			}
 		})
+	}
+}
+
+// The UE says that it has no such session while a correction of the last modification waits to start. The
+// session is released then, and not left to the UE's answer to a Command that may never be sent; the
+// correction finds it gone.
+func TestAReleaseDoesNotWaitForAQueuedCorrection(t *testing.T) {
+	smContext, notified, _ := statusSession(t)
+	smContext.NwModificationPending, smContext.SmPolicyUpdates = false, nil
+	original := queueSessionTask
+	t.Cleanup(func() { queueSessionTask = original })
+	var correction func()
+	queueSessionTask = func(_ *smf_context.SMContext, task func()) { correction = task }
+	originalPfcp := sendPfcpSessionModifyReq
+	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+		t.Error("the user plane of a released session was modified")
+		return nil
+	}
+	smContext.SMLock.Lock()
+	realignSession(smContext, &smf_context.PendingRealignment{RefusedQFIs: []int64{3}}, &qos.PolicyUpdate{Corrective: true})
+	smContext.SMLock.Unlock()
+	if correction == nil || !smContext.NwModificationUnsent {
+		t.Fatal("no correction is waiting to start")
+	}
+
+	sendStatus(t, smContext, 10, smf_context.PTI, nasMessage.Cause5GSMInvalidPDUSessionIdentity)
+
+	if smf_context.GetSMContext(smContext.Ref) != nil || *notified != 1 {
+		t.Fatalf("the session was not released, and the AMF was notified %d times", *notified)
+	}
+	correction()
+	if smContext.SMContextState != smf_context.SmStateRelease {
+		t.Errorf("state %v after the correction's turn, want the session to stay released", smContext.SMContextState)
+	}
+}
+
+// The release holds SMLock while it waits for the user plane, so the wait is bounded.
+func TestALocalReleaseBoundsItsWaitForTheUserPlane(t *testing.T) {
+	smContext, _, _ := statusSession(t)
+	original := newRollbackVerdictTimer
+	t.Cleanup(func() { newRollbackVerdictTimer = original })
+	var bound time.Duration
+	newRollbackVerdictTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+		bound = d
+		expired := make(chan time.Time, 1)
+		expired <- time.Time{}
+		return expired, func() bool { return true }
+	}
+
+	sendStatus(t, smContext, 10, smf_context.PTI, nasMessage.Cause5GSMInvalidPDUSessionIdentity)
+
+	if bound != rollbackVerdictTimeout {
+		t.Errorf("the wait is bounded by %s, want %s", bound, rollbackVerdictTimeout)
+	}
+	if smf_context.GetSMContext(smContext.Ref) != nil {
+		t.Error("the session was not released")
 	}
 }
 

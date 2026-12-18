@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/omec-project/openapi/v2"
 	"github.com/omec-project/openapi/v2/models"
@@ -31,13 +32,21 @@ func postSMContextStatusNotification(ctx context.Context, uri string, request mo
 	return http.DefaultClient.Do(httpRequest)
 }
 
+// defaultStatusNotificationTimeout bounds one status notification, which http.DefaultClient does not.
+const defaultStatusNotificationTimeout = 5 * time.Second
+
+// statusNotificationTimeout is a variable only so that a test need not wait the full default.
+var statusNotificationTimeout = defaultStatusNotificationTimeout
+
 func SendSMContextStatusNotification(uri string) (*models.ProblemDetails, error) {
 	if uri != "" {
 		statusInfo := models.NewStatusInfo(models.RESOURCESTATUS_RELEASED)
 		request := models.NewSmContextStatusNotification(*statusInfo)
 
 		logger.CtxLog.Infoln("[SMF] Send SMContext Status Notification")
-		httpResp, localErr := postSMContextStatusNotification(context.Background(), uri, *request)
+		ctx, cancel := context.WithTimeout(context.Background(), statusNotificationTimeout)
+		defer cancel()
+		httpResp, localErr := postSMContextStatusNotification(ctx, uri, *request)
 		if httpResp != nil && httpResp.Body != nil {
 			defer func() {
 				if resCloseErr := httpResp.Body.Close(); resCloseErr != nil {

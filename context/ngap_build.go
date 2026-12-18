@@ -132,9 +132,13 @@ func buildAllocationAndRetentionPriority(qosFlow *models.QosData, sessRule *mode
 			if value := qosFlow.Arp.GetPriorityLevel(); value > 0 {
 				priorityLevel = int64(value)
 			}
+			// The flow's ARP replaces the authorized default one whole: a flag it leaves at its
+			// default value is not to be taken from the session rule.
+			preemptCap = ngapType.PreEmptionCapabilityPresentMayTriggerPreEmption
 			if qosFlow.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
 				preemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
 			}
+			preemptVul = ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
 			if qosFlow.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
 				preemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
 			}
@@ -253,7 +257,13 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 
 	// Initialise QosFlows with existing Ctxt QosFlows, if any
 	if len(ctx.SmPolicyData.SmCtxtQosData.QosData) > 0 {
-		qosAddFlows = ctx.SmPolicyData.SmCtxtQosData.QosData
+		// Not the ones whose flow was released with its last rule: only their QoS data is left.
+		qosAddFlows = make(map[string]*models.QosData, len(ctx.SmPolicyData.SmCtxtQosData.QosData))
+		for name, qosData := range ctx.SmPolicyData.SmCtxtQosData.QosData {
+			if !ctx.SmPolicyData.SmCtxtQosData.Released[name] {
+				qosAddFlows[name] = qosData
+			}
+		}
 	}
 
 	// PCF has provided some update
@@ -684,6 +694,13 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 
 	if len(modifyFlows) == 0 && !deleteOnly {
 		ctx.SubPduSessLog.Infof("modification names no QoS flows; asking the radio about the default flow %d", qfi)
+		// The default flow has the parameters of its QoS data, which binds its rules to it and has them
+		// apply, and the authorized default QoS only where that data has none (TS 23.503 clause 6.2.2.4):
+		// what the UE is told of the flow, and what the session records. A change of the authorized default
+		// QoS alone does not change the flow (TS 23.503 clause 6.1.3.2.4, NOTE 3).
+		if v := defaultFlow.GetVar5qi(); v > 0 {
+			qi = v
+		}
 		gbrInfo, err := buildGBRQosInformation(qi, defaultFlow, sessRule)
 		if err != nil {
 			ctx.SubPduSessLog.Errorf("default QoS flow %d has invalid GBR QoS parameters: %v", qfi, err)
@@ -698,12 +715,8 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 						FiveQI: ngapType.FiveQI{Value: int64(qi)},
 					},
 				},
-				AllocationAndRetentionPriority: ngapType.AllocationAndRetentionPriority{
-					PriorityLevelARP:        ngapType.PriorityLevelARP{Value: int64(priority)},
-					PreEmptionCapability:    ngapType.PreEmptionCapability{Value: arpPreemptCap},
-					PreEmptionVulnerability: ngapType.PreEmptionVulnerability{Value: arpPreemptVul},
-				},
-				GBRQosInformation: gbrInfo,
+				AllocationAndRetentionPriority: buildAllocationAndRetentionPriority(defaultFlow, sessRule),
+				GBRQosInformation:              gbrInfo,
 			},
 		}}
 	}
@@ -720,11 +733,9 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	// release. Without it the radio keeps a bearer for a flow the SMF and the UE have both
 	// dropped, and nothing says so: the uplink still has somewhere to arrive.
 	//
-	// Every deletion this SMF can produce today is an ordinary one, so every deletion is released.
-	// There is one shape that must not be -- a modification correcting a partial rejection, whose
-	// deletions are the flows the radio itself refused and therefore never established -- but
-	// nothing here builds one yet, and the exclusion belongs with the change that does rather than
-	// as an unreachable branch written in advance of it.
+	// A modification correcting a rejection is the exception: the flows it deletes are the ones the
+	// radio itself refused, and therefore never established, so they are not named. The established
+	// flows its withdrawn rules leave without a rule are (qos.PolicyUpdate.ReleaseOrphanedFlows).
 	//
 	// The default flow is named only when the decision itself deletes its QoS data: one left without
 	// a PCC rule is not orphaned (qos.PolicyUpdate.OrphanedFlows).
@@ -887,7 +898,7 @@ func releasedQosFlowItems(ctx *SMContext) []ngapType.QosFlowWithCauseItem {
 		return nil
 	}
 	update := ctx.SmPolicyUpdates[0]
-	if update == nil || update.Corrective {
+	if update == nil {
 		return nil
 	}
 
@@ -910,22 +921,19 @@ func releasedQosFlowItems(ctx *SMContext) []ngapType.QosFlowWithCauseItem {
 		})
 	}
 
-	if update.QosFlowUpdate == nil {
-		// A decision that deletes PCC rules and carries no QoS data leaves flows without a rule. The
-		// NAS descriptions name the same ones: told to drop the flow and not told to release the
-		// bearer, the UE and the radio would disagree.
-		for name, flow := range update.OrphanedFlows {
-			release(name, flow.GetQosId())
-		}
-
-		sort.Slice(items, func(i, j int) bool {
-			return items[i].QosFlowIdentifier.Value < items[j].QosFlowIdentifier.Value
-		})
-
-		return items
+	// A decision that deletes PCC rules or moves them can leave flows without a rule. The
+	// NAS descriptions name the same ones: told to drop the flow and not told to release the
+	// bearer, the UE and the radio would disagree.
+	for name, flow := range update.OrphanedFlows {
+		release(name, flow.GetQosId())
 	}
 
-	for qosID := range update.QosFlowUpdate.GetDeleted() {
+	// The flows a correction deletes are the ones the radio refused, which it never established.
+	var deleted map[string]*models.QosData
+	if !update.Corrective {
+		deleted = update.QosFlowUpdate.GetDeleted()
+	}
+	for qosID := range deleted {
 		// The committed entry, not the map key. A deletion arrives as an empty QosData, so the
 		// entry itself no longer carries its identifier -- but the session's committed state still
 		// does, under the same name, and that is where the flow being withdrawn is described.
@@ -973,6 +981,10 @@ func buildQosFlowToReleaseIE(items []ngapType.QosFlowWithCauseItem) ngapType.PDU
 // policyUpdateDeletesFlows reports whether the pending update withdraws QoS flows. It is what
 // separates a corrective modification, which names only deletions, from one that names nothing at
 // all — the two need opposite things from the radio.
+//
+// A change of the default flow is a change of its QoS data, which the update names as a modified
+// flow; a change of the authorized default QoS alone leaves the flow as it is (TS 23.503 clause
+// 6.2.2.4), so it does not make a deletion anything other than delete-only.
 func policyUpdateDeletesFlows(ctx *SMContext) bool {
 	if len(ctx.SmPolicyUpdates) == 0 {
 		return false
@@ -983,6 +995,10 @@ func policyUpdateDeletesFlows(ctx *SMContext) bool {
 	}
 	// A correction only withdraws, if only PCC rules on a flow that stays.
 	if update.Corrective {
+		return true
+	}
+
+	if len(update.OrphanedFlows) > 0 {
 		return true
 	}
 

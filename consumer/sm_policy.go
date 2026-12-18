@@ -233,14 +233,11 @@ const ruleReportTimeout = 5 * time.Second
 // failure code is the successful resource allocation the PCF asked to be told of, and carries its
 // policy control request trigger.
 //
-// The decision the PCF answers with is not applied, which is a limitation: TS 29.512 clause 4.2.4.2
-// has it carry the policies the PCF updated. A PCF may answer with all the policy it holds, a change
-// the radio has just refused included, and applying that would ask the radio again, be refused, and
-// report again without end. A PCC rule the answer removes is logged, as the session keeps it until the
-// PCF removes it in a notification.
-func SendSMPolicyAssociationUpdateRuleReports(smContext *smf_context.SMContext, reports []models.RuleReport) (int, error) {
+// It returns the decision the PCF answers with, which carries the policies the PCF updated (TS 29.512
+// clause 4.2.4.2) and is the caller's to apply.
+func SendSMPolicyAssociationUpdateRuleReports(smContext *smf_context.SMContext, reports []models.RuleReport) (*models.SmPolicyDecision, int, error) {
 	if smContext.SMPolicyClient == nil {
-		return http.StatusInternalServerError, fmt.Errorf("smContext not selected PCF")
+		return nil, http.StatusInternalServerError, fmt.Errorf("smContext not selected PCF")
 	}
 
 	var smPolicyUpdateData models.SmPolicyUpdateContextData
@@ -253,20 +250,21 @@ func SendSMPolicyAssociationUpdateRuleReports(smContext *smf_context.SMContext, 
 	}
 	smPolicyUpdateData.SetRuleReports(reports)
 
-	decision, statusCode, err := updateSMPolicyAssociation(smContext, smPolicyUpdateData, ruleReportTimeout)
-	if err != nil {
-		return statusCode, err
-	}
-
-	for ruleID, rule := range decision.GetPccRules() {
-		if rule.GetPccRuleId() == "" {
-			smContext.SubConsumerLog.Warnf("the PCF removed PCC rule %q in its answer to a rule report; the removal is not applied", ruleID)
-		}
-	}
-
-	return statusCode, nil
+	return updateSMPolicyAssociation(smContext, smPolicyUpdateData, ruleReportTimeout)
 }
 
+// defaultPolicyDeleteTimeout bounds one deletion of a policy association, as the reports to the PCF are.
+const defaultPolicyDeleteTimeout = 5 * time.Second
+
+// policyDeleteTimeout is a variable only so that a test can wait out a silent PCF without waiting the
+// full default.
+var policyDeleteTimeout = defaultPolicyDeleteTimeout
+
+// SendSMPolicyAssociationDelete terminates the session's policy association (TS 29.512 clause 4.2.5.2).
+//
+// Bounded: its callers are releasing the session and hold SMLock, and the generated client has no timeout
+// of its own. A PCF that never answered would keep the session, its addresses and its user plane for
+// good. The release goes on without the answer.
 func SendSMPolicyAssociationDelete(smContext *smf_context.SMContext, smDelReq *models.ReleaseSmContextRequest) (int, error) {
 	// A session released before ever getting a PCF policy client (e.g. caught mid-establishment)
 	// has nothing to tear down. This is a successful no-op, not an error: callers such as
@@ -305,7 +303,9 @@ func SendSMPolicyAssociationDelete(smContext *smf_context.SMContext, smDelReq *m
 	smPolicyID := fmt.Sprintf("%s-%d", smContext.Supi, smContext.PDUSessionID)
 
 	// Send to  PCF
-	apiDeleteSMPolicyRequest := smContext.SMPolicyClient.IndividualSMPolicyDocumentAPI.DeleteSMPolicy(context.Background(), smPolicyID)
+	ctx, cancel := context.WithTimeout(context.Background(), policyDeleteTimeout)
+	defer cancel()
+	apiDeleteSMPolicyRequest := smContext.SMPolicyClient.IndividualSMPolicyDocumentAPI.DeleteSMPolicy(ctx, smPolicyID)
 	apiDeleteSMPolicyRequest = apiDeleteSMPolicyRequest.SmPolicyDeleteData(smPolicyDelData)
 	if httpRsp, err := smContext.SMPolicyClient.IndividualSMPolicyDocumentAPI.DeleteSMPolicyExecute(apiDeleteSMPolicyRequest); err != nil {
 		logger.ConsumerLog.Warnf("smf policy delete failed, [%v] ", err.Error())

@@ -17,10 +17,27 @@ type PolicyUpdate struct {
 	TCUpdate       *TrafficControlUpdate
 	CondDataUpdate *CondDataUpdate
 
-	// OrphanedFlows are the QoS flows left without a PCC rule by a decision that deletes rules and says
-	// nothing of QoS data. The UE and the radio are told to drop them. The QoS data itself stays on the
-	// record, as the PCF has not deleted it.
+	// OrphanedFlows are the QoS flows left without a PCC rule by a decision that deletes their rules or
+	// moves them to other flows, and does not delete their QoS data. The UE and the radio are told to drop
+	// them. The QoS data itself stays on the record, as the PCF has not deleted it.
 	OrphanedFlows map[string]*models.QosData
+
+	// recreatedFlows names the released flows the update creates again, in QosFlowUpdate. The PCF
+	// provided their QoS data before, so it outlives a refusal of the flow (RemoveFlows).
+	recreatedFlows map[string]bool
+
+	// recordedQosData is the QoS data that changes on the record alone, because the UE and the radio do
+	// not have its flow, or are told to drop it: what it is now, or nil when the PCF deleted it.
+	recordedQosData map[string]*models.QosData
+
+	// decided is the policy of the session with the update applied. A report of the update's outcome is
+	// answered with respect to it (ReportAnswer).
+	decided decidedPolicy
+
+	// ruleQosData is the QoS data the rules the update adds or changes refer to, by name, as the session
+	// will have it. A decision need not repeat QoS data it has provided before (TS 29.512 clause
+	// 4.2.6.2.1), so it is not always in the decision.
+	ruleQosData map[string]*models.QosData
 
 	// relevant SM Policy Decision from PCF
 	SmPolicyDecision *models.SmPolicyDecision
@@ -28,8 +45,18 @@ type PolicyUpdate struct {
 	// Corrective marks an update produced by RemoveFlows rather than by the PCF: the realignment
 	// that follows a partial rejection, withdrawing the flows the radio refused. The flows it
 	// deletes were never established at the radio, so unlike an ordinary deletion it has nothing
-	// to ask the radio to release.
+	// to ask the radio to release for them. Only the established flows its withdrawn rules leave
+	// without a rule are released (ReleaseOrphanedFlows).
 	Corrective bool
+
+	// AnswersReport marks an update the PCF decided in its answer to a report of PCC rule outcomes, and
+	// not in a notification. What its own report is answered with is applied only where it removes
+	// something, so that the two cannot go on prompting each other.
+	AnswersReport bool
+
+	// AnsweredRules are the PCC rules reported on in the chain of reports and answers an update that
+	// AnswersReport belongs to, before its own report (ReportedRules).
+	AnsweredRules map[string]bool
 }
 
 type SmCtxtPolicyData struct {
@@ -61,6 +88,21 @@ type SmCtxtQosData struct {
 	// on the record for it is not known to be what the radio enforces, so a decision that repeats it
 	// is a change to make and not one already in force.
 	Unconfirmed map[string]bool
+
+	// Released names the QoS data whose flow was released with its last PCC rule, and not created since:
+	// a rule using it again can have been refused by the radio. The PCF has not
+	// deleted the data, and can refer to it again without repeating it (TS 29.512 clause 4.2.6.1);
+	// the flow then has to be created anew.
+	Released map[string]bool
+}
+
+// markReleased records that the flow of the named QoS data is gone from the UE and the radio.
+func (obj *SmCtxtQosData) markReleased(name string) {
+	if obj.Released == nil {
+		obj.Released = make(map[string]bool)
+	}
+	obj.Released[name] = true
+	delete(obj.Unconfirmed, name)
 }
 
 // MarkUnconfirmed records that the radio is not known to enforce the named QoS data.
@@ -149,9 +191,10 @@ func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *mode
 
 	// Pcc Rules update
 	update.PccRuleUpdate = GetPccRulesUpdate(smPolicyDecision.GetPccRules(), smCtxtPolData.SmCtxtPccRules.PccRules)
-	if update.QosFlowUpdate == nil {
-		update.OrphanedFlows = orphanedFlows(smCtxtPolData, update.PccRuleUpdate)
-	}
+	update.OrphanedFlows = orphanedFlows(smCtxtPolData, update.PccRuleUpdate, update.QosFlowUpdate)
+	update.resolveRuleQosData(smCtxtPolData)
+	update.settleReleasedFlows(smCtxtPolData.SmCtxtQosData.Released)
+	update.decided = policyDecidedBy(smPolicyDecision, smCtxtPolData)
 
 	// Session Rules update
 	update.SessRuleUpdate = GetSessionRulesUpdate(smPolicyDecision.GetSessRules(),
@@ -190,6 +233,18 @@ func CommitSmPolicyDecision(smCtxtPolData *SmCtxtPolicyData, smPolicyUpdate *Pol
 	// Update Qos Flows
 	if smPolicyUpdate.QosFlowUpdate != nil {
 		CommitQosFlowDescUpdate(smCtxtPolData, smPolicyUpdate.QosFlowUpdate)
+	}
+	for name := range smPolicyUpdate.OrphanedFlows {
+		smCtxtPolData.SmCtxtQosData.markReleased(name)
+	}
+	for name, qosData := range smPolicyUpdate.recordedQosData {
+		if qosData == nil {
+			delete(smCtxtPolData.SmCtxtQosData.QosData, name)
+			delete(smCtxtPolData.SmCtxtQosData.Released, name)
+			continue
+		}
+		smCtxtPolData.SmCtxtQosData.QosData[name] = qosData
+		smCtxtPolData.SmCtxtQosData.markReleased(name)
 	}
 
 	// Update PCC Rules

@@ -118,12 +118,13 @@ func TestSessionQerRefusesADefaultFlowThatIsNotAQfi(t *testing.T) {
 	}
 }
 
-// A session whose only PCC rule has no usable identifier would be accepted with no QoS rule at all.
-func TestEstablishmentAcceptIsNotBuiltWithoutAUsableQosRule(t *testing.T) {
+// A PCC rule with no usable identifier would be left out of the Accept while the user plane and the radio
+// are given its flow, so the session is not accepted, whether or not its other rules can be built.
+func TestEstablishmentAcceptIsNotBuiltWithAnUnusableRuleIdentifier(t *testing.T) {
 	for _, tc := range []struct {
-		ruleID  string
+		ruleIDs []string
 		wantErr bool
-	}{{"1", false}, {"default-rule", true}} {
+	}{{[]string{"1"}, false}, {[]string{"default-rule"}, true}, {[]string{"1", "voice"}, true}} {
 		ctx := modifyingContext(t, nil)
 		ctx.Snssai = models.NewSnssai(1)
 		ctx.PDUAddress = &UeIpAddr{}
@@ -131,17 +132,21 @@ func TestEstablishmentAcceptIsNotBuiltWithoutAUsableQosRule(t *testing.T) {
 		flowInfo := models.NewFlowInformation()
 		flowInfo.SetPackFiltId("1")
 		flowInfo.SetFlowDescription("permit out ip from any to assigned")
-		pccRule := models.NewPccRule(tc.ruleID)
-		pccRule.SetRefQosData([]string{"1"})
-		pccRule.SetFlowInfos([]models.FlowInformation{*flowInfo})
+		pccRules := make(map[string]*models.PccRule)
+		for _, ruleID := range tc.ruleIDs {
+			pccRule := models.NewPccRule(ruleID)
+			pccRule.SetRefQosData([]string{"1"})
+			pccRule.SetFlowInfos([]models.FlowInformation{*flowInfo})
+			pccRules[ruleID] = pccRule
+		}
 
 		decision := models.NewSmPolicyDecision()
-		decision.SetPccRules(map[string]*models.PccRule{tc.ruleID: pccRule})
+		decision.SetPccRules(pccRules)
 		decision.SetQosDecs(ctx.SmPolicyData.SmCtxtQosData.QosData)
 		ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
 
 		if _, err := BuildGSMPDUSessionEstablishmentAccept(ctx); (err != nil) != tc.wantErr {
-			t.Errorf("PCC rule %q: error = %v, want one: %v", tc.ruleID, err, tc.wantErr)
+			t.Errorf("PCC rules %v: error = %v, want one: %v", tc.ruleIDs, err, tc.wantErr)
 		}
 	}
 }

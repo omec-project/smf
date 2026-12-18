@@ -75,19 +75,17 @@ func abortModificationOnStatusLocked(smContext *context.SMContext, pti, cause ui
 // releaseLocallyLocked releases a PDU session the UE does not have, without NAS signalling to it (TS
 // 24.501 clause 6.5.3, cause #43). The policy association, the user plane and the context are
 // removed, the radio is asked to release its resources, and the AMF is told that the session is gone.
-// The caller holds SMLock.
+// The caller holds SMLock, so neither the PCF nor the user plane is waited for without a bound: the
+// session goes whether or not they answer.
+//
+// A modification whose Command is not sent yet does not hold it back. It is a correction waiting to
+// start: the status is handled in the session's transaction slot, which a modification that is being
+// programmed holds itself, so no other exchange is on the session's one PFCP channel. The correction
+// finds the session released when its turn comes, and is dropped (ApplyModification).
 func releaseLocallyLocked(smContext *context.SMContext, response *models.UpdateSmContext200Response) {
 	if smContext.SMContextState == context.SmStateRelease {
 		return
 	}
-	// The modification is waiting for the user plane on the session's one PFCP channel, which the
-	// release would wait on as well. Its Command is still to be sent, and the UE answers that one with
-	// the same status.
-	if smContext.NwModificationPending && smContext.NwModificationUnsent {
-		smContext.SubPduSessLog.Warnln("PDUSessionSMContextUpdate, a modification is being programmed; leaving the release to the UE's answer to its Command")
-		return
-	}
-
 	smContext.SubPduSessLog.Warnln("PDUSessionSMContextUpdate, the UE does not have this PDU session; releasing it locally")
 	smContext.StopT3591()
 
@@ -95,7 +93,7 @@ func releaseLocallyLocked(smContext *context.SMContext, response *models.UpdateS
 
 	if smContext.Tunnel != nil {
 		smContext.ChangeState(context.SmStatePfcpRelease)
-		if err := SendPfcpSessionReleaseReq(smContext); err != nil {
+		if err := releaseTunnelBounded(smContext); err != nil {
 			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, PFCP session release failed: %v", err)
 		}
 		addN2ReleaseCommand(smContext, response)

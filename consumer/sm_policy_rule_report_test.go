@@ -5,6 +5,7 @@ package consumer
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
@@ -32,7 +33,7 @@ func TestRuleReportsCarryTheAllocationTriggerOnlyForAnAllocation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server, paths, bodies := pcfStub(t, http.StatusOK)
 
-			if _, err := SendSMPolicyAssociationUpdateRuleReports(smContextWithPCF(t, server), tc.reports); err != nil {
+			if _, _, err := SendSMPolicyAssociationUpdateRuleReports(smContextWithPCF(t, server), tc.reports); err != nil {
 				t.Fatalf("report failed: %v", err)
 			}
 
@@ -50,12 +51,33 @@ func TestRuleReportsCarryTheAllocationTriggerOnlyForAnAllocation(t *testing.T) {
 	}
 }
 
+// What the PCF changes in its answer is handed to the caller, a removal as the entry with nothing in it
+// that the rest of the SMF reads as one.
+func TestTheAnswerToRuleReportsIsReturned(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte(`{"pccRules":{"5":null}}`)); err != nil {
+			t.Errorf("write the answer: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	decision, _, err := SendSMPolicyAssociationUpdateRuleReports(smContextWithPCF(t, server),
+		[]models.RuleReport{*models.NewRuleReport([]string{"2"}, models.RULESTATUS_ACTIVE)})
+	if err != nil {
+		t.Fatalf("report failed: %v", err)
+	}
+	if rule, ok := decision.GetPccRules()["5"]; !ok || rule.GetPccRuleId() != "" {
+		t.Errorf("PCC rules in the answer = %v, want the removal of rule 5", decision.GetPccRules())
+	}
+}
+
 func TestRuleReportsWithoutAPCFAreAnError(t *testing.T) {
 	server, _, _ := pcfStub(t, http.StatusOK)
 	smContext := smContextWithPCF(t, server)
 	smContext.SMPolicyClient = nil
 
-	if _, err := SendSMPolicyAssociationUpdateRuleReports(smContext, nil); err == nil {
+	if _, _, err := SendSMPolicyAssociationUpdateRuleReports(smContext, nil); err == nil {
 		t.Error("no error for a session with no PCF")
 	}
 }
