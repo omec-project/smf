@@ -168,6 +168,14 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 			RecoveryTimeStamp: recoveryTimestamp,
 		}
 		upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
+
+		// upfadapter passes the UPF's response through unchanged, IE for IE, so the features here
+		// are the UPF's own.
+		if err := ies.RecordUPFunctionFeatures(upf, rsp.UPFunctionFeatures); err != nil {
+			logger.PfcpLog.Warnf("failed to get UPFunctionFeatures: %+v", err)
+			return
+		}
+		logger.PfcpLog.Debugf("handle PFCP Association Setup success Response, UPFunctionFeatures= %+v", upf.UPFunctionFeatures)
 	}
 }
 
