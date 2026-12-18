@@ -53,6 +53,22 @@ func craftReleaseRequest(t *testing.T, pduSessionID int32, pti uint8) []byte {
 // The retry exists because the UE never saw the first PDU Session Release Command (TS 24.501
 // clause 6.3.3.3), so ignoring it silently would leave the UE retransmitting until it gives up
 // and the context stuck in SmStateInActivePending; the fix must also resend that Command.
+// stopT3592OnCleanup stops the T3592 a release starts for sm, which the test does not remove: left
+// running, its last expiry would release the session locally while a later test runs.
+func stopT3592OnCleanup(t *testing.T, sm *smf_context.SMContext) {
+	t.Helper()
+	t.Cleanup(func() {
+		sm.SMLock.Lock()
+		timer := sm.T3592
+		sm.T3592 = nil
+		sm.SMLock.Unlock()
+		// Outside SMLock: Stop waits for a callback in flight, which takes it.
+		if timer != nil {
+			timer.Stop()
+		}
+	})
+}
+
 func TestRetransmittedReleaseRequestAgainstATornDownSessionDoesNotReactivate(t *testing.T) {
 	const pduSessionID = int32(10)
 
@@ -74,6 +90,7 @@ func TestRetransmittedReleaseRequestAgainstATornDownSessionDoesNotReactivate(t *
 		SubGsmLog:     zap.NewNop().Sugar(),
 		SubFsmLog:     zap.NewNop().Sugar(),
 	}
+	stopT3592OnCleanup(t, sm)
 
 	file, err := os.CreateTemp(t.TempDir(), "n1sm")
 	if err != nil {
@@ -235,6 +252,7 @@ func TestFirstReleaseFromActiveReachesInActivePendingAndRetransmissionResendsCom
 		SubGsmLog:                zap.NewNop().Sugar(),
 		SubFsmLog:                zap.NewNop().Sugar(),
 	}
+	stopT3592OnCleanup(t, sm)
 
 	// Buffered channel: queue the verdict before the blocking read inside SendPfcpSessionReleaseReq
 	// reaches it, so the real release path completes synchronously with no PFCP peer involved.
@@ -323,6 +341,7 @@ func TestReleaseSmContextInActivePendingCompletesCleanup(t *testing.T) {
 		SubGsmLog:                zap.NewNop().Sugar(),
 		SubFsmLog:                zap.NewNop().Sugar(),
 	}
+	stopT3592OnCleanup(t, sm)
 
 	// Buffered channel: queue the verdict before the blocking read inside SendPfcpSessionReleaseReq
 	// reaches it, so the NAS release path completes synchronously with no PFCP peer involved.

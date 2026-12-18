@@ -72,3 +72,37 @@ func TestAPagingFailureWithNothingPendingEndsAsBefore(t *testing.T) {
 		t.Errorf("a paging failure left the session in %s, want %s", sm.SMContextState, smf_context.SmStateInit)
 	}
 }
+
+// Nor a release whose Command awaits the UE's answer: the session keeps the state it waits in, where
+// the Release Complete is handled, and the paging failure sends the user plane nothing.
+func TestAPagingFailureLeavesAPendingReleaseAnswerable(t *testing.T) {
+	prevConfig := factory.SmfConfig
+	t.Cleanup(func() { factory.SmfConfig = prevConfig })
+	disabled := false
+	factory.SmfConfig = factory.Config{
+		Configuration: &factory.Configuration{KafkaInfo: factory.KafkaInfo{EnableKafka: &disabled}},
+	}
+	sm := &smf_context.SMContext{
+		SubFsmLog:     zap.NewNop().Sugar(),
+		SubCtxLog:     zap.NewNop().Sugar(),
+		SubPduSessLog: zap.NewNop().Sugar(),
+		// A tunnel, as a release after a failed modification keeps one: a paging failure would
+		// otherwise program the user plane to drop.
+		Tunnel: &smf_context.UPTunnel{DataPathPool: smf_context.DataPathPool{}},
+	}
+	sm.SMContextState = smf_context.SmStateActive
+	sm.NwReleasePending = true
+
+	txn := transaction.NewTransaction(nil, nil, svcmsgtypes.N1N2MessageTransferFailureNotification)
+	txn.Ctxt = sm
+	if err := HandleEvent(sm, SmEventPduSessN1N2TransferFailureIndication, SmEventData{Txn: txn}); err != nil {
+		t.Fatalf("handling the paging failure: %v", err)
+	}
+
+	if sm.SMContextState != smf_context.SmStateActive {
+		t.Errorf("a paging failure during a release left the session in %s, where its Release Complete is not handled", sm.SMContextState)
+	}
+	if sm.Tunnel == nil || !sm.NwReleasePending {
+		t.Error("a paging failure changed a session whose release is pending")
+	}
+}

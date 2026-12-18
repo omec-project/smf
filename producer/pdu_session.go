@@ -535,8 +535,9 @@ func HandlePDUSessionSMContextUpdate(eventData any) error {
 			smContext.ChangeState(smf_context.SmStatePfcpRelease)
 			smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, SMContextState Change State:", smContext.SMContextState.String())
 
-			// Initiate PFCP Release
-			if err = SendPfcpSessionReleaseReq(smContext); err != nil {
+			// Initiate PFCP Release. Bounded, as the Command that answers the UE and T3592 wait on it:
+			// a deletion whose verdict never comes must not hold them, and the session, for good.
+			if err = releaseTunnelBounded(smContext); err != nil {
 				smContext.SubCtxLog.Errorf("pfcp session release error: %v ", err.Error())
 			}
 
@@ -567,6 +568,14 @@ func HandlePDUSessionSMContextUpdate(eventData any) error {
 
 				// Form Modify err rsp
 				httpResponse = makePduCtxtModifyErrRsp(smContext, err.Error())
+				// This answer goes to the AMF, and the PDU Session Release Command in it starts the
+				// network-requested release procedure (TS 24.501 subclause 6.3.3.2). Started here
+				// and not in makePduCtxtModifyErrRsp, which also answers the PCF's notification,
+				// whose Command reaches no UE. The PFCP work is over, so T3592 starts now.
+				if body, ok := httpResponse.Body.(*models.UpdateSmContext400Response); ok && body.HasBinaryDataN1SmMessage() &&
+					beginReleaseLocked(smContext, smf_context.PTI) {
+					startT3592Locked(smContext)
+				}
 
 				/*
 					// TODO: Add Ctxt cleanup if PFCP response is context not found,
@@ -629,6 +638,12 @@ func HandlePDUSessionSMContextUpdate(eventData any) error {
 		}
 	}
 
+	// The answer carrying the release's first Command is ready to go to the AMF, and no PFCP work
+	// is left: T3592 starts now (see pfcpAction.armT3592). Not for a session removed meanwhile.
+	if pfcpAction.armT3592 && smContext.NwReleasePending && smContext.SMContextState != smf_context.SmStateRelease {
+		startT3592Locked(smContext)
+	}
+
 	txn.Rsp = httpResponse
 	return nil
 }
@@ -637,7 +652,9 @@ func makePduCtxtModifyErrRsp(smContext *smf_context.SMContext, errStr string) *h
 	problemDetail := smferrors.NewExtProblemDetailsWithCause(errStr, http.StatusServiceUnavailable, errStr, "UPF_NOT_RESPONDING")
 	var n1buf, n2buf []byte
 	var err error
-	if n1buf, err = smf_context.BuildGSMPDUSessionReleaseCommand(smContext); err != nil {
+	// The network starts this release, not the UE: TS 24.501 subclause 6.3.3.2 has its Command carry
+	// "No procedure transaction identity assigned", not the PTI of whatever the UE last asked.
+	if n1buf, err = smf_context.BuildGSMPDUSessionReleaseCommandWithPTI(smContext, smf_context.PTI); err != nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build GSM PDUSessionReleaseCommand failed: %+v", err)
 	}
 
@@ -1047,6 +1064,17 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 
 	smContext.SubPduSessLog.Infoln("in HandlePduSessN1N2TransFailInd, N1N2 Transfer Failure Notification received")
 
+	// A session whose release is pending is not reprogrammed for a paging failure: the release goes
+	// on (TS 24.501 subclause 6.3.3.5), and T3592 repeats its Command or ends it locally.
+	smContext.SMLock.Lock()
+	releasing := smContext.NwReleasePending
+	smContext.SMLock.Unlock()
+	if releasing {
+		smContext.SubPduSessLog.Infoln("the session's release is pending; answering the notification without a PFCP modification")
+		txn.Rsp = &httpwrapper.Response{Status: http.StatusNoContent}
+		return nil
+	}
+
 	var httpResponse *httpwrapper.Response
 
 	// Set only once a modification is actually on its way to the UPF: every path that
@@ -1187,15 +1215,11 @@ func HandlePFCPResponse(smContext *smf_context.SMContext,
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification Timeout")
 
 		problemDetail := smferrors.NewExtProblemDetailsWithCause("PFCP Session Mod Timeout", http.StatusGatewayTimeout, "PFCP Session Modification Timeout", "UPF_NOT_RESPONDING")
-		var n1buf, n2buf []byte
-		var err error
-		if n1buf, err = smf_context.BuildGSMPDUSessionReleaseCommand(smContext); err != nil {
-			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build GSM PDUSessionReleaseCommand failed: %+v", err)
-		}
 
-		if n2buf, err = smf_context.BuildPDUSessionResourceReleaseCommandTransfer(smContext); err != nil {
-			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSessionResourceReleaseCommandTransfer failed: %+v", err)
-		}
+		// The release is recorded, and stored, before the user plane is deleted: a restart in between
+		// then resumes it and accepts its Release Complete, instead of finding a session whose user
+		// plane is gone and to which no Command will ever be sent.
+		begun := beginReleaseByTransfer(smContext)
 
 		// The release state, not the modification state: this branch releases the session, and the
 		// deletion answers it waits on below are delivered only to a session in SmStatePfcpRelease.
@@ -1205,25 +1229,11 @@ func HandlePFCPResponse(smContext *smf_context.SMContext,
 		smContext.ChangeState(smf_context.SmStatePfcpRelease)
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, SMContextState Change State:", smContext.SMContextState.String())
 
-		tmpFile, err := util.CreatePayloadTempFile(n1buf)
-		if err != nil {
-			smContext.SubPduSessLog.Errorln(err)
-		}
-		tmpFile1, err1 := util.CreatePayloadTempFile(n2buf)
-		if err1 != nil {
-			smContext.SubPduSessLog.Errorln(err1)
-		}
+		// The answer goes back to the AMF's failure notification, whose callback answers with an empty
+		// 204 and reads nothing of it. It carries no Release Command: one staged here reached no UE,
+		// and its payload files were never removed. The Command goes by transfer, below.
 		jsonData := models.NewSmContextUpdateError(problemDetail)
 		responseBody := models.NewUpdateSmContext400Response()
-		if tmpFile != nil {
-			jsonData.SetN1SmMsg(models.RefToBinaryData{ContentId: smf_context.PDU_SESS_REL_CMD})
-			responseBody.SetBinaryDataN1SmMessage(tmpFile)
-		}
-		if tmpFile1 != nil {
-			jsonData.SetN2SmInfo(models.RefToBinaryData{ContentId: smf_context.PDU_SESS_REL_CMD})
-			jsonData.SetN2SmInfoType(models.N2SMINFOTYPE_PDU_RES_REL_CMD)
-			responseBody.SetBinaryDataN2SmInformation(tmpFile1)
-		}
 		responseBody.SetJsonData(*jsonData)
 
 		httpResponse = &httpwrapper.Response{
@@ -1231,9 +1241,18 @@ func HandlePFCPResponse(smContext *smf_context.SMContext,
 			Body:   responseBody, // Depends on the reason why N4 fail
 		}
 
-		err = SendPfcpSessionReleaseReq(smContext)
+		// Bounded, as the Command sent below waits on it.
+		err := releaseTunnelBounded(smContext)
 		if err != nil {
 			smContext.SubCtxLog.Errorf("pfcp session release error: %v ", err.Error())
+		}
+
+		// The Command goes through the N1N2 message transfer, with T3592 supervising it, and the
+		// session waits for the UE's answer in SmStateInActivePending, as after a UE-requested
+		// release, where its Release Complete is handled.
+		smContext.ChangeState(smf_context.SmStateInActivePending)
+		if begun {
+			queueFirstReleaseCommand(smContext)
 		}
 
 	default:

@@ -73,6 +73,39 @@ func NewTimer(d time.Duration, maxRetryTimes int,
 	return t
 }
 
+// NewRestartingTimer is NewTimer with the interval restarted after each expiry's callback returns,
+// rather than kept on a fixed ticker. A retransmission that spends most of an interval finding a
+// peer to send through then still gives the receiver a whole interval to answer the copy before the
+// next expiry -- and, after the last copy, before cancelFunc gives up. Stop and Cancel behave as for
+// NewTimer.
+func NewRestartingTimer(d time.Duration, maxRetryTimes int,
+	expiredFunc func(expireTimes int32),
+	cancelFunc func(),
+) *Timer {
+	t := &Timer{}
+	t.maxRetryTimes.Store(int32(maxRetryTimes))
+	t.done = make(chan bool, 1)
+
+	t.wg.Go(func() {
+		for {
+			interval := time.NewTimer(d)
+			select {
+			case <-t.done:
+				interval.Stop()
+				return
+			case <-interval.C:
+				if t.expireTimes.Add(1) > t.maxRetryTimes.Load() {
+					cancelFunc()
+					return
+				}
+				expiredFunc(t.ExpireTimes())
+			}
+		}
+	})
+
+	return t
+}
+
 // MaxRetryTimes returns the max retry times of the timer.
 func (t *Timer) MaxRetryTimes() int32 {
 	return t.maxRetryTimes.Load()

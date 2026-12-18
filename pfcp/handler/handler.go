@@ -912,7 +912,15 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 	if malformedReport {
 		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, req.MessageTypeName(), "In", "Failure", missingMandatoryIE)
 	}
-	if !malformedReport && smContext.UpCnxState == models.UPCNXSTATE_DEACTIVATED && req.ReportType.HasDLDR() {
+	// A session whose release awaits the UE's answer is not given radio resources again (TS 24.501
+	// subclause 6.3.3.5 item d): its downlink data is dropped, with the rejection above. A release
+	// that followed a failed modification can leave the session with its tunnel and its user plane
+	// connection marked deactivated.
+	releasing := smContext.NwReleasePending
+	if releasing {
+		smContext.SubPfcpLog.Infoln("PFCP Session Report Request for a session being released; dropping its buffered downlink data")
+	}
+	if !malformedReport && !releasing && smContext.UpCnxState == models.UPCNXSTATE_DEACTIVATED && req.ReportType.HasDLDR() {
 		downlinkServiceInfo, err := req.DownlinkDataReport.DownlinkDataServiceInformation()
 		if err != nil {
 			logger.PfcpLog.Warnln("DownlinkDataServiceInformation not found in DownlinkDataReport")

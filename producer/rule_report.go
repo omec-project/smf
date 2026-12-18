@@ -94,9 +94,12 @@ func applyReportAnswer(smContext *smfContext.SMContext, update *qos.PolicyUpdate
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	// Released, or being released, meanwhile: its policy goes with it. The mark of a failed revert keeps
-	// modifications off the session, as it does for a notification.
-	if smContext.Tunnel == nil || smContext.RevertFailed || isSmContextInactive(smContext.CurrentState()) {
+	// Released, or being released, meanwhile: its policy goes with it. A release that followed a failed
+	// modification leaves the session in SmStateActive with its tunnel, so it is told by its pending
+	// release, not its state. The mark of a failed revert keeps modifications off the session, as it
+	// does for a notification.
+	if smContext.Tunnel == nil || smContext.RevertFailed || smContext.NwReleasePending ||
+		isSmContextInactive(smContext.CurrentState()) {
 		return
 	}
 

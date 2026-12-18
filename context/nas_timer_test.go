@@ -114,3 +114,47 @@ func TestEffectiveT3591(t *testing.T) {
 		})
 	}
 }
+
+// T3592 takes the values T3591 does (TS 24.501 table 10.3.2), by the same precedence.
+func TestResolveT3592(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cfg        *factory.TimerValue
+		extended   bool
+		wantValue  time.Duration
+		wantSource NasTimerSource
+	}{
+		"configured value overrides the indication": {&factory.TimerValue{ExpireTime: 30 * time.Second}, true, 30 * time.Second, NasTimerSourceConfig},
+		"indication selects the satellite value":    {&factory.TimerValue{}, true, 22 * time.Second, NasTimerSourceIndication},
+		"terrestrial value otherwise":               {nil, false, 16 * time.Second, NasTimerSourceDefault},
+	} {
+		t.Run(name, func(t *testing.T) {
+			value, source := ResolveT3592(tc.cfg, tc.extended)
+			if value != tc.wantValue || source != tc.wantSource {
+				t.Errorf("ResolveT3592 = %s from %s, want %s from %s", value, source, tc.wantValue, tc.wantSource)
+			}
+		})
+	}
+}
+
+// An absent T3592 block means the timer runs with the retransmissions NOTE 1 of the table gives;
+// only an explicit enable: false turns it off.
+func TestEffectiveT3592(t *testing.T) {
+	disabled := false
+	for name, tc := range map[string]struct {
+		cfg         *factory.TimerValue
+		wantEnabled bool
+		wantRetries int
+	}{
+		"absent block":     {nil, true, 4},
+		"empty block":      {&factory.TimerValue{}, true, 4},
+		"explicit retries": {&factory.TimerValue{MaxRetryTimes: 2}, true, 2},
+		"explicit disable": {&factory.TimerValue{Enable: &disabled}, false, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			enabled, retries := EffectiveT3592(tc.cfg)
+			if enabled != tc.wantEnabled || retries != tc.wantRetries {
+				t.Errorf("EffectiveT3592 = %v, %d; want %v, %d", enabled, retries, tc.wantEnabled, tc.wantRetries)
+			}
+		})
+	}
+}

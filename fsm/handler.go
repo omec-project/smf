@@ -258,13 +258,19 @@ func HandleStateActiveEventPduSessN1N2TransFailInd(event SmEvent, eventData *SmE
 	// SmStateInit it was dropped while T3591 ran on, and the modification was abandoned although the
 	// UE had applied it. The same holds once the UE has completed and the radio has not answered
 	// (RanAnswerPending): its answer comes on the same update path, and in SmStateInit a refusal would
-	// go uncorrected and a held decision be dropped. A paging failure that started a release
-	// (SmStatePfcpRelease), or one with no modification pending, still ends in SmStateInit, as it did
-	// before.
+	// go uncorrected and a held decision be dropped. A paging failure with neither a modification nor
+	// a release pending still ends in SmStateInit, as it did before.
+	// Nor does it end a release whose Command awaits the UE's answer: the session keeps the state it
+	// waits in, where the Release Complete is handled -- SmStateActive for a release that followed a
+	// failed modification, SmStateInActivePending for one the paging failure itself started.
 	smCtxt.SMLock.Lock()
 	modifying := (smCtxt.NwModificationPending || smCtxt.RanAnswerPending) &&
 		smCtxt.SMContextState == smf_context.SmStateActive
+	releasing, state := smCtxt.NwReleasePending, smCtxt.SMContextState
 	smCtxt.SMLock.Unlock()
+	if releasing {
+		return state, nil
+	}
 	if modifying {
 		return smf_context.SmStateActive, nil
 	}

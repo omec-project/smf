@@ -4,6 +4,7 @@
 package context
 
 import (
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -259,6 +260,11 @@ func admitAgainst(smContext *SMContext, current string) *SMContext {
 	return nil
 }
 
+// StoredByRef is storedByRef, for the producer.
+func StoredByRef(ref string) bool {
+	return storedByRef(ref)
+}
+
 // storedByRef reports whether a session document is still stored. A lookup that fails is taken as
 // stored: releasing a session twice does no harm, and missing a release leaves it stored.
 func storedByRef(ref string) bool {
@@ -329,4 +335,63 @@ func ReleaseStoredSessions(identifier string, pduSessionID int32) {
 // read without SMLock.
 func (smContext *SMContext) RestoredFromStore() bool {
 	return smContext.restoredFromStore
+}
+
+// releasePendingFilterKey and releaseOwnerFilterKey are the stored fields that mark a session whose
+// release is pending (SMContext.NwReleasePending) and the instance that started it
+// (SMContext.ReleaseOwner).
+const (
+	releasePendingFilterKey = "nwReleasePending"
+	releaseOwnerFilterKey   = "releaseOwner"
+)
+
+// ReleaseOwnerID is this instance's identity as the owner of the releases it starts: its host name,
+// which the DRSM registration uses as the pod's name too, from HOSTNAME or, where the environment
+// does not set it, from the system. It is the same across a restart of the instance and differs
+// between instances running at once. Empty when neither gives one; no release is then resumed as
+// this instance's, since every instance without an identity would match.
+func ReleaseOwnerID() string {
+	if name := os.Getenv("HOSTNAME"); name != "" {
+		return name
+	}
+	name, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+// StoredRefsWithReleasePending lists the sessions stored with their release pending that owner
+// started.
+func StoredRefsWithReleasePending(owner string) ([]string, error) {
+	docs, err := mongoapi.CommonDBClient.RestfulAPIGetMany(SmContextDataColl,
+		bson.M{releasePendingFilterKey: true, releaseOwnerFilterKey: owner})
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		var s storedStamp
+		if err := gojson.Unmarshal(mapToByte(doc), &s); err != nil || s.Ref == "" {
+			logger.DataRepoLog.Warnf("a session stored with its release pending could not be read: %v", err)
+			continue
+		}
+		refs = append(refs, s.Ref)
+	}
+	return refs, nil
+}
+
+// settleRestoredRelease puts a session restored with its release pending in a state that answers
+// both an update -- the UE's Release Complete -- and the AMF's release request. A release is stored
+// as it starts, and the state it was stored in can be a step of the release itself, such as
+// SmStatePfcpModify or SmStatePfcpRelease, which answer neither: no exchange of that step survives a
+// restart. SmStateInActivePending is the state a release waits for the UE's answer in.
+func (smContext *SMContext) settleRestoredRelease() {
+	if !smContext.NwReleasePending {
+		return
+	}
+	switch smContext.SMContextState {
+	case SmStatePfcpModify, SmStatePfcpRelease, SmStateModify:
+		smContext.SMContextState = SmStateInActivePending
+	}
 }

@@ -42,6 +42,7 @@ func InitConfigFactory(f string) error {
 	}
 
 	setT3591Defaults()
+	setT3592Defaults()
 
 	webuiUri, err := nfconfig.ResolveWebuiUri(SmfConfig.Configuration.WebuiUri, logger.CfgLog)
 	if err != nil {
@@ -87,16 +88,29 @@ func setT3591Defaults() {
 	if SmfConfig.Configuration == nil {
 		return
 	}
-	if SmfConfig.Configuration.T3591 == nil {
-		SmfConfig.Configuration.T3591 = &TimerValue{}
+	SmfConfig.Configuration.T3591 = withNasTimerDefaults(SmfConfig.Configuration.T3591)
+}
+
+// setT3592Defaults does for the release timer what setT3591Defaults does for the modification one.
+func setT3592Defaults() {
+	if SmfConfig.Configuration == nil {
+		return
 	}
-	if SmfConfig.Configuration.T3591.Enable == nil {
+	SmfConfig.Configuration.T3592 = withNasTimerDefaults(SmfConfig.Configuration.T3592)
+}
+
+func withNasTimerDefaults(cfg *TimerValue) *TimerValue {
+	if cfg == nil {
+		cfg = &TimerValue{}
+	}
+	if cfg.Enable == nil {
 		enable := true
-		SmfConfig.Configuration.T3591.Enable = &enable
+		cfg.Enable = &enable
 	}
-	if SmfConfig.Configuration.T3591.MaxRetryTimes <= 0 {
+	if cfg.MaxRetryTimes <= 0 {
 		// TS 24.501 table 10.3.2 NOTE 1: the procedure is aborted on the fifth expiry, so the
 		// command is retransmitted on the first four.
-		SmfConfig.Configuration.T3591.MaxRetryTimes = 4
+		cfg.MaxRetryTimes = 4
 	}
+	return cfg
 }

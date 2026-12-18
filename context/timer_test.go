@@ -166,3 +166,44 @@ func TestStopT3591FromItsOwnCallbackDoesNotWait(t *testing.T) {
 		t.Fatal("the timer never expired")
 	}
 }
+
+// A restarting timer waits a whole interval after each expiry's callback returns, so a slow
+// callback does not shorten the wait before the next expiry, or before the timer gives up.
+func TestRestartingTimerWaitsAWholeIntervalAfterEachCallback(t *testing.T) {
+	const interval, callback = 20 * time.Millisecond, 50 * time.Millisecond
+	var returned time.Time
+	var mu sync.Mutex
+	cancelled := make(chan time.Time, 1)
+	timer := NewRestartingTimer(interval, 1,
+		func(int32) {
+			time.Sleep(callback)
+			mu.Lock()
+			returned = time.Now()
+			mu.Unlock()
+		},
+		func() { cancelled <- time.Now() })
+	t.Cleanup(timer.Stop)
+
+	select {
+	case at := <-cancelled:
+		mu.Lock()
+		defer mu.Unlock()
+		if gap := at.Sub(returned); gap < interval {
+			t.Errorf("the timer gave up %s after the last callback returned, want at least %s", gap, interval)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the timer never gave up")
+	}
+	if got := timer.ExpireTimes(); got != 2 {
+		t.Errorf("ExpireTimes = %d, want 2", got)
+	}
+}
+
+// Stopping a restarting timer before its first expiry runs neither callback.
+func TestRestartingTimerStoppedEarlyRunsNoCallback(t *testing.T) {
+	timer := NewRestartingTimer(time.Hour, 4, func(int32) { t.Error("expired") }, func() { t.Error("cancelled") })
+	timer.Stop()
+	if got := timer.ExpireTimes(); got != 0 {
+		t.Errorf("ExpireTimes = %d, want 0", got)
+	}
+}

@@ -404,10 +404,14 @@ func startSmContextWriteWorkers() {
 // of req.ref, so every write and delete for the same ref is processed in the
 // order it was enqueued.
 func enqueueSmContextWrite(req smContextWriteReq) {
+	smContextShard(req.ref) <- req
+}
+
+// smContextShard is the write queue of ref's shard.
+func smContextShard(ref string) chan smContextWriteReq {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(req.ref))
-	q := smContextWriteQueues[h.Sum32()%uint32(len(smContextWriteQueues))]
-	q <- req
+	_, _ = h.Write([]byte(ref))
+	return smContextWriteQueues[h.Sum32()%uint32(len(smContextWriteQueues))]
 }
 
 // AsyncStoreSmContextInDB serializes the context and enqueues the write to the per-ref shard
@@ -427,6 +431,33 @@ func AsyncStoreSmContextInDB(smContext *SMContext) {
 	bsonDoc := ToBsonM(smContext)
 	ref := smContext.Ref
 	enqueueSmContextWrite(smContextWriteReq{bsonDoc: bsonDoc, ref: ref})
+}
+
+// StoreSmContextLocked writes the session through the same ordered writer as AsyncStoreSmContextInDB,
+// for a caller that holds SMLock, and waits at most bound for the write to be applied. A later write
+// of the session is applied after it whatever the wait's outcome.
+//
+// The bound covers queueing the write as well as applying it: the session's shard queue can be full
+// while the datastore is slow. A write the queue did not accept in time is not queued at all, so the
+// writes that are stay in order.
+func StoreSmContextLocked(smContext *SMContext, bound time.Duration) error {
+	if smContext.SMContextState == SmStateRelease || len(smContextWriteQueues) == 0 {
+		return nil
+	}
+	deadline := time.NewTimer(bound)
+	defer deadline.Stop()
+	done := make(chan error, 1)
+	select {
+	case smContextShard(smContext.Ref) <- smContextWriteReq{bsonDoc: ToBsonM(smContext), ref: smContext.Ref, done: done}:
+	case <-deadline.C:
+		return fmt.Errorf("the write was not queued within %s", bound)
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-deadline.C:
+		return fmt.Errorf("the write was not applied within %s", bound)
+	}
 }
 
 type SeidSmContextRef struct {
@@ -496,6 +527,7 @@ func GetSMContextByRefInDB(ref string) (smContext *SMContext) {
 		// Set here, where every context read back from the datastore is built, so that none is
 		// served or released as one this process created.
 		smContext.restoredFromStore = true
+		smContext.settleRestoredRelease()
 	} else {
 		logger.DataRepoLog.Warnf("SmContext doesn't exist with ref: %v", ref)
 		return nil
