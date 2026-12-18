@@ -156,11 +156,24 @@ func (SmfTxnFsm) TxnProcess(txn *transaction.Transaction) (transaction.TxnEvent,
 
 	var event SmEvent
 
-	if factory.SmfConfig.Configuration.EnableDbStore {
+	// A session released while this transaction was queued -- by T3592's abort, say, ahead of a
+	// Release Complete -- is answered as not found, and is not put back in the pool: put back, later
+	// requests would find a session that is gone. The check and the reinsertion are made in one hold
+	// of SMLock, under which the session is removed.
+	smContext.SMLock.Lock()
+	released := smContext.SMContextState == smf_context.SmStateRelease
+	if !released && factory.SmfConfig.Configuration.EnableDbStore {
 		smContextPool := smf_context.GetSmContextPool()
 		if _, ok := smContextPool.Load(smContext.Ref); !ok {
 			smf_context.StoreSmContextPool(smContext)
 		}
+	}
+	smContext.SMLock.Unlock()
+	if released {
+		if rsp := contextNotFoundRsp(txn); rsp != nil {
+			txn.Rsp = rsp
+		}
+		return transaction.TxnEventFailure, fmt.Errorf("TxnProcess, SM context %s has been released", smContext.Ref)
 	}
 
 	switch txn.MsgType {
@@ -224,6 +237,59 @@ func hasSMContext(txn *transaction.Transaction) bool {
 	return smContext != nil
 }
 
+// contextNotFoundRsp is the answer to a request naming a session that does not exist, or has been
+// released, or nil for a message that has none.
+func contextNotFoundRsp(txn *transaction.Transaction) *httpwrapper.Response {
+	switch txn.MsgType {
+	case svcmsgtypes.UpdateSmContext:
+		logger.PduSessLog.Warnf("PDUSessionSMContextUpdate, SMContext[%s] is not found", txn.CtxtKey)
+
+		jsonData := models.NewSmContextUpdateError(smferrors.SMContextNotFound)
+		jsonData.SetUpCnxState(models.UPCNXSTATE_DEACTIVATED)
+		errBody := models.NewUpdateSmContext400Response()
+		errBody.SetJsonData(*jsonData)
+		return &httpwrapper.Response{
+			Header: nil,
+			Status: http.StatusNotFound,
+			Body:   errBody,
+		}
+
+	case svcmsgtypes.ReleaseSmContext:
+		logger.PduSessLog.Warnf("PDUSessionSMContextRelease [%s] is not found", txn.CtxtKey)
+
+		problemDetails := models.NewProblemDetails()
+		problemDetails.SetType("Resource Not Found")
+		problemDetails.SetTitle("SMContext Ref is not found")
+		problemDetails.SetStatus(int32(http.StatusNotFound))
+		problemDetails.SetCause(utils.CauseContextNotFound)
+		// 4xx/5xx Error not defined in spec 29502 for Release SM ctxt error
+		// Send Not Found
+		return &httpwrapper.Response{
+			Header: nil,
+			Status: http.StatusNotFound,
+			Body:   problemDetails,
+		}
+
+	case svcmsgtypes.SmPolicyUpdateNotification:
+		// Without a response the notification is answered 500, which the PCF reads as a fault of the
+		// SMF's rather than of the session: TS 29.500 clause 5.2.7.2, "If the specified target
+		// resource does not exist, the NF shall reject the HTTP method with the HTTP status code
+		// "404 Not Found"."
+		logger.PduSessLog.Warnf("SMPolicyUpdateNotification, SMContext[%s] is not found", txn.CtxtKey)
+
+		problemDetails := models.NewProblemDetails()
+		problemDetails.SetType("Resource Not Found")
+		problemDetails.SetTitle("SMContext Ref is not found")
+		problemDetails.SetStatus(int32(http.StatusNotFound))
+		return &httpwrapper.Response{
+			Header: nil,
+			Status: http.StatusNotFound,
+			Body:   problemDetails,
+		}
+	}
+	return nil
+}
+
 func (SmfTxnFsm) TxnFailure(txn *transaction.Transaction) (transaction.TxnEvent, error) {
 	// Put Failure Rsp
 	switch txn.MsgType {
@@ -243,58 +309,9 @@ func (SmfTxnFsm) TxnFailure(txn *transaction.Transaction) (transaction.TxnEvent,
 			}(nextTxn)
 		}
 
-	case svcmsgtypes.UpdateSmContext:
+	case svcmsgtypes.UpdateSmContext, svcmsgtypes.ReleaseSmContext, svcmsgtypes.SmPolicyUpdateNotification:
 		if !hasSMContext(txn) {
-			logger.PduSessLog.Warnf("PDUSessionSMContextUpdate, SMContext[%s] is not found", txn.CtxtKey)
-
-			jsonData := models.NewSmContextUpdateError(smferrors.SMContextNotFound)
-			jsonData.SetUpCnxState(models.UPCNXSTATE_DEACTIVATED)
-			errBody := models.NewUpdateSmContext400Response()
-			errBody.SetJsonData(*jsonData)
-			httpResponse := &httpwrapper.Response{
-				Header: nil,
-				Status: http.StatusNotFound,
-				Body:   errBody,
-			}
-			txn.Rsp = httpResponse
-		}
-
-	case svcmsgtypes.ReleaseSmContext:
-		if !hasSMContext(txn) {
-			logger.PduSessLog.Warnf("PDUSessionSMContextRelease [%s] is not found", txn.CtxtKey)
-
-			problemDetails := models.NewProblemDetails()
-			problemDetails.SetType("Resource Not Found")
-			problemDetails.SetTitle("SMContext Ref is not found")
-			problemDetails.SetStatus(int32(http.StatusNotFound))
-			problemDetails.SetCause(utils.CauseContextNotFound)
-			// 4xx/5xx Error not defined in spec 29502 for Release SM ctxt error
-			// Send Not Found
-			httpResponse := &httpwrapper.Response{
-				Header: nil,
-				Status: http.StatusNotFound,
-				Body:   problemDetails,
-			}
-			txn.Rsp = httpResponse
-		}
-
-	case svcmsgtypes.SmPolicyUpdateNotification:
-		// Without a response the notification is answered 500, which the PCF reads as a fault of the
-		// SMF's rather than of the session: TS 29.500 clause 5.2.7.2, "If the specified target
-		// resource does not exist, the NF shall reject the HTTP method with the HTTP status code
-		// "404 Not Found"."
-		if !hasSMContext(txn) {
-			logger.PduSessLog.Warnf("SMPolicyUpdateNotification, SMContext[%s] is not found", txn.CtxtKey)
-
-			problemDetails := models.NewProblemDetails()
-			problemDetails.SetType("Resource Not Found")
-			problemDetails.SetTitle("SMContext Ref is not found")
-			problemDetails.SetStatus(int32(http.StatusNotFound))
-			txn.Rsp = &httpwrapper.Response{
-				Header: nil,
-				Status: http.StatusNotFound,
-				Body:   problemDetails,
-			}
+			txn.Rsp = contextNotFoundRsp(txn)
 		}
 	}
 	txn.Status <- false

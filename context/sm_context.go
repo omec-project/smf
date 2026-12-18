@@ -229,14 +229,34 @@ type SMContext struct {
 
 	T3591 *Timer `json:"-" yaml:"-" bson:"-"`
 
-	// T3592 is the live retransmission timer for a PDU SESSION RELEASE COMMAND awaiting the UE's
-	// PDU SESSION RELEASE COMPLETE (TS 24.501 subclause 6.3.3). Non-nil is what puts the session in
-	// PDU SESSION INACTIVE PENDING for the collision rules of subclause 6.3.3.5. ReleasePti is the
-	// PTI the Command was sent with, kept apart from Pti because a later UE request that is refused
-	// overwrites Pti, and a retransmission must carry the PTI of the Command it repeats.
-	// Read and written under SMLock. Not persisted, for the reason T3591 is not.
-	T3592      *Timer `json:"-" yaml:"-" bson:"-"`
-	ReleasePti uint8  `json:"-" yaml:"-" bson:"-"`
+	// NwReleasePending is true from the moment a PDU SESSION RELEASE COMMAND is on its way to the UE
+	// until the session is removed: PDU SESSION INACTIVE PENDING, which the collision rules of TS
+	// 24.501 subclause 6.3.3.5 are about. It is kept apart from T3592 for the reason
+	// NwModificationPending is kept apart from T3591: disabling the timer, or arming it only once the
+	// update that carries the Command has finished its PFCP work, must not make the release look as
+	// though it were not happening. ReleasePti is the PTI the Command carries, kept apart from Pti
+	// because a later UE request that is refused overwrites Pti, and every copy of the Command must
+	// carry the PTI of the first.
+	//
+	// T3592 is the live retransmission timer for that Command (subclause 6.3.3), nil while it is
+	// disabled or not yet armed.
+	//
+	// Read and written under SMLock. NwReleasePending and ReleasePti are persisted, unlike
+	// NwModificationPending: a release is not undone by a restart, and a session restored without
+	// them would accept updates for a session the SMF had already decided to release, and take an
+	// answer to any Command as its Release Complete. The restore resumes T3592 for it
+	// (ReleaseRestored). The timer itself is a goroutine handle and is not persisted.
+	NwReleasePending bool  `json:"nwReleasePending,omitempty" yaml:"nwReleasePending" bson:"nwReleasePending,omitempty"`
+	ReleasePti       uint8 `json:"releasePti,omitempty" yaml:"releasePti" bson:"releasePti,omitempty"`
+	// ReleaseOwner names the SMF instance that started the release (ReleaseOwnerID), so that at
+	// start an instance resumes its own stored releases and not those of another instance sharing
+	// the datastore.
+	ReleaseOwner string `json:"releaseOwner,omitempty" yaml:"releaseOwner" bson:"releaseOwner,omitempty"`
+	T3592        *Timer `json:"-" yaml:"-" bson:"-"`
+	// ReleaseStored is true once the datastore has confirmed holding the release, as started: only
+	// then is a session missing from it one another SMF instance removed, by completing the release,
+	// and not one never stored. Not persisted; a session read back from the datastore was stored.
+	ReleaseStored bool `json:"-" yaml:"-" bson:"-"`
 
 	// Realign is set when the radio access network established only part of a modification. It is
 	// acted on once the UE acknowledges that modification, not before.
@@ -738,14 +758,27 @@ func GetSMContext(ref string) (smContext *SMContext) {
 		// could not delete: without that check, a pool miss right after a failed delete would
 		// read the still-present, released document back from Mongo and resurrect it here.
 		if dbContext := GetSMContextByRefInDB(ref); dbContext != nil {
+			// Read before admission: once admitted, the context is published, and another request
+			// can change it under its lock. ReleaseRestored checks the live state again under it.
+			releasePending := dbContext.NwReleasePending
 			// A stored session superseded by a later one for the same PDU session is released here
 			// rather than served as live.
 			smContext = admitRestored(dbContext)
+			// Only the context this call admitted: one another caller restored first has had its
+			// release resumed already.
+			if smContext == dbContext && releasePending && ReleaseRestored != nil {
+				ReleaseRestored(smContext)
+			}
 		}
 	}
 
 	return
 }
+
+// ReleaseRestored resumes the release of a session restored from the datastore with its release
+// pending. The producer package sets it: it owns the release procedure, and this package cannot
+// import it. Called holding no lock.
+var ReleaseRestored func(smContext *SMContext)
 
 // SessionsAnchoredOn returns the SM contexts that hold a PFCP session on the given node.
 //

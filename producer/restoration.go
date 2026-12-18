@@ -350,9 +350,14 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 		// the wave would put it on the list this run releases.
 		sent := make([]*context.SMContext, 0, len(batch))
 		for _, smContext := range batch {
-			if reissue(smContext, nodeIP) {
+			switch {
+			case reissue(smContext, nodeIP):
 				sent = append(sent, smContext)
-			} else {
+			case unsupervisedRelease(smContext):
+				// Not restored, and with no T3592 to end it: released with the sessions this run
+				// could not restore, rather than left in the pool with no user plane.
+				unrestored = append(unrestored, smContext)
+			default:
 				skipped++
 			}
 		}
@@ -459,6 +464,20 @@ func finish(nodeIP string, restored, skipped, unknown, gone int, unrestored, fro
 	metrics.SetUpfUnrestoredSessions(smfID, nodeIP, stillWithoutService)
 }
 
+// unsupervisedRelease reports whether the session's release awaits the UE's answer with no T3592
+// to end it -- the timer is disabled by configuration -- so that the sweep, which does not restore
+// it, releases it instead. A session busy past the bound is left for the next sweep.
+func unsupervisedRelease(smContext *context.SMContext) bool {
+	if enabled, _ := context.EffectiveT3592(t3592Config()); enabled {
+		return false
+	}
+	if !tryLockFor(&smContext.SMLock, lockAcquireTimeout) {
+		return false
+	}
+	defer smContext.SMLock.Unlock()
+	return smContext.NwReleasePending && smContext.SMContextState != context.SmStateRelease && !smContext.LocalPurged.Load()
+}
+
 // reissue clears the remote session identifier for this node and re-runs the ordinary activation.
 // Clearing it is what makes that path send an establishment rather than a modification, which is
 // the correct message for a node that holds no session.
@@ -489,6 +508,14 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 		return false
 	}
 	if smContext.SMContextState == context.SmStateRelease {
+		return false
+	}
+	// Nor a session whose release awaits the UE's answer. One that followed a failed modification
+	// keeps its tunnel and SmStateActive, but its rules are not to be installed again: T3592 ends it
+	// with the UE's Release Complete or a local release (TS 24.501 clause 6.3.3.5). With T3592
+	// disabled, the sweep releases it instead (unsupervisedRelease).
+	if smContext.NwReleasePending {
+		smContext.SubPfcpLog.Infof("session is being released; not restoring it")
 		return false
 	}
 	// Set as the first act of replacing a session. The context is on its way out and the
@@ -920,6 +947,10 @@ var errSessionBusy = errors.New("session is busy")
 // listed it for release.
 var errSessionGone = errors.New("session was released or replaced since it was listed")
 
+// errSessionReleasing is a session whose own release is in progress. It counts as one released
+// meanwhile.
+var errSessionReleasing = fmt.Errorf("%w: its release is in progress", errSessionGone)
+
 // markReleasedAndBuild does the in-memory half of the release under SMLock: the state change and
 // assembling the transfer, both of which touch fields other paths mutate under that lock.
 //
@@ -940,6 +971,14 @@ func markReleasedAndBuild(smContext *context.SMContext) (*models.N1N2MessageTran
 	// lock, as reissue keeps it: against a state written back over SmStateRelease.
 	if smContext.SMContextState == context.SmStateRelease || smContext.LocalPurged.Load() || smContext.SupersededByAnother() {
 		return nil, errSessionGone
+	}
+	// Nor one whose release already awaits the UE's answer under T3592's supervision: T3592 ends it,
+	// with the UE's Release Complete or a local release, and a one-off Command here would replace the
+	// Command's PTI. That includes a release whose first Command is still queued, which starts T3592
+	// once sent. A release T3592 does not supervise -- disabled by configuration -- has nothing to
+	// end it, and is released here as any other.
+	if enabled, _ := context.EffectiveT3592(t3592Config()); smContext.NwReleasePending && enabled {
+		return nil, errSessionReleasing
 	}
 
 	// RemoveSMContextLocked both transitions to SmStateRelease (publishing the terminal Kafka
@@ -1021,7 +1060,9 @@ func buildReleaseCommandForUE(smContext *context.SMContext) (*models.N1N2Message
 	jsonData.SetPduSessionId(smContext.PDUSessionID)
 	n1n2Request.SetJsonData(jsonData)
 
-	nasBuf, err := context.BuildGSMPDUSessionReleaseCommand(smContext)
+	// The network starts this release: TS 24.501 subclause 6.3.3.2 has the Command carry "No
+	// procedure transaction identity assigned", not the PTI the UE's establishment used.
+	nasBuf, err := context.BuildGSMPDUSessionReleaseCommandWithPTI(smContext, context.PTI)
 	if err != nil {
 		return n1n2Request, fmt.Errorf("build PDU Session Release Command: %w", err)
 	}

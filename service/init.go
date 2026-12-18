@@ -39,6 +39,7 @@ import (
 	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/pfcp/upf"
 	"github.com/omec-project/smf/polling"
+	"github.com/omec-project/smf/producer"
 	"github.com/omec-project/util/http2_util"
 	utilLogger "github.com/omec-project/util/logger"
 	"github.com/urfave/cli/v3"
@@ -304,6 +305,12 @@ func (smf *SMF) Start() {
 
 	udp.Run(pfcp.Dispatch)
 	time.Sleep(1000 * time.Millisecond)
+
+	// After the PFCP server runs: a release that T3592 aborts deletes the session on its user plane.
+	// In the background, since a session's first Command can wait on AMF discovery.
+	if factory.SmfConfig.Configuration.EnableDbStore {
+		go producer.ResumeStoredReleases()
+	}
 
 	HTTPAddr := fmt.Sprintf("%s:%d", smfSelf.BindingIPv4, smfSelf.SBIPort)
 	// TLS key logging is a debugging aid: off unless the operator sets SSLKEYLOGFILE (see http2_util.NewSBIServer).

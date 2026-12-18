@@ -33,7 +33,7 @@ func handle5GSMStatus(smContext *context.SMContext, response *models.UpdateSmCon
 	// A release awaiting the UE's answer is a procedure these causes end and whose T3592 they stop
 	// (TS 24.501 clause 6.5.3). The SMF has already decided the session goes, so ending the release
 	// is releasing the session locally, as T3592's last expiry would.
-	if smContext.T3592 != nil && statusEndsRelease(cause, pti, smContext.ReleasePti) {
+	if smContext.NwReleasePending && statusEndsRelease(cause, pti, smContext.ReleasePti) {
 		smContext.SubPduSessLog.Warnf("PDUSessionSMContextUpdate, the 5GSM STATUS ends the release in progress")
 		releaseLocallyLocked(smContext, response)
 		return
@@ -45,8 +45,10 @@ func handle5GSMStatus(smContext *context.SMContext, response *models.UpdateSmCon
 
 	case nasMessage.Cause5GSMPTIMismatch:
 		// The identity of the UE's own request, which the Establishment Accept carried. A release the
-		// UE has requested since has replaced it, and then the session is on its way out already.
-		if pti != context.PTI && pti == smContext.Pti && !isSmContextInactive(smContext.SMContextState) {
+		// UE has requested since has replaced it, and then the session is on its way out already. So
+		// is a session whose release is pending: Pti may by then hold a refused request's identity,
+		// and a #47 about that must not end the release (the check above has taken the one that can).
+		if pti != context.PTI && pti == smContext.Pti && !isSmContextInactive(smContext.SMContextState) && !smContext.NwReleasePending {
 			releaseLocallyLocked(smContext, response)
 			return
 		}
@@ -113,6 +115,7 @@ func releaseLocallyLocked(smContext *context.SMContext, response *models.UpdateS
 	}
 	smContext.SubPduSessLog.Warnln("PDUSessionSMContextUpdate, the UE does not have this PDU session; releasing it locally")
 
+	// Best effort: the session goes whether or not the radio can be asked to release its resources.
 	if releaseSessionLocallyLocked(smContext) {
 		addN2ReleaseCommand(smContext, response)
 	}
@@ -133,7 +136,7 @@ func releaseSessionLocallyLocked(smContext *context.SMContext) (hadUserPlane boo
 	smContext.StopT3591()
 	smContext.StopT3592()
 
-	deleteSmPolicyAssociationLocked(smContext, models.NewReleaseSmContextRequest())
+	terminatePolicyAssociation(smContext, models.NewReleaseSmContextRequest())
 
 	if smContext.Tunnel == nil {
 		return false
@@ -144,6 +147,10 @@ func releaseSessionLocallyLocked(smContext *context.SMContext) (hadUserPlane boo
 	}
 	return true
 }
+
+// terminatePolicyAssociation is the policy association termination a local release makes, behind a
+// seam so that a test can see it without a PCF.
+var terminatePolicyAssociation = deleteSmPolicyAssociationLocked
 
 // notifyReleased tells the AMF that the session is gone. Not waited for: the AMF takes what concerns
 // a UE in turn, and it is still waiting for the answer to the update that carried the UE's message.
@@ -157,23 +164,29 @@ var notifyReleased = func(smContext *context.SMContext) {
 	}()
 }
 
-// addN2ReleaseCommand puts in response the command for the radio to release the session's resources.
-func addN2ReleaseCommand(smContext *context.SMContext, response *models.UpdateSmContext200Response) {
+// stageN2Payload writes the N2 release request's payload file, behind a seam so that a test can
+// have it fail on its own.
+var stageN2Payload = util.CreatePayloadTempFile
+
+// addN2ReleaseCommand puts in response the command for the radio to release the session's resources,
+// and reports whether it could.
+func addN2ReleaseCommand(smContext *context.SMContext, response *models.UpdateSmContext200Response) (added bool) {
 	buf, err := context.BuildPDUSessionResourceReleaseCommandTransfer(smContext)
 	if err != nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSessionResourceReleaseCommandTransfer failed: %+v", err)
-		return
+		return false
 	}
-	tmpFile, err := util.CreatePayloadTempFile(buf)
+	tmpFile, err := stageN2Payload(buf)
 	if err != nil {
 		smContext.SubPduSessLog.Errorln(err)
-		return
+		return false
 	}
 	response.SetBinaryDataN2SmInformation(tmpFile)
 	jsonData := response.GetJsonData()
 	jsonData.SetN2SmInfo(models.RefToBinaryData{ContentId: "PDUResourceReleaseCommand"})
 	jsonData.SetN2SmInfoType(models.N2SMINFOTYPE_PDU_RES_REL_CMD)
 	response.SetJsonData(jsonData)
+	return true
 }
 
 // deleteSmPolicyAssociationLocked terminates the session's policy association, and counts it. A

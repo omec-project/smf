@@ -22,6 +22,7 @@ import (
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/qos"
+	"github.com/omec-project/smf/smferrors"
 	"github.com/omec-project/smf/transaction"
 	"github.com/omec-project/smf/util"
 	"github.com/omec-project/util/httpwrapper"
@@ -71,13 +72,14 @@ func HandleSMPolicyUpdateNotify(eventData any) error {
 	// finds no tunnel, and the failure path undoes both, with the same answer. That second refusal
 	// is the one that must hold, because the tunnel can also go while the lock is dropped between
 	// here and ApplyModification, so BuildPfcpParam and the send check for it too.
-	if smContext.Tunnel == nil {
+	// So is one whose release, after a failed modification, still has its tunnel.
+	if smContext.Tunnel == nil || smContext.NwReleasePending {
 		smContext.SMLock.Unlock()
 
-		err := fmt.Errorf("SMContext[%s-%02d] has no tunnel: it is being released", smContext.Supi, smContext.PDUSessionID)
+		err := fmt.Errorf("SMContext[%s-%02d] is being released", smContext.Supi, smContext.PDUSessionID)
 		logger.PduSessLog.Warnf("policy update notification refused: %v", err)
 		txn.Err = err
-		txn.Rsp = makePduCtxtModifyErrRsp(smContext, err.Error())
+		txn.Rsp = policyNotifyReleasingRsp(err.Error())
 
 		return err
 	}
@@ -91,7 +93,7 @@ func HandleSMPolicyUpdateNotify(eventData any) error {
 		err := fmt.Errorf("SMContext[%s-%02d] could not have its user plane put back", smContext.Supi, smContext.PDUSessionID)
 		logger.PduSessLog.Warnf("policy update notification refused: %v", err)
 		txn.Err = err
-		txn.Rsp = makePduCtxtModifyErrRsp(smContext, err.Error())
+		txn.Rsp = policyNotifyErrRsp(err.Error())
 
 		return err
 	}
@@ -144,7 +146,7 @@ func HandleSMPolicyUpdateNotify(eventData any) error {
 	if err := applyModificationLocked(smContext, policyUpdates); err != nil {
 		txn.Err = err
 		if errors.Is(err, ErrPfcpModifyFailed) {
-			txn.Rsp = makePduCtxtModifyErrRsp(smContext, err.Error())
+			txn.Rsp = policyNotifyErrRsp(err.Error())
 		}
 		return err
 	}
@@ -936,20 +938,49 @@ var ErrPfcpModifyFailed = errors.New("pfcp session modify failed")
 // whose user plane a failed revert left divergent, whatever its state now says.
 func ApplyModification(smContext *smfContext.SMContext, update *qos.PolicyUpdate) error {
 	lockAfterRevert(smContext)
-	if state := smContext.SMContextState; smContext.Tunnel == nil || smContext.RevertFailed ||
+	// A session whose release awaits the UE's answer keeps its tunnel and SmStateActive when the
+	// release followed a failed modification, so it is refused by its release, not its state.
+	if state := smContext.SMContextState; smContext.Tunnel == nil || smContext.RevertFailed || smContext.NwReleasePending ||
 		(state != smfContext.SmStateActive && state != smfContext.SmStatePfcpModify) {
 		smContext.NwModificationPending = false
 		smContext.NwModificationUnsent = false
-		failed := smContext.RevertFailed
+		failed, releasing := smContext.RevertFailed, smContext.NwReleasePending
 		smContext.SMLock.Unlock()
 
 		if failed {
 			return fmt.Errorf("%w: its user plane could not be put back", errSessionNotModifiable)
 		}
+		if releasing {
+			return fmt.Errorf("%w: its release is in progress", errSessionNotModifiable)
+		}
 		return fmt.Errorf("%w: the session is %s", errSessionNotModifiable, state.String())
 	}
 
 	return applyModificationLocked(smContext, update)
+}
+
+// policyNotifyErrRsp is the refusal of the PCF's notification. JSON only: the callback sends nothing
+// else, and a Release Command staged for it -- as makePduCtxtModifyErrRsp stages one for the AMF --
+// reached no UE and left its payload files behind.
+//
+// For a user plane that did not take the rules; a session being released has policyNotifyReleasingRsp.
+func policyNotifyErrRsp(errStr string) *httpwrapper.Response {
+	problemDetail := smferrors.NewExtProblemDetailsWithCause(errStr, http.StatusServiceUnavailable, errStr, "UPF_NOT_RESPONDING")
+	responseBody := models.NewUpdateSmContext400Response()
+	responseBody.SetJsonData(*models.NewSmContextUpdateError(problemDetail))
+	return &httpwrapper.Response{Status: http.StatusServiceUnavailable, Body: responseBody}
+}
+
+// policyNotifyReleasingRsp refuses the PCF's notification for a session being released: no network
+// initiated procedure can enforce its rules any more, which TS 29.512 clause 5.7.3 answers with
+// "400 Bad Request" and PCC_QOS_FLOW_EVENT. Nothing failed in the user plane, so not
+// UPF_NOT_RESPONDING; and no rule failed validation, so no rule reports (TS 29.512 clause 4.2.3.2).
+// The SMF terminates the policy association as the release ends.
+func policyNotifyReleasingRsp(errStr string) *httpwrapper.Response {
+	problemDetail := smferrors.NewExtProblemDetailsWithCause(errStr, http.StatusBadRequest, errStr, "PCC_QOS_FLOW_EVENT")
+	responseBody := models.NewUpdateSmContext400Response()
+	responseBody.SetJsonData(*models.NewSmContextUpdateError(problemDetail))
+	return &httpwrapper.Response{Status: http.StatusBadRequest, Body: responseBody}
 }
 
 // errSessionNotModifiable is ApplyModification refusing a session that is being released.
@@ -1597,15 +1628,16 @@ func runDeferredModification(smContext *smfContext.SMContext) {
 	}
 
 	// A session on its way out takes its held decisions with it, as a notification arriving now
-	// would be refused; so does one a failed revert left divergent. PfcpModify is a session whose UE
-	// answered before the transfer returned, and it is settling back to Active.
-	if smContext.Tunnel == nil || smContext.RevertFailed ||
+	// would be refused -- one whose release awaits the UE's answer included, whatever its state
+	// says; so does one a failed revert left divergent. PfcpModify is a session whose UE answered
+	// before the transfer returned, and it is settling back to Active.
+	if smContext.Tunnel == nil || smContext.RevertFailed || smContext.NwReleasePending ||
 		(smContext.SMContextState != smfContext.SmStateActive && smContext.SMContextState != smfContext.SmStatePfcpModify) {
 		smContext.SubPduSessLog.Warnf("dropping %d held policy decisions: the session is %s and will not be modified",
 			len(smContext.DeferredPolicyDecisions), smContext.SMContextState.String())
 		// The PCF was answered when they were held, so it learns only from a report that a session
 		// that goes on does so without them. One being released takes its rules with it.
-		if smContext.RevertFailed && smContext.Tunnel != nil &&
+		if smContext.RevertFailed && smContext.Tunnel != nil && !smContext.NwReleasePending &&
 			(smContext.SMContextState == smfContext.SmStateActive || smContext.SMContextState == smfContext.SmStatePfcpModify) {
 			for _, held := range smContext.DeferredPolicyDecisions {
 				reportAbandonedLocked(smContext, deferredUpdateLocked(smContext, held), models.FAILURECODE_NF_MAL)

@@ -48,6 +48,8 @@ func TestReleaseCompleteRemovesTheContext(t *testing.T) {
 
 	smContext := smf_context.NewSMContext("imsi-208930100007777", pduSessionID)
 	smContext.SMContextState = smf_context.SmStateInActivePending
+	// The Command this Complete answers, as the release that sent it records it.
+	smContext.NwReleasePending, smContext.ReleasePti = true, requestPti
 	ref := smContext.Ref
 
 	if smf_context.GetSMContext(ref) == nil {

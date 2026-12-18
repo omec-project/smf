@@ -1958,3 +1958,59 @@ func TestAPolicyUpdateNotificationForASupersededSessionIsAnsweredNotFound(t *tes
 		t.Errorf("the notification was answered with a %T body, want ProblemDetails", rsp.Body)
 	}
 }
+
+// releaseOwnerUnderTest is the instance identity the listing test stores and filters on.
+const releaseOwnerUnderTest = "smf-0"
+
+// listingDB answers the listing of sessions with their release pending, recording its filter.
+type listingDB struct {
+	mongoapi.DBInterface
+	filter bson.M
+	docs   []map[string]any
+}
+
+func (l *listingDB) RestfulAPIGetMany(_ string, filter bson.M) ([]map[string]any, error) {
+	l.filter = filter
+	return l.docs, nil
+}
+
+// The sessions whose release is resumed at start are those stored with the field the release sets,
+// by this instance, and a document without a ref is skipped.
+func TestStoredRefsWithReleasePending(t *testing.T) {
+	prev := mongoapi.CommonDBClient
+	t.Cleanup(func() { mongoapi.CommonDBClient = prev })
+	db := &listingDB{docs: []map[string]any{{"ref": "urn:uuid:a", "nwReleasePending": true}, {"nwReleasePending": true}}}
+	mongoapi.CommonDBClient = db
+
+	refs, err := context.StoredRefsWithReleasePending(releaseOwnerUnderTest)
+	if err != nil {
+		t.Fatalf("StoredRefsWithReleasePending returned %v", err)
+	}
+	if len(refs) != 1 || refs[0] != "urn:uuid:a" {
+		t.Errorf("refs = %v, want [urn:uuid:a]", refs)
+	}
+	if db.filter["nwReleasePending"] != true || db.filter["releaseOwner"] != releaseOwnerUnderTest {
+		t.Errorf("filter = %v, want the sessions this instance stored with nwReleasePending", db.filter)
+	}
+	// The fields the filter names are the ones a pending release is stored under.
+	doc := context.ToBsonM(&context.SMContext{NwReleasePending: true, ReleaseOwner: releaseOwnerUnderTest})
+	if doc["nwReleasePending"] != true || doc["releaseOwner"] != releaseOwnerUnderTest {
+		t.Error("a pending release is not stored under the fields the listing filters on")
+	}
+}
+
+// The owner identity is HOSTNAME, or the system's host name where the environment does not set it.
+func TestReleaseOwnerIDFallsBackToTheSystemHostName(t *testing.T) {
+	t.Setenv("HOSTNAME", releaseOwnerUnderTest)
+	if got := context.ReleaseOwnerID(); got != releaseOwnerUnderTest {
+		t.Errorf("ReleaseOwnerID() = %q with HOSTNAME set, want %q", got, releaseOwnerUnderTest)
+	}
+	t.Setenv("HOSTNAME", "")
+	want, err := os.Hostname()
+	if err != nil {
+		t.Skipf("the system gives no host name: %v", err)
+	}
+	if got := context.ReleaseOwnerID(); got != want {
+		t.Errorf("ReleaseOwnerID() = %q without HOSTNAME, want the system's %q", got, want)
+	}
+}

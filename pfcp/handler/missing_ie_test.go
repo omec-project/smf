@@ -254,3 +254,19 @@ func TestAnAssociationSetupResponseItCannotUseStillConsumesItsPendingEntry(t *te
 		})
 	}
 }
+
+// Downlink data for a session whose release awaits the UE's answer does not page the UE: the SMF
+// does not re-establish its user plane (TS 24.501 subclause 6.3.3.5 item d), and the data is
+// dropped.
+func TestADownlinkDataReportDuringAReleaseDoesNotPageTheUE(t *testing.T) {
+	initMissingIEConfig(t)
+	smContext, seid, pagings := pageableSession(t, "imsi-208930000099003")
+	smContext.NwReleasePending = true
+
+	HandlePfcpSessionReportRequest(fromUPF(decoded(t, message.NewSessionReportRequest(0, 0, seid, 7006, 0,
+		ie.NewReportType(0, 0, 0, 1), ie.NewDownlinkDataReport(ie.NewPDRID(1))))))
+
+	if got := pagings(); got != 0 {
+		t.Errorf("the AMF was asked to page the UE %d time(s) for a session being released, want none", got)
+	}
+}

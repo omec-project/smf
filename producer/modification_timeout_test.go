@@ -40,9 +40,40 @@ func TestAModificationTimeoutReleasesTheSessionInTheReleaseState(t *testing.T) {
 		PDUAddress:               &smf_context.UeIpAddr{Ip: net.ParseIP("10.1.0.11")},
 		SBIPFCPCommunicationChan: make(chan smf_context.PFCPSessionResponseStatus, 1),
 	}
-	smContext.SBIPFCPCommunicationChan <- smf_context.SessionReleaseSuccess
+	// The release's Command then goes through the N1N2 transfer, under T3592; neither reaches an AMF.
+	original := retransmitReleaseCommand
+	t.Cleanup(func() { retransmitReleaseCommand = original })
+	sent := make(chan bool, 1)
+	armedDuringSend := false
+	retransmitReleaseCommand = func(s *smf_context.SMContext, stillCurrent func() bool, _ time.Duration) error {
+		s.SMLock.Lock()
+		defer s.SMLock.Unlock()
+		armedDuringSend = s.T3592 != nil
+		sent <- stillCurrent()
+		return nil
+	}
+	t.Cleanup(func() {
+		smContext.SMLock.Lock()
+		timer := smContext.T3592
+		smContext.T3592 = nil
+		smContext.SMLock.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+	})
 
-	var stateDuringRelease smf_context.SMContextState
+	// The deletion's answer is delivered only while the session is in SmStatePfcpRelease, as the PFCP
+	// response handlers deliver it. A release carried out in any other state never gets it.
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for smContext.CurrentState() != smf_context.SmStatePfcpRelease {
+			if time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		smContext.SBIPFCPCommunicationChan <- smf_context.SessionReleaseSuccess
+	}()
 
 	done := make(chan struct{})
 
@@ -50,17 +81,49 @@ func TestAModificationTimeoutReleasesTheSessionInTheReleaseState(t *testing.T) {
 		defer close(done)
 
 		HandlePFCPResponse(smContext, smf_context.SessionUpdateTimeout)
-		stateDuringRelease = smContext.SMContextState
 	}()
 
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the release after a modification timeout did not finish")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the release after a modification timeout did not finish: it was not carried out in SmStatePfcpRelease, the one state a deletion answers")
 	}
 
-	if stateDuringRelease != smf_context.SmStatePfcpRelease {
-		t.Errorf("the session was released in %s, want SmStatePfcpRelease: every deletion answer is withheld from any other state", stateDuringRelease)
+	// Once the deletion is done, the session waits for the UE's answer to the Command, where its
+	// Release Complete is handled.
+	if got := smContext.CurrentState(); got != smf_context.SmStateInActivePending {
+		t.Errorf("after the release, state = %s, want SmStateInActivePending", got)
+	}
+	if !smContext.NwReleasePending || smContext.ReleasePti != smf_context.PTI {
+		t.Errorf("release pending %v with PTI %d; want the network's own release pending with PTI %d",
+			smContext.NwReleasePending, smContext.ReleasePti, smf_context.PTI)
+	}
+	// The answer to the AMF's failure notification reaches no UE, so the Command goes by transfer.
+	select {
+	case current := <-sent:
+		if !current {
+			t.Error("the Command was dropped as belonging to an ended release")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Release Command was not sent through the N1N2 transfer")
+	}
+	// T3592 starts once the first send has returned, so that the AMF's delay is not taken from the
+	// UE's interval.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		smContext.SMLock.Lock()
+		armed, during := smContext.T3592 != nil, armedDuringSend
+		smContext.SMLock.Unlock()
+		if during {
+			t.Fatal("T3592 was running while the first Command was still being sent")
+		}
+		if armed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("T3592 was not started after the first Command was sent")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
