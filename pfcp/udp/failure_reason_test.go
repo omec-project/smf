@@ -112,3 +112,51 @@ func TestWriteFailureClassifiesAsBoundedWriteError(t *testing.T) {
 		t.Errorf("real write failure classified as %q, want %q", got, ReasonWriteError)
 	}
 }
+
+// A request whose first datagram cannot be written never reached the peer, and says so
+// (ErrRequestNotSent). One whose write fails on a retransmission went out before, and the peer may
+// have acted on it: it does not.
+func TestOnlyAFailedFirstWriteIsANotSentRequest(t *testing.T) {
+	retries, reqTimeout, rspTimeout := GetRetryTimingForTest()
+	t.Cleanup(func() { SetRetryTimingForTest(retries, reqTimeout, rspTimeout) })
+	SetRetryTimingForTest(2, 300*time.Millisecond, time.Millisecond)
+
+	for _, tc := range []struct {
+		name    string
+		notSent bool
+	}{{"first datagram", true}, {"retransmission", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			if err != nil {
+				t.Fatalf("failed to open loopback UDP socket: %v", err)
+			}
+			destAddr := conn.LocalAddr().(*net.UDPAddr)
+			if tc.notSent {
+				conn.Close()
+			} else {
+				// Closed after the first datagram is written and before the retransmission, which
+				// follows it by the request timeout.
+				time.AfterFunc(150*time.Millisecond, func() { conn.Close() })
+			}
+
+			tx := &Transaction{
+				Conn:         conn,
+				DestAddr:     destAddr,
+				EventChannel: make(chan EventType, 1),
+				SendMsg:      []byte{0x01},
+				TxType:       SendingRequest,
+			}
+
+			startErr := tx.Start()
+			if !errors.Is(startErr, ErrWriteFailed) {
+				t.Fatalf("Start returned %v, want a write failure", startErr)
+			}
+			if got := errors.Is(startErr, ErrRequestNotSent); got != tc.notSent {
+				t.Errorf("the write failure %v is a request not sent: %v, want %v", startErr, got, tc.notSent)
+			}
+			if got := OutFailureReason(startErr); got != ReasonWriteError {
+				t.Errorf("classified as %q, want %q", got, ReasonWriteError)
+			}
+		})
+	}
+}

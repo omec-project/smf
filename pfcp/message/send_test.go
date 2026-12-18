@@ -6,6 +6,7 @@ package message_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -612,6 +613,26 @@ func TestAModificationTheUserPlaneNeverAnswersAnswersItsWaiter(t *testing.T) {
 	}
 }
 
+// A modification whose first datagram could not be written never reached the user plane, and its
+// waiter is told so, apart from one that went unanswered: the user plane holds none of it.
+func TestAModificationThatCouldNotBeWrittenAnswersItsWaiterAsNotSent(t *testing.T) {
+	upNodeID, smContext, port := unansweredUserPlane(t, context.SmStatePfcpModify)
+	_ = udp.GetServer().Conn.Close()
+
+	if err := message.SendAwaitedPfcpSessionModificationRequest(upNodeID, smContext,
+		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		t.Fatalf("the request was not handed to its transaction: %v", err)
+	}
+
+	verdict, arrived := awaitVerdict(smContext)
+	if !arrived {
+		t.Fatal("the write failed and nothing answered the exchange waiting for it")
+	}
+	if verdict != context.SessionUpdateNotSent {
+		t.Errorf("verdict = %v, want SessionUpdateNotSent", verdict)
+	}
+}
+
 // And a deletion likewise: a release the user plane never confirms still ends, as a refused one
 // does, or the session is never released.
 func TestADeletionTheUserPlaneNeverAnswersAnswersItsWaiter(t *testing.T) {
@@ -718,9 +739,29 @@ func TestSendPfcpSessionModificationRequestReportsASendThatDidNotHappen(t *testi
 	// No server, so udp.SendPfcp refuses before any transaction exists.
 	setTestServer(t, nil)
 
-	if err := message.SendPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, 8806); err == nil {
-		t.Error("a modification the UDP layer refused was reported as sent; the caller waits for an answer to it")
+	err = message.SendPfcpSessionModificationRequest(upNodeID, smContext,
+		nil, nil, nil, nil, nil, nil, nil, 8806)
+	if err == nil {
+		t.Fatal("a modification the UDP layer refused was reported as sent; the caller waits for an answer to it")
+	}
+	// Told apart from one that went unanswered: the user plane holds none of it, and what was built
+	// for it is taken back.
+	if !errors.Is(err, message.ErrModificationNotSent) {
+		t.Errorf("the failure %q does not say the request was not sent", err)
+	}
+}
+
+// A modification for a user plane the session has no PFCP context with is not sent, and says so.
+func TestAModificationWithNoPFCPContextIsNotSent(t *testing.T) {
+	initTestSmfConfig()
+
+	upNodeID := context.NodeID{NodeIdType: context.NodeIdTypeIpv4Address, NodeIdValue: net.ParseIP("127.0.0.1").To4()}
+	smContext := &context.SMContext{PFCPContext: map[string]*context.PFCPSessionContext{}}
+
+	err := message.SendPfcpSessionModificationRequest(upNodeID, smContext,
+		nil, nil, nil, nil, nil, nil, nil, 8806)
+	if !errors.Is(err, message.ErrModificationNotSent) {
+		t.Errorf("a modification with no PFCP context failed with %v, want one saying it was not sent", err)
 	}
 }
 
