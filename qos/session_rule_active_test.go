@@ -145,11 +145,11 @@ func TestCommittingAChangeToTheActiveRuleReplacesIt(t *testing.T) {
 		}}, committed.SmCtxtSessionRules.SessionRules, committed.SmCtxtSessionRules.ActiveRuleName))
 
 	active := committed.SmCtxtSessionRules.ActiveRule
-	if active == nil || active.AuthSessAmbr == nil {
+	if active == nil || !active.HasAuthSessAmbr() {
 		t.Fatal("the session has no active rule after a change to the one it had")
 	}
 
-	if got := active.AuthSessAmbr.Uplink; got != ambrAfter {
+	if got := active.AuthSessAmbr.GetUplink(); got != ambrAfter {
 		t.Errorf("the active rule's uplink AMBR = %q, want the changed 100 Mbps: the session enforces the rate it used to have", got)
 	}
 }
@@ -181,8 +181,8 @@ func TestAChangeToTheActiveRuleIsNamedInTheUpdate(t *testing.T) {
 		t.Fatal("the update does not name the rule it changes, so the command carries no Session-AMBR and the UE is never told the new rate")
 	}
 
-	if update.ActiveSessRule.AuthSessAmbr == nil || update.ActiveSessRule.AuthSessAmbr.Uplink != ambrAfter {
-		t.Errorf("the named rule carries %+v, want the changed %s", update.ActiveSessRule.AuthSessAmbr, ambrAfter)
+	if !update.ActiveSessRule.HasAuthSessAmbr() || update.ActiveSessRule.AuthSessAmbr.GetUplink() != ambrAfter {
+		t.Errorf("the named rule carries %+v, want the changed %s", update.ActiveSessRule.GetAuthSessAmbr(), ambrAfter)
 	}
 }
 

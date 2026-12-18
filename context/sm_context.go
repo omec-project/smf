@@ -711,7 +711,7 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 			if smfContext.EnterpriseList != nil {
 				entMap := *smfContext.EnterpriseList
 				smContext.SubCtxLog.Debugf("context state change, Enterprises configured = [%v], subscriber slice sst [%v], sd [%v]",
-					entMap, smContext.Snssai.Sst, smContext.Snssai.Sd)
+					entMap, smContext.Snssai.GetSst(), smContext.Snssai.GetSd())
 				ent = entMap[strconv.Itoa(int(smContext.Snssai.GetSst()))+smContext.Snssai.GetSd()]
 			} else {
 				smContext.SubCtxLog.Debug("context state change, enterprise info not available")
@@ -1225,7 +1225,7 @@ func (smContext *SMContext) PCFSelection() error {
 		metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", http.StatusText(res.StatusCode), "")
 	}
 
-	smContext.SelectedPCFProfile = rep.NfInstances[0]
+	smContext.SelectedPCFProfile = rep.GetNfInstances()[0]
 
 	// Create SMPolicyControl Client for this SM Context
 	if service, ok := util.FindServiceByName(util.NFProfileDiscoveryServices(&smContext.SelectedPCFProfile), models.SERVICENAME_NPCF_SMPOLICYCONTROL); ok {
@@ -1400,7 +1400,7 @@ func (smContext *SMContext) QueuePFCPVerdict(verdict PFCPSessionResponseStatus) 
 }
 
 func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint8) error {
-	dnnPDUSessionType := smContext.DnnConfiguration.PduSessionTypes
+	dnnPDUSessionType := smContext.DnnConfiguration.GetPduSessionTypes()
 	if !dnnPDUSessionType.HasDefaultSessionType() {
 		return fmt.Errorf("this SMContext[%s] has no subscription pdu session type info", smContext.Ref)
 	}
@@ -1409,7 +1409,7 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 	allowIPv6 := false
 	allowEthernet := false
 
-	for _, allowedPDUSessionType := range smContext.DnnConfiguration.PduSessionTypes.AllowedSessionTypes {
+	for _, allowedPDUSessionType := range dnnPDUSessionType.GetAllowedSessionTypes() {
 		switch allowedPDUSessionType {
 		case models.PDUSESSIONTYPE_IPV4:
 			allowIPv4 = true

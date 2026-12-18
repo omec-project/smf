@@ -81,8 +81,8 @@ func TestUeIpChangeReportCarriesBothAddressesAndTheTrigger(t *testing.T) {
 		t.Errorf("path = %q, want %q", got, want)
 	}
 	body := <-bodies
-	if len(body.RepPolicyCtrlReqTriggers) != 1 || body.RepPolicyCtrlReqTriggers[0] != models.POLICYCONTROLREQUESTTRIGGER_UE_IP_CH {
-		t.Errorf("reported triggers = %v, want [UE_IP_CH]", body.RepPolicyCtrlReqTriggers)
+	if len(body.GetRepPolicyCtrlReqTriggers()) != 1 || body.GetRepPolicyCtrlReqTriggers()[0] != models.POLICYCONTROLREQUESTTRIGGER_UE_IP_CH {
+		t.Errorf("reported triggers = %v, want [UE_IP_CH]", body.GetRepPolicyCtrlReqTriggers())
 	}
 	if body.GetIpv4Address() != testUpfAllocatedIpv4 {
 		t.Errorf("ipv4Address = %q, want %q", body.GetIpv4Address(), testUpfAllocatedIpv4)
@@ -105,7 +105,7 @@ func TestUeIpChangeReportOmitsTheReleaseWhenThereIsNothingToRelease(t *testing.T
 	if _, err := SendSMPolicyAssociationUpdateUeIpChange(smContext, testUpfAllocatedIpv4); err != nil {
 		t.Fatalf("report failed: %v", err)
 	}
-	if body := <-bodies; body.RelIpv4Address != nil {
+	if body := <-bodies; body.HasRelIpv4Address() {
 		t.Errorf("relIpv4Address = %q, want it absent", body.GetRelIpv4Address())
 	}
 }

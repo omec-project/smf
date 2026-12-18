@@ -57,12 +57,12 @@ func buildGBRQosInformation(fiveQI int32, qosFlow *models.QosData, sessRule *mod
 		return nil, nil
 	}
 
-	if sessRule != nil && sessRule.AuthSessAmbr != nil {
+	if sessRule != nil && sessRule.HasAuthSessAmbr() {
 		if maxbrDl == "" {
-			maxbrDl = sessRule.AuthSessAmbr.Downlink
+			maxbrDl = sessRule.AuthSessAmbr.GetDownlink()
 		}
 		if maxbrUl == "" {
-			maxbrUl = sessRule.AuthSessAmbr.Uplink
+			maxbrUl = sessRule.AuthSessAmbr.GetUplink()
 		}
 	}
 
@@ -107,18 +107,18 @@ func buildAllocationAndRetentionPriority(qosFlow *models.QosData, sessRule *mode
 	preemptCap := ngapType.PreEmptionCapabilityPresentMayTriggerPreEmption
 	preemptVul := ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
 
-	if sessRule != nil && sessRule.AuthDefQos != nil {
+	if sessRule != nil && sessRule.HasAuthDefQos() {
 		if value := sessRule.AuthDefQos.GetPriorityLevel(); value > 0 {
 			priorityLevel = int64(value)
 		}
-		if sessRule.AuthDefQos.Arp != nil {
+		if sessRule.AuthDefQos.HasArp() {
 			if value := sessRule.AuthDefQos.Arp.GetPriorityLevel(); value > 0 {
 				priorityLevel = int64(value)
 			}
-			if sessRule.AuthDefQos.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
+			if sessRule.AuthDefQos.Arp.GetPreemptCap() == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
 				preemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
 			}
-			if sessRule.AuthDefQos.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
+			if sessRule.AuthDefQos.Arp.GetPreemptVuln() == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
 				preemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
 			}
 		}
@@ -128,18 +128,18 @@ func buildAllocationAndRetentionPriority(qosFlow *models.QosData, sessRule *mode
 		if value := qosFlow.GetPriorityLevel(); value > 0 {
 			priorityLevel = int64(value)
 		}
-		if qosFlow.Arp != nil {
+		if qosFlow.HasArp() {
 			if value := qosFlow.Arp.GetPriorityLevel(); value > 0 {
 				priorityLevel = int64(value)
 			}
 			// The flow's ARP replaces the authorized default one whole: a flag it leaves at its
 			// default value is not to be taken from the session rule.
 			preemptCap = ngapType.PreEmptionCapabilityPresentMayTriggerPreEmption
-			if qosFlow.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
+			if qosFlow.Arp.GetPreemptCap() == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
 				preemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
 			}
 			preemptVul = ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
-			if qosFlow.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
+			if qosFlow.Arp.GetPreemptVuln() == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
 				preemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
 			}
 		}
@@ -192,17 +192,17 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
 	ie.Id.Value = ngapType.ProtocolIEIDPDUSessionAggregateMaximumBitRate
 	ie.Criticality.Value = ngapType.CriticalityPresentReject
 	sessRule := ctx.SelectedSessionRule()
-	if sessRule == nil || sessRule.AuthSessAmbr == nil {
+	if sessRule == nil || !sessRule.HasAuthSessAmbr() {
 		return nil, fmt.Errorf("no PDU Session AMBR")
 	}
 	ie.Value = ngapType.PDUSessionResourceSetupRequestTransferIEsValue{
 		Present: ngapType.PDUSessionResourceSetupRequestTransferIEsPresentPDUSessionAggregateMaximumBitRate,
 		PDUSessionAggregateMaximumBitRate: &ngapType.PDUSessionAggregateMaximumBitRate{
 			PDUSessionAggregateMaximumBitRateDL: ngapType.BitRate{
-				Value: sessionAmbrToBps(sessRule.AuthSessAmbr.Downlink),
+				Value: sessionAmbrToBps(sessRule.AuthSessAmbr.GetDownlink()),
 			},
 			PDUSessionAggregateMaximumBitRateUL: ngapType.BitRate{
-				Value: sessionAmbrToBps(sessRule.AuthSessAmbr.Uplink),
+				Value: sessionAmbrToBps(sessRule.AuthSessAmbr.GetUplink()),
 			},
 		},
 	}
@@ -417,14 +417,14 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 
 	// Session AMBR must be present
-	if sessRule.AuthSessAmbr == nil {
+	if !sessRule.HasAuthSessAmbr() {
 		ctx.SubPduSessLog.Error("AuthSessAmbr is nil")
 		return nil, fmt.Errorf("no PDU Session AMBR")
 	}
 
 	// Extract AMBR values
-	gbdownlink := sessionAmbrToBps(sessRule.AuthSessAmbr.Downlink)
-	gbuplink := sessionAmbrToBps(sessRule.AuthSessAmbr.Uplink)
+	gbdownlink := sessionAmbrToBps(sessRule.AuthSessAmbr.GetDownlink())
+	gbuplink := sessionAmbrToBps(sessRule.AuthSessAmbr.GetUplink())
 
 	// Default QoS params
 	var qfi int32
@@ -454,9 +454,9 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 		return nil, fmt.Errorf("default QFI not found")
 	}
 
-	if sessRule.AuthDefQos != nil {
+	if sessRule.HasAuthDefQos() {
 		qi = sessRule.AuthDefQos.GetVar5qi()
-		if sessRule.AuthDefQos.Arp != nil {
+		if sessRule.AuthDefQos.HasArp() {
 			if v := sessRule.AuthDefQos.Arp.GetPriorityLevel(); v > 0 {
 				priority = v
 			}
@@ -540,19 +540,17 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 							ctx.SubPduSessLog.Errorf("Invalid QosId string: %s", qosData.GetQosId())
 						}
 						// Apply priority and ARP if present
-						if qosData.GetPriorityLevel() > 0 {
-							if pl := qosData.PriorityLevel.Get(); pl != nil {
-								priority = *pl
-							}
+						if pl := qosData.GetPriorityLevel(); pl > 0 {
+							priority = pl
 						}
-						if qosData.Arp != nil {
-							if pl := qosData.Arp.PriorityLevel.Get(); pl != nil {
-								priority = *pl
+						if qosData.HasArp() {
+							if pl := qosData.Arp.GetPriorityLevel(); pl > 0 {
+								priority = pl
 							}
-							if qosData.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
+							if qosData.Arp.GetPreemptCap() == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
 								arpPreemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
 							}
-							if qosData.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
+							if qosData.Arp.GetPreemptVuln() == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
 								arpPreemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
 							}
 						}
@@ -571,19 +569,17 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 						} else {
 							ctx.SubPduSessLog.Errorf("Invalid QosId string: %s", qosData.GetQosId())
 						}
-						if qosData.GetPriorityLevel() > 0 {
-							if pl := qosData.PriorityLevel.Get(); pl != nil {
-								priority = *pl
-							}
+						if pl := qosData.GetPriorityLevel(); pl > 0 {
+							priority = pl
 						}
-						if qosData.Arp != nil {
-							if pl := qosData.Arp.PriorityLevel.Get(); pl != nil {
-								priority = *pl
+						if qosData.HasArp() {
+							if pl := qosData.Arp.GetPriorityLevel(); pl > 0 {
+								priority = pl
 							}
-							if qosData.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
+							if qosData.Arp.GetPreemptCap() == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
 								arpPreemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
 							}
-							if qosData.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
+							if qosData.Arp.GetPreemptVuln() == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
 								arpPreemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
 							}
 						}
@@ -595,11 +591,11 @@ func BuildPDUSessionResourceModifyRequestTransfer(ctx *SMContext) ([]byte, error
 	}
 
 	// Apply ARP defaults from session rule if not overridden
-	if sessRule.AuthDefQos != nil && sessRule.AuthDefQos.Arp != nil {
-		if sessRule.AuthDefQos.Arp.PreemptCap == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
+	if sessRule.HasAuthDefQos() && sessRule.AuthDefQos.HasArp() {
+		if sessRule.AuthDefQos.Arp.GetPreemptCap() == models.PREEMPTIONCAPABILITY_NOT_PREEMPT {
 			arpPreemptCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
 		}
-		if sessRule.AuthDefQos.Arp.PreemptVuln == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
+		if sessRule.AuthDefQos.Arp.GetPreemptVuln() == models.PREEMPTIONVULNERABILITY_PREEMPTABLE {
 			arpPreemptVul = ngapType.PreEmptionVulnerabilityPresentPreEmptable
 		}
 	}

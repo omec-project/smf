@@ -1331,7 +1331,7 @@ func (s *twoRuleSession) flowQERAfter(param *pfcpParam, pdr *smf_context.PDR) *s
 func TestARateChangeThatDoesNotRepeatItsRuleReachesTheRule(t *testing.T) {
 	s := newTwoRuleSession(t, false)
 	s.withPfcpContext()
-	changed := (*s.rateChange().QosDecs)[cirQosID]
+	changed := s.rateChange().GetQosDecs()[cirQosID]
 	decision := roundTrip(&models.SmPolicyDecision{QosDecs: &map[string]*models.QosData{cirQosID: changed}})
 	s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, decision)}
 
@@ -1401,7 +1401,7 @@ func TestARateChangeKeepsADisabledFlowClosed(t *testing.T) {
 	s.sm.SmPolicyData.SmCtxtPccRules.PccRules[cirRuleID] = &committedRule
 	s.sm.SmPolicyData.SmCtxtTCData.TrafficControlData[tcID] = &models.TrafficControlData{TcId: tcID, FlowStatus: &disabled}
 
-	changed := (*s.rateChange().QosDecs)[cirQosID]
+	changed := s.rateChange().GetQosDecs()[cirQosID]
 	decision := roundTrip(&models.SmPolicyDecision{QosDecs: &map[string]*models.QosData{cirQosID: changed}})
 	s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, decision)}
 
@@ -1520,7 +1520,7 @@ func TestASessionQERIsBuiltOnlyForRulesAddedToAnEmptiedNode(t *testing.T) {
 		s := newTwoRuleSession(t, false)
 		s.withPfcpContext()
 		s.emptyNode()
-		changed := (*s.rateChange().QosDecs)[cirQosID]
+		changed := s.rateChange().GetQosDecs()[cirQosID]
 		decision := roundTrip(&models.SmPolicyDecision{QosDecs: &map[string]*models.QosData{cirQosID: changed}})
 		s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, decision)}
 
@@ -1727,7 +1727,7 @@ func TestARateChangeInAnySpellingReachesTheUserPlane(t *testing.T) {
 	for _, spelling := range [][2]string{{"10.0 Mbps", "20.0 Mbps"}, {"10Mbps", "20Mbps"}} {
 		s := newTwoRuleSession(t, false)
 		decision := s.rateChange()
-		changed := (*decision.QosDecs)[cirQosID]
+		changed := decision.GetQosDecs()[cirQosID]
 		changed.MaxbrUl = *openapi.NewNullableString(openapi.PtrString(spelling[0]))
 		changed.MaxbrDl = *openapi.NewNullableString(openapi.PtrString(spelling[1]))
 		(*decision.QosDecs)[cirQosID] = changed
@@ -2405,7 +2405,7 @@ func TestANegativeDecidedPrecedenceLeavesThePDRsPrecedence(t *testing.T) {
 	s := newTwoRuleSession(t, false)
 	s.cirUL.Precedence, s.cirDL.Precedence = 200, 200
 	decision := s.rateChange()
-	rule := decision.PccRules[cirRuleID]
+	rule := decision.GetPccRules()[cirRuleID]
 	rule.Precedence = openapi.PtrInt32(-5)
 	decision.PccRules[cirRuleID] = rule
 	s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, decision)}

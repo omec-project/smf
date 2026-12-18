@@ -37,7 +37,7 @@ func TestCommittingAModificationRecordsTheModifiedEntries(t *testing.T) {
 	if got := committed.SmCtxtQosData.QosData[qosID].GetMaxbrUl(); got != "5 Mbps" {
 		t.Errorf("committed MBR uplink = %q, want the accepted 5 Mbps", got)
 	}
-	if got := committed.SmCtxtPccRules.PccRules[ruleID].RefQosData; len(got) != 1 || got[0] != newQosID {
+	if got := committed.SmCtxtPccRules.PccRules[ruleID].GetRefQosData(); len(got) != 1 || got[0] != newQosID {
 		t.Errorf("committed rule refers to %v, want the QoS data it was re-pointed at", got)
 	}
 

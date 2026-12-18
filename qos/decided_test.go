@@ -42,13 +42,13 @@ func TestADecidedEntryIsTheDecisionsTheCommittedOneOrNone(t *testing.T) {
 			}
 			continue
 		}
-		if rule == nil || rule.RefQosData[0] != want {
+		if rule == nil || rule.GetRefQosData()[0] != want {
 			t.Errorf("%s: PCC rule = %+v, want the %s one", name, rule, want)
 		}
-		if qosData == nil || qosData.QosId != name+"-"+want {
+		if qosData == nil || qosData.GetQosId() != name+"-"+want {
 			t.Errorf("%s: QoS data = %+v, want the %s one", name, qosData, want)
 		}
-		if tcData == nil || tcData.TcId != name+"-"+want {
+		if tcData == nil || tcData.GetTcId() != name+"-"+want {
 			t.Errorf("%s: traffic control data = %+v, want the %s one", name, tcData, want)
 		}
 	}

@@ -216,11 +216,11 @@ func updateSNssaiInfo(upfNode *UPNode, newInfo models.SnssaiUpfInfoItem) {
 		DnnList: make([]DnnUPFInfoItem, 0),
 	}
 
-	for _, dnnInfoConfig := range newInfo.DnnUpfInfoList {
+	for _, dnnInfoConfig := range newInfo.GetDnnUpfInfoList() {
 		newSnssai.DnnList = append(newSnssai.DnnList, DnnUPFInfoItem{
-			Dnn:             dnnInfoConfig.Dnn,
-			DnaiList:        dnnInfoConfig.DnaiList,
-			PduSessionTypes: dnnInfoConfig.PduSessionTypes,
+			Dnn:             dnnInfoConfig.GetDnn(),
+			DnaiList:        dnnInfoConfig.GetDnaiList(),
+			PduSessionTypes: dnnInfoConfig.GetPduSessionTypes(),
 		})
 	}
 
@@ -363,11 +363,11 @@ func getOrCreateUpfNode(existing *UserPlaneInformation, name string, node *facto
 				DnnList: make([]DnnUPFInfoItem, 0),
 			}
 
-			for _, dnnInfoConfig := range snssaiInfoConfig.DnnUpfInfoList {
+			for _, dnnInfoConfig := range snssaiInfoConfig.GetDnnUpfInfoList() {
 				snssaiInfo.DnnList = append(snssaiInfo.DnnList, DnnUPFInfoItem{
-					Dnn:             dnnInfoConfig.Dnn,
-					DnaiList:        dnnInfoConfig.DnaiList,
-					PduSessionTypes: dnnInfoConfig.PduSessionTypes,
+					Dnn:             dnnInfoConfig.GetDnn(),
+					DnaiList:        dnnInfoConfig.GetDnaiList(),
+					PduSessionTypes: dnnInfoConfig.GetPduSessionTypes(),
 				})
 			}
 			snssaiInfos = append(snssaiInfos, snssaiInfo)

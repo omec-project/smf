@@ -798,7 +798,7 @@ func GetQosDataChanges(qf1, qf2 *models.QosData) bool {
 		return true
 	}
 
-	if qf1.QosId != qf2.QosId ||
+	if qf1.GetQosId() != qf2.GetQosId() ||
 		!sameValue(qf1.Var5qi, qf2.Var5qi) ||
 		!sameNullable(qf1.MaxbrUl, qf2.MaxbrUl) ||
 		!sameNullable(qf1.MaxbrDl, qf2.MaxbrDl) ||
@@ -818,13 +818,13 @@ func GetQosDataChanges(qf1, qf2 *models.QosData) bool {
 	}
 
 	// Compare ARP separately
-	if (qf1.Arp == nil) != (qf2.Arp == nil) {
+	if qf1.HasArp() != qf2.HasArp() {
 		return true
 	}
-	if qf1.Arp != nil && qf2.Arp != nil {
+	if qf1.HasArp() && qf2.HasArp() {
 		if !sameNullable(qf1.Arp.PriorityLevel, qf2.Arp.PriorityLevel) ||
-			qf1.Arp.PreemptCap != qf2.Arp.PreemptCap ||
-			qf1.Arp.PreemptVuln != qf2.Arp.PreemptVuln {
+			qf1.Arp.GetPreemptCap() != qf2.Arp.GetPreemptCap() ||
+			qf1.Arp.GetPreemptVuln() != qf2.Arp.GetPreemptVuln() {
 			return true
 		}
 	}

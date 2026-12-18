@@ -1072,7 +1072,7 @@ func TestAPolicyNotificationRefusedDuringAReleaseStagesNoPayload(t *testing.T) {
 	if !ok {
 		t.Fatalf("answer body = %T, want the update error", rsp.Body)
 	}
-	if body.BinaryDataN1SmMessage != nil || body.BinaryDataN2SmInformation != nil {
+	if body.HasBinaryDataN1SmMessage() || body.HasBinaryDataN2SmInformation() {
 		t.Error("the refusal staged NAS or NGAP payloads that the callback never sends or removes")
 	}
 	// Nothing failed in the user plane: the rules cannot be enforced by a network initiated
@@ -1160,10 +1160,10 @@ func TestARepeatedReleaseRequestResendsN2OnlyWhileActivated(t *testing.T) {
 
 			response := sendN1(t, smContext, encodeReleaseRequest(t, 10, t3592TestPti))
 
-			if response.BinaryDataN1SmMessage == nil {
+			if !response.HasBinaryDataN1SmMessage() {
 				t.Fatal("the Command was not sent again")
 			}
-			if got := response.BinaryDataN2SmInformation != nil; got != tc.wantN2 {
+			if got := response.HasBinaryDataN2SmInformation(); got != tc.wantN2 {
 				t.Errorf("N2 release request sent = %v, want %v", got, tc.wantN2)
 			}
 		})

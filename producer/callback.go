@@ -361,7 +361,7 @@ func unbuiltAddedRules(smContext *smfContext.SMContext, node *smfContext.DataPat
 			switch pdr := tunnel.PDR[name]; {
 			case pdr == nil:
 				unbuilt = append(unbuilt, fmt.Errorf("PCC rule %s has no %s PDR", name, dir))
-			case len(pdr.QER) == 0 && len(rule.RefQosData) > 0:
+			case len(pdr.QER) == 0 && len(rule.GetRefQosData()) > 0:
 				unbuilt = append(unbuilt, fmt.Errorf("PCC rule %s has no %s flow QER", name, dir))
 			}
 		}
@@ -423,16 +423,16 @@ func requalifiedPccRules(smContext *smfContext.SMContext) map[string]string {
 
 		_, ok := update.PccRuleUpdate.GetModPccRuleUpdate()[name]
 		qosRef := ""
-		if len(rule.RefQosData) > 0 {
-			qosRef = rule.RefQosData[0]
+		if len(rule.GetRefQosData()) > 0 {
+			qosRef = rule.GetRefQosData()[0]
 			if !ok {
 				_, ok = changed[qosRef]
 			}
 			if !ok {
 				_, ok = update.QosFlowUpdate.GetAdded()[qosRef]
 			}
-			if !ok && len(rule.RefTcData) > 0 {
-				_, ok = update.TCUpdate.GetModified()[rule.RefTcData[0]]
+			if !ok && len(rule.GetRefTcData()) > 0 {
+				_, ok = update.TCUpdate.GetModified()[rule.GetRefTcData()[0]]
 			}
 		}
 		if !ok {
@@ -571,8 +571,8 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 	tcRef := ""
 	var precedence *uint32
 	if rule := qos.DecidedPccRule(smContext.SmPolicyUpdates[0].SmPolicyDecision, &smContext.SmPolicyData, name); rule != nil {
-		if len(rule.RefTcData) > 0 {
-			tcRef = rule.RefTcData[0]
+		if len(rule.GetRefTcData()) > 0 {
+			tcRef = rule.GetRefTcData()[0]
 		}
 		if decided, ok := rule.GetPrecedenceOk(); ok {
 			if *decided < 0 {

@@ -83,7 +83,7 @@ func GetTCDataChanges(pcfTc, ctxtTc *models.TrafficControlData) bool {
 
 	// By value, for the reason GetQosDataChanges gives: compared by pointer, every entry of a decoded
 	// decision read as modified.
-	if pcfTc.TcId != ctxtTc.TcId ||
+	if pcfTc.GetTcId() != ctxtTc.GetTcId() ||
 		!sameValue(pcfTc.FlowStatus, ctxtTc.FlowStatus) ||
 		!sameValue(pcfTc.MuteNotif, ctxtTc.MuteNotif) ||
 		!sameNullable(pcfTc.TrafficSteeringPolIdDl, ctxtTc.TrafficSteeringPolIdDl) ||
@@ -95,7 +95,7 @@ func GetTCDataChanges(pcfTc, ctxtTc *models.TrafficControlData) bool {
 		return true
 	}
 
-	if !compareRouteToLocations(pcfTc.RouteToLocs, ctxtTc.RouteToLocs) {
+	if !compareRouteToLocations(pcfTc.GetRouteToLocs(), ctxtTc.GetRouteToLocs()) {
 		return true
 	}
 
@@ -114,9 +114,9 @@ func compareRedirectInfo(a, b *models.RedirectInformation) bool {
 		return false
 	}
 
-	return a.RedirectEnabled == b.RedirectEnabled &&
-		a.RedirectAddressType == b.RedirectAddressType &&
-		a.RedirectServerAddress == b.RedirectServerAddress
+	return sameValue(a.RedirectEnabled, b.RedirectEnabled) &&
+		sameValue(a.RedirectAddressType, b.RedirectAddressType) &&
+		sameValue(a.RedirectServerAddress, b.RedirectServerAddress)
 }
 
 func compareRouteToLocations(a, b []models.RouteToLocation) bool {
@@ -125,8 +125,8 @@ func compareRouteToLocations(a, b []models.RouteToLocation) bool {
 	}
 
 	for i := range a {
-		if a[i].Dnai != b[i].Dnai ||
-			a[i].RouteProfId != b[i].RouteProfId ||
+		if a[i].GetDnai() != b[i].GetDnai() ||
+			!sameNullable(a[i].RouteProfId, b[i].RouteProfId) ||
 			!compareRouteInformation(a[i].RouteInfo.Get(), b[i].RouteInfo.Get()) {
 			return false
 		}
@@ -142,9 +142,9 @@ func compareRouteInformation(a, b *models.RouteInformation) bool {
 		return false
 	}
 
-	return a.Ipv4Addr == b.Ipv4Addr &&
-		a.Ipv6Addr == b.Ipv6Addr &&
-		a.PortNumber == b.PortNumber
+	return sameValue(a.Ipv4Addr, b.Ipv4Addr) &&
+		sameValue(a.Ipv6Addr, b.Ipv6Addr) &&
+		a.GetPortNumber() == b.GetPortNumber()
 }
 
 func compareUpPathChgEvent(a, b *models.UpPathChgEvent) bool {
@@ -154,7 +154,7 @@ func compareUpPathChgEvent(a, b *models.UpPathChgEvent) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.NotificationUri == b.NotificationUri &&
-		a.NotifCorreId == b.NotifCorreId &&
-		a.DnaiChgType == b.DnaiChgType
+	return a.GetNotificationUri() == b.GetNotificationUri() &&
+		a.GetNotifCorreId() == b.GetNotifCorreId() &&
+		a.GetDnaiChgType() == b.GetDnaiChgType()
 }

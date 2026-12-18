@@ -334,12 +334,12 @@ func validateSmPolicyDecision(smPolicy *models.SmPolicyDecision) error {
 			return fmt.Errorf("session rule is null")
 		}
 
-		if rule.AuthSessAmbr == nil {
+		if !rule.HasAuthSessAmbr() {
 			logger.ConsumerLog.Errorf("SM policy decision rule [%s] validation failure, authorised session ambr missing", name)
 			return fmt.Errorf("authorised session ambr missing")
 		}
 
-		if rule.AuthDefQos == nil {
+		if !rule.HasAuthDefQos() {
 			logger.ConsumerLog.Errorf("SM policy decision rule [%s] validation failure, authorised default qos missing", name)
 			return fmt.Errorf("authorised default qos missing")
 		}

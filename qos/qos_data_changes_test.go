@@ -52,7 +52,7 @@ func TestGetQosDataChangesComparesValuesNotPointers(t *testing.T) {
 		"5QI":          func(q *models.QosData) { q.Var5qi = openapi.PtrInt32(2) },
 		"5QI absent":   func(q *models.QosData) { q.Var5qi = nil },
 		"ARP priority": func(q *models.QosData) {
-			arp := *q.Arp
+			arp := q.GetArp()
 			arp.PriorityLevel = *openapi.NewNullableInt32(openapi.PtrInt32(6))
 			q.Arp = &arp
 		},

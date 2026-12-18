@@ -149,7 +149,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.GetRefQosData()[0])
 			qosRule := BuildAddQoSRuleFromPccRule(pccRuleVal, refQosData, OperationCodeCreateNewQoSRule)
 			if qosRule == nil {
 				logger.QosLog.Warnf("skip QoS rule build for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
@@ -166,7 +166,7 @@ func BuildQosRules(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.GetRefQosData()[0])
 			qosRule := BuildModifyQosRuleFromPccRule(pccRuleVal, refQosData, OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters)
 			if qosRule == nil {
 				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: no QoS data, no usable identifier, or no flows to build packet filters from", pccRuleName)
@@ -211,7 +211,7 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 				continue
 			}
 			// Get reference QoS data using the RefQosData index
-			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.GetRefQosData()[0])
 
 			// Build a new QoS rule from the PCC rule and reference QoS data
 			qosRule := BuildAddQoSRuleFromPccRule(pccRuleVal, refQosData, OperationCodeCreateNewQoSRule)
@@ -236,7 +236,7 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 				logger.QosLog.Warnf("skip QoS rule modify for PCC rule [%s]: missing QoS reference", pccRuleName)
 				continue
 			}
-			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.RefQosData[0])
+			refQosData := smPolicyUpdates.qosDataOf(pccRuleVal.GetRefQosData()[0])
 
 			// Build a QoS rule for modification (OperationCode can be same as create depending on implementation)
 			qosRule := BuildModifyQosRuleFromPccRule(pccRuleVal, refQosData, OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters)
@@ -340,7 +340,7 @@ func BuildAddQoSRuleFromPccRule(pccRule *models.PccRule, qosData *models.QosData
 	// all of them without one is not a rule the UE can install (TS 24.501 subclause 9.11.4.13).
 	// The user plane refuses the same shape -- BuildCreatePdrFromPccRule has no flow to build a
 	// PDI from -- so building it here would announce to the UE a rule nothing enforces.
-	if len(pccRule.FlowInfos) == 0 {
+	if len(pccRule.GetFlowInfos()) == 0 {
 		return nil
 	}
 
@@ -373,7 +373,7 @@ func BuildModifyQosRuleFromPccRule(pccRule *models.PccRule, qosData *models.QosD
 	// all of them without one is not a rule the UE can install (TS 24.501 subclause 9.11.4.13).
 	// The user plane refuses the same shape -- BuildCreatePdrFromPccRule has no flow to build a
 	// PDI from -- so building it here would announce to the UE a rule nothing enforces.
-	if len(pccRule.FlowInfos) == 0 {
+	if len(pccRule.GetFlowInfos()) == 0 {
 		return nil
 	}
 
@@ -452,7 +452,7 @@ func (q *QosRule) BuildPacketFilterListFromPccRule(pccRule *models.PccRule) {
 	pfList := []PacketFilter{}
 
 	// Iterate through
-	for _, flow := range pccRule.FlowInfos {
+	for _, flow := range pccRule.GetFlowInfos() {
 		pf := GetPacketFilterFromFlowInfo(&flow)
 		pfList = append(pfList, pf)
 	}

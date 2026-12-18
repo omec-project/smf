@@ -223,7 +223,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 	smContext.DNNInfo = smf_context.RetrieveDnnInformation(createData.GetSNssai(), createData.GetDnn())
 	if smContext.DNNInfo == nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextCreate, S-NSSAI[sst: %d, sd: %s] DNN[%s] not matched DNN Config",
-			createData.SNssai.Sst, createData.SNssai.Sd, createData.Dnn)
+			createData.SNssai.GetSst(), createData.SNssai.GetSd(), createData.GetDnn())
 		txn.Rsp = smContext.GeneratePDUSessionEstablishmentReject("DnnNotSupported")
 		return fmt.Errorf("SnssaiError")
 	}
@@ -300,7 +300,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 			}()
 			metrics.IncrementSvcUdmMsgStats(smfSelf.NfInstanceID, string(svcmsgtypes.SmSubscriptionDataRetrieval), "In", http.StatusText(rsp.StatusCode), "")
 			slice := *sessSubData.ArrayOfSessionManagementSubscriptionData
-			dnnConf := *slice[0].DnnConfigurations
+			dnnConf := slice[0].GetDnnConfigurations()
 			smContext.DnnConfiguration = dnnConf[smContext.Dnn]
 			smContext.SubPduSessLog.Debugf("PDUSessionSMContextCreate, subscription data retrieved from UDM")
 		} else {
@@ -318,7 +318,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 		if sessSubData != nil {
 			metrics.IncrementSvcUdmMsgStats(smfSelf.NfInstanceID, string(svcmsgtypes.SmSubscriptionDataRetrieval), "In", http.StatusText(rsp.StatusCode), "")
 			slice := *sessSubData.ArrayOfSessionManagementSubscriptionData
-			dnnConf := *slice[0].DnnConfigurations
+			dnnConf := slice[0].GetDnnConfigurations()
 			smContext.DnnConfiguration = dnnConf[smContext.Dnn]
 			smContext.SubPduSessLog.Debugf("PDUSessionSMContextCreate, subscription data retrieved from UDM")
 		} else {
@@ -389,18 +389,18 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 	}
 
 	if smfSelf.ULCLSupport && smfSelf.UeRoutingManager != nil && smfSelf.UeRoutingManager.HasPath(createData.GetSupi()) {
-		smContext.SubPduSessLog.Debugf("PDUSessionSMContextCreate: SUPI[%s] has pre-configured route", createData.Supi)
+		smContext.SubPduSessLog.Debugf("PDUSessionSMContextCreate: SUPI[%s] has pre-configured route", createData.GetSupi())
 		uePreConfigPaths := smfSelf.UeRoutingManager.GetPath(createData.GetSupi())
 		smContext.Tunnel.DataPathPool = uePreConfigPaths.DataPathPool
 		smContext.Tunnel.PathIDGenerator = uePreConfigPaths.PathIDGenerator
 		defaultPath = smContext.Tunnel.DataPathPool.GetDefaultPath()
 		if defaultPath == nil {
-			smContext.SubPduSessLog.Warnf("no default path found for SUPI[%s]", createData.Supi)
+			smContext.SubPduSessLog.Warnf("no default path found for SUPI[%s]", createData.GetSupi())
 		} else if err := ensureDataPathUpfAssociated(defaultPath); err != nil {
 			// Refused for the same reason as the activation below: a session whose user plane was
 			// never associated has nothing to accept with, and carrying on builds an accept for a
 			// path that does not exist. The branch beside this one has always refused here.
-			smContext.SubPduSessLog.Errorf("ensureDataPathUpfAssociated error for SUPI[%s]: %v", createData.Supi, err)
+			smContext.SubPduSessLog.Errorf("ensureDataPathUpfAssociated error for SUPI[%s]: %v", createData.GetSupi(), err)
 			txn.Rsp = smContext.GeneratePDUSessionEstablishmentReject("UPFDataPathError")
 
 			return fmt.Errorf("DataPathError")
@@ -410,7 +410,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 			// nothing to accept with: the establishment accept that follows reads the active
 			// session rule for the Session-AMBR, and the same absence that stopped the build stops
 			// that too -- one step later, as a panic, in a builder that cannot say what went wrong.
-			smContext.SubPduSessLog.Errorf("ActivateTunnelAndPDR error for SUPI[%s]: %v", createData.Supi, err)
+			smContext.SubPduSessLog.Errorf("ActivateTunnelAndPDR error for SUPI[%s]: %v", createData.GetSupi(), err)
 			txn.Rsp = smContext.GeneratePDUSessionEstablishmentReject("UPFDataPathError")
 
 			return fmt.Errorf("DataPathError")
