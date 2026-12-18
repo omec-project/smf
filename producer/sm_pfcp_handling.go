@@ -6,12 +6,23 @@
 package producer
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
 	smf_context "github.com/omec-project/smf/context"
 	pfcp_message "github.com/omec-project/smf/pfcp/message"
 )
+
+// errModificationRefused is the user plane refusing a modification. It applied none of it (TS 29.244
+// clause 6.3.3.3), unlike a modification that went unanswered, which it may have applied.
+var errModificationRefused = errors.New("the user plane refused the modification")
+
+// notApplied reports whether err, from SendPfcpSessionModifyReq, is a modification the user plane
+// holds none of: one it refused, or one never sent.
+func notApplied(err error) bool {
+	return errors.Is(err, errModificationRefused) || errors.Is(err, pfcp_message.ErrModificationNotSent)
+}
 
 // sendModificationRequest is the send SendPfcpSessionModifyReq makes, replaceable so a test can have
 // the request go out and then hand the caller the user plane's answer.
@@ -28,19 +39,19 @@ func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpP
 	// between the two -- the guard would narrow the window, not close it.
 	tunnel := smContext.Tunnel
 	if tunnel == nil {
-		return fmt.Errorf("pfcp session modification not sent: it has no tunnel to send through")
+		return fmt.Errorf("%w: it has no tunnel to send through", pfcp_message.ErrModificationNotSent)
 	}
 
 	defaultPath := tunnel.DataPathPool.GetDefaultPath()
 	if defaultPath == nil || defaultPath.FirstDPNode == nil || defaultPath.FirstDPNode.UPF == nil {
-		return fmt.Errorf("pfcp session modification not sent: it has no user plane on its default path")
+		return fmt.Errorf("%w: it has no user plane on its default path", pfcp_message.ErrModificationNotSent)
 	}
 
 	ANUPF := defaultPath.FirstDPNode
 
 	if err := sendModificationRequest(ANUPF.UPF.NodeID, smContext,
-		pfcpParam.pdrList, pfcpParam.farList, pfcpParam.barList, pfcpParam.qerList,
-		pfcpParam.removePDR, pfcpParam.removeFAR, pfcpParam.removeQER, ANUPF.UPF.PFCPPort()); err != nil {
+		pfcpParam.pdrList, pfcpParam.farList, pfcpParam.barList, pfcpParam.qerList, pfcpParam.urrList,
+		pfcpParam.removePDR, pfcpParam.removeFAR, pfcpParam.removeQER, pfcpParam.removeURR, ANUPF.UPF.PFCPPort()); err != nil {
 		// Returning rather than waiting, whatever failed: the answer that ends the wait is put on
 		// the channel by dispatching the user plane's response, and every failure here is a
 		// failure to dispatch one. Waiting would wait for a response nobody will send.
@@ -57,12 +68,15 @@ func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpP
 
 	case smf_context.SessionUpdateFailed:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Update Failed")
-		fallthrough
+		return fmt.Errorf("pfcp modification failure: %w", errModificationRefused)
 	case smf_context.SessionUpdateTimeout:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification Timeout")
 
 		err := fmt.Errorf("pfcp modification failure")
 		return err
+	case smf_context.SessionUpdateNotSent:
+		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification not sent")
+		return fmt.Errorf("pfcp modification failure: %w", pfcp_message.ErrModificationNotSent)
 	}
 
 	return nil

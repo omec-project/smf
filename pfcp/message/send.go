@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,12 @@ import (
 	mi "github.com/omec-project/util/metricinfo"
 	"github.com/wmnsk/go-pfcp/message"
 )
+
+// ErrModificationNotSent is a Session Modification Request that never left the SMF: its user plane
+// had no PFCP context, the request could not be built or handed to the UDP layer, or its first
+// datagram could not be written (SessionUpdateNotSent). The user plane received none of it, unlike a
+// request that went unanswered, which it may have applied.
+var ErrModificationNotSent = errors.New("the pfcp session modification request was not sent")
 
 var seq atomic.Uint32
 
@@ -341,6 +348,9 @@ func SendPfcpSessionEstablishmentRequest(
 
 	nodeIDIPAddress := smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp()
 
+	urrs := urrsOf(pdrList, nil)
+	// Before the build, which marks them created: the UPF numbers a new URR's reports from 0.
+	ctx.TrackURRs(pfcpContext.LocalSEID, urrs)
 	pfcpMsg, err := BuildPfcpSessionEstablishmentRequest(
 		getSeqNumber(),
 		nodeIDIPAddress.String(),
@@ -349,6 +359,7 @@ func SendPfcpSessionEstablishmentRequest(
 		pdrList,
 		farList,
 		qerList,
+		urrs,
 	)
 	if err != nil {
 		return err
@@ -461,13 +472,15 @@ func SendPfcpSessionModificationRequest(
 	farList []*smf_context.FAR,
 	barList []*smf_context.BAR,
 	qerList []*smf_context.QER,
+	urrList []*smf_context.URR,
 	removePDR []*smf_context.PDR,
 	removeFAR []*smf_context.FAR,
 	removeQER []*smf_context.QER,
+	removeURR []*smf_context.URR,
 	upfPort uint16,
 ) error {
-	return sendPfcpSessionModificationRequest(upNodeID, ctx, pdrList, farList, qerList,
-		removePDR, removeFAR, removeQER, upfPort, false)
+	return sendPfcpSessionModificationRequest(upNodeID, ctx, pdrList, farList, qerList, urrList,
+		removePDR, removeFAR, removeQER, removeURR, upfPort, false)
 }
 
 // SendAwaitedPfcpSessionModificationRequest sends a modification whose caller then waits on the
@@ -485,13 +498,15 @@ func SendAwaitedPfcpSessionModificationRequest(
 	farList []*smf_context.FAR,
 	barList []*smf_context.BAR,
 	qerList []*smf_context.QER,
+	urrList []*smf_context.URR,
 	removePDR []*smf_context.PDR,
 	removeFAR []*smf_context.FAR,
 	removeQER []*smf_context.QER,
+	removeURR []*smf_context.URR,
 	upfPort uint16,
 ) error {
-	return sendPfcpSessionModificationRequest(upNodeID, ctx, pdrList, farList, qerList,
-		removePDR, removeFAR, removeQER, upfPort, true)
+	return sendPfcpSessionModificationRequest(upNodeID, ctx, pdrList, farList, qerList, urrList,
+		removePDR, removeFAR, removeQER, removeURR, upfPort, true)
 }
 
 // The request carries no BARs, so the barList the exported senders accept goes no further.
@@ -501,9 +516,11 @@ func sendPfcpSessionModificationRequest(
 	pdrList []*smf_context.PDR,
 	farList []*smf_context.FAR,
 	qerList []*smf_context.QER,
+	urrList []*smf_context.URR,
 	removePDR []*smf_context.PDR,
 	removeFAR []*smf_context.FAR,
 	removeQER []*smf_context.QER,
+	removeURR []*smf_context.URR,
 	upfPort uint16,
 	awaited bool,
 ) error {
@@ -511,20 +528,23 @@ func sendPfcpSessionModificationRequest(
 	upNodeIDStr := upNodeID.ResolveNodeIdToIp().String()
 	pfcpContext, ok := ctx.PFCPContext[upNodeIDStr]
 	if !ok {
-		return fmt.Errorf("PFCP Context not found for NodeID[%s]", upNodeIDStr)
+		return fmt.Errorf("%w: PFCP Context not found for NodeID[%s]", ErrModificationNotSent, upNodeIDStr)
 	}
 
 	// The builder marks every rule it is handed as applied while it builds, so a request that then
 	// fails to leave the SMF is put back through this. Without it, "not sent" was true of the wire
 	// and false of the session: the rules read as applied, the user plane had never received them,
 	// and the next modification -- which sends only rules not yet applied -- skipped them for good.
-	restoreRuleStates := snapshotRuleStates(pdrList, farList, qerList)
+	// The URRs the PDRs refer to go with them: a PDR naming a URR the UPF does not hold is refused.
+	urrList = urrsOf(pdrList, urrList)
+	ctx.TrackURRs(pfcpContext.LocalSEID, urrList)
+	restoreRuleStates := snapshotRuleStates(pdrList, farList, qerList, urrList)
 
-	pfcpMsg, err := BuildPfcpSessionModificationRequest(seqNum, pfcpContext.LocalSEID, pfcpContext.RemoteSEID, smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp(), pdrList, farList, qerList, removePDR, removeFAR, removeQER)
+	pfcpMsg, err := BuildPfcpSessionModificationRequest(seqNum, pfcpContext.LocalSEID, pfcpContext.RemoteSEID, smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp(), pdrList, farList, qerList, urrList, removePDR, removeFAR, removeQER, removeURR)
 	if err != nil {
 		restoreRuleStates()
 
-		return err
+		return fmt.Errorf("%w: %w", ErrModificationNotSent, err)
 	}
 	upaddr := &net.UDPAddr{
 		IP:   upNodeID.ResolveNodeIdToIp(),
@@ -575,7 +595,7 @@ func sendPfcpSessionModificationRequest(
 			FetchPfcpTxn(pfcpMsg.Sequence())
 			restoreRuleStates()
 
-			return err
+			return fmt.Errorf("%w: %w", ErrModificationNotSent, err)
 		}
 	}
 	ctx.SubPfcpLog.Infof("sent PFCP Session Modify Request to NodeID[%s]", upNodeID.ResolveNodeIdToIp().String())
@@ -925,7 +945,9 @@ func awaitingRelease(smContext *smf_context.SMContext) bool {
 // snapshotRuleStates records the states of the rules a request is about to be built from, and
 // returns what puts them back. Only for a request that provably never left the SMF: once one has,
 // what the user plane holds is not known, and restoring the SMF's view would be guessing.
-func snapshotRuleStates(pdrs []*smf_context.PDR, fars []*smf_context.FAR, qers []*smf_context.QER) func() {
+func snapshotRuleStates(pdrs []*smf_context.PDR, fars []*smf_context.FAR, qers []*smf_context.QER,
+	urrs []*smf_context.URR,
+) func() {
 	pdrStates := make([]smf_context.RuleState, len(pdrs))
 	for i, pdr := range pdrs {
 		if pdr != nil {
@@ -947,7 +969,20 @@ func snapshotRuleStates(pdrs []*smf_context.PDR, fars []*smf_context.FAR, qers [
 		}
 	}
 
+	urrStates := make([]smf_context.RuleState, len(urrs))
+	for i, urr := range urrs {
+		if urr != nil {
+			urrStates[i] = urr.State
+		}
+	}
+
 	return func() {
+		for i, urr := range urrs {
+			if urr != nil {
+				urr.State = urrStates[i]
+			}
+		}
+
 		for i, pdr := range pdrs {
 			if pdr != nil {
 				pdr.State = pdrStates[i]
@@ -966,6 +1001,21 @@ func snapshotRuleStates(pdrs []*smf_context.PDR, fars []*smf_context.FAR, qers [
 			}
 		}
 	}
+}
+
+// urrsOf is urrs followed by the URRs pdrs refer to that urrs does not name.
+func urrsOf(pdrs []*smf_context.PDR, urrs []*smf_context.URR) []*smf_context.URR {
+	named := make(map[*smf_context.URR]bool, len(urrs))
+	for _, urr := range urrs {
+		named[urr] = true
+	}
+	for _, pdr := range pdrs {
+		if pdr != nil && pdr.URR != nil && !named[pdr.URR] {
+			named[pdr.URR] = true
+			urrs = append(urrs, pdr.URR)
+		}
+	}
+	return urrs
 }
 
 // reportSendFailure is the part of a send failure that concerns no session: the log, the bounded N4
@@ -1145,9 +1195,15 @@ func handleSendPfcpSessModReqError(msg message.Message, pfcpErr error, localSEID
 	// alone is shared by every modification in flight on the session, awaited or not. A revert waits
 	// whatever the state, which a transaction's trailing state change can move on while the revert is
 	// in flight; the response handlers deliver its answer by RevertOwed, and so does this.
+	// A request whose first datagram was never written is one the user plane never received; one that
+	// went out at least once may have been applied, whatever came of its retransmissions.
+	verdict := smf_context.SessionUpdateTimeout
+	if errors.Is(pfcpErr, udp.ErrRequestNotSent) {
+		verdict = smf_context.SessionUpdateNotSent
+	}
 	answerFailedRequest(smContext,
 		awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()),
-		smf_context.SessionUpdateTimeout)
+		verdict)
 }
 
 type adapterMessage struct {

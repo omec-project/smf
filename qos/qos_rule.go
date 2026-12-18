@@ -288,7 +288,8 @@ func BuildQosRulesPDUMod(smPolicyUpdates *PolicyUpdate) QoSRules {
 // CheckRuleIDs reports the PCC rules the update adds or changes whose identifier cannot be a QoS
 // rule identifier. Such a rule cannot be described to the UE, so it must not be given to the user
 // plane and the radio as though the UE had it. A rule that names no QoS data gets no QoS rule, and
-// its identifier is not used.
+// its identifier is not used. Nor does a rule whose only change is the charging data it refers to:
+// the UE is not told of it.
 func CheckRuleIDs(update *PolicyUpdate) error {
 	if update == nil {
 		return nil
@@ -298,8 +299,8 @@ func CheckRuleIDs(update *PolicyUpdate) error {
 	for _, rules := range []map[string]*models.PccRule{
 		update.PccRuleUpdate.GetAddPccRuleUpdate(), update.PccRuleUpdate.GetModPccRuleUpdate(),
 	} {
-		for _, rule := range rules {
-			if len(rule.GetRefQosData()) == 0 {
+		for name, rule := range rules {
+			if len(rule.GetRefQosData()) == 0 || update.PccRuleUpdate.ChangesOnlyChargingOf(name) {
 				continue
 			}
 			if _, err := ParseQosRuleId(rule.GetPccRuleId()); err != nil {

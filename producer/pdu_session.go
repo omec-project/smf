@@ -447,6 +447,11 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 		return fmt.Errorf("InsufficientResourceSliceDnn")
 	}
 
+	// With the policy known, and so each rating group and its charging method; and with the user
+	// plane chosen, and so whether a UPF chooses the UE's address. A session refused for want of a
+	// user plane creates no charging data resource. The create runs beside the establishment.
+	startCharging(smContext)
+
 	// AMF Selection for SMF -> AMF communication
 	if problemDetails, err := consumer.SendNFDiscoveryServingAMF(smContext); err != nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextCreate, send NF Discovery Serving AMF Error[%v]", err)
@@ -1136,7 +1141,7 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 			smContext.ChangeState(smf_context.SmStatePfcpModify)
 
 			// Sending PFCP modification with flag set to DROP the packets.
-			err := sendModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, ANUPF.UPF.PFCPPort())
+			err := sendModificationRequest(ANUPF.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, nil, nil, ANUPF.UPF.PFCPPort())
 			if err != nil {
 				smContext.SubPduSessLog.Errorf("pfcp Session Modification Request failed: %v", err)
 
@@ -1211,7 +1216,8 @@ func HandlePFCPResponse(smContext *smf_context.SMContext,
 			Status: http.StatusForbidden,
 			Body:   errBody, // Depends on the reason why N4 fail
 		}
-	case smf_context.SessionUpdateTimeout:
+	// A request never sent is answered as an unanswered one was before it was told apart.
+	case smf_context.SessionUpdateTimeout, smf_context.SessionUpdateNotSent:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification Timeout")
 
 		problemDetail := smferrors.NewExtProblemDetailsWithCause("PFCP Session Mod Timeout", http.StatusGatewayTimeout, "PFCP Session Modification Timeout", "UPF_NOT_RESPONDING")

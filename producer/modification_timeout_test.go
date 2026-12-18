@@ -127,6 +127,58 @@ func TestAModificationTimeoutReleasesTheSessionInTheReleaseState(t *testing.T) {
 	}
 }
 
+// A modification the UE asked for whose request was never written is answered as an unanswered one
+// was before the two were told apart: the session is released.
+func TestAModificationNeverWrittenIsAnsweredAsAnUnansweredOne(t *testing.T) {
+	smContext := &smf_context.SMContext{
+		Supi:                     "imsi-208930000000048",
+		PDUSessionID:             8,
+		SMContextState:           smf_context.SmStatePfcpModify,
+		SubCtxLog:                zap.NewNop().Sugar(),
+		SubPduSessLog:            zap.NewNop().Sugar(),
+		SubPfcpLog:               zap.NewNop().Sugar(),
+		PDUAddress:               &smf_context.UeIpAddr{Ip: net.ParseIP("10.1.0.12")},
+		SBIPFCPCommunicationChan: make(chan smf_context.PFCPSessionResponseStatus, 1),
+	}
+	// The release's Command goes through the N1N2 transfer, under T3592, as in the test above. The
+	// timer starts once the Command's send returns, after the handler; it is stopped here, so that
+	// its expiries do not run into later tests.
+	original := retransmitReleaseCommand
+	t.Cleanup(func() { retransmitReleaseCommand = original })
+	retransmitReleaseCommand = func(*smf_context.SMContext, func() bool, time.Duration) error { return nil }
+	t.Cleanup(func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			smContext.SMLock.Lock()
+			timer := smContext.T3592
+			smContext.T3592 = nil
+			smContext.SMLock.Unlock()
+			if timer != nil {
+				timer.Stop()
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Error("T3592 was not started for the release")
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	smContext.SBIPFCPCommunicationChan <- smf_context.SessionReleaseSuccess
+
+	done := make(chan int)
+	go func() { done <- HandlePFCPResponse(smContext, smf_context.SessionUpdateNotSent).Status }()
+
+	select {
+	case status := <-done:
+		if status != http.StatusGatewayTimeout {
+			t.Errorf("answered %d, want %d as for an unanswered modification", status, http.StatusGatewayTimeout)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the release after a modification never written did not finish")
+	}
+}
+
 // sessionTheUserPlaneAnswers is an active session whose modification goes out and is answered
 // with the given verdict. The send is replaced for the test and reports success, and the verdict is
 // already on the session's channel, where the response handler or the send-error handler puts it:
@@ -137,7 +189,8 @@ func sessionTheUserPlaneAnswers(t *testing.T, verdict smf_context.PFCPSessionRes
 
 	send := sendModificationRequest
 	sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+		[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+		[]*smf_context.URR, uint16,
 	) error {
 		return nil
 	}
@@ -209,7 +262,8 @@ func TestAPolicyUpdateTheUserPlaneDidNotApplyLeavesTheSessionActive(t *testing.T
 			// (BuildPfcpParam resets the map first). An entry left behind is waited on by the next
 			// modification, which would then wait for an answer to this one.
 			sendModificationRequest = func(smf_context.NodeID, *smf_context.SMContext, []*smf_context.PDR, []*smf_context.FAR,
-				[]*smf_context.BAR, []*smf_context.QER, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER, uint16,
+				[]*smf_context.BAR, []*smf_context.QER, []*smf_context.URR, []*smf_context.PDR, []*smf_context.FAR, []*smf_context.QER,
+				[]*smf_context.URR, uint16,
 			) error {
 				smContext.PendingUPF["127.0.0.1"] = true
 				return nil

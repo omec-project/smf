@@ -228,6 +228,7 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 		// Read before the tunnels are extended below: a PDR built there for an added rule does not
 		// carry the session QER yet, so it would empty the intersection this is.
 		sessQERs := sessionQERs(ANUPF)
+		urrsBefore := referencedURRs(ANUPF, nil)
 
 		// The session QER is found on the PDRs that carry it, so a node whose every rule has been
 		// withdrawn has none to find it on, and rules added there -- a revert of that withdrawal
@@ -300,6 +301,8 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 		for name, qosRef := range requalifiedPccRules(smContext) {
 			requalifyRule(smContext, pfcpParam, ANUPF, name, qosRef, sessQERs)
 		}
+		rechargeRules(smContext, pfcpParam, ANUPF, deleted)
+		settleURRs(pfcpParam, ANUPF, urrsBefore)
 	}
 
 	return pfcpParam
@@ -350,10 +353,10 @@ func hasPDRs(node *smfContext.DataPathNode) bool {
 
 // unbuiltAddedRules reports each rule the update adds that the tunnel build left without a PDR in
 // either direction, or with one carrying no flow QER although the rule names QoS data -- a rule
-// that names none has no flow QER at establishment either. The build logs and skips such a rule -- an
-// unassociated node or an exhausted ID pool among the causes -- and where it returns an error, it
-// has stopped before the downlink, so either way nothing else says the rule is missing from what
-// is sent.
+// that names none has no flow QER at establishment either -- or, on a charged node, with no URR
+// although its traffic is charged. The build logs and skips such a rule -- an unassociated node or
+// an exhausted ID pool among the causes -- and where it returns an error, it has stopped before the
+// downlink, so either way nothing else says the rule is missing from what is sent.
 func unbuiltAddedRules(smContext *smfContext.SMContext, node *smfContext.DataPathNode) []error {
 	var unbuilt []error
 	for name, rule := range addedPccRules(smContext) {
@@ -363,21 +366,37 @@ func unbuiltAddedRules(smContext *smfContext.SMContext, node *smfContext.DataPat
 				unbuilt = append(unbuilt, fmt.Errorf("PCC rule %s has no %s PDR", name, dir))
 			case len(pdr.QER) == 0 && len(rule.GetRefQosData()) > 0:
 				unbuilt = append(unbuilt, fmt.Errorf("PCC rule %s has no %s flow QER", name, dir))
+			case pdr.URR == nil && metered(node) && smContext.RatingGroupOfRule(rule) != 0:
+				unbuilt = append(unbuilt, fmt.Errorf("PCC rule %s has no %s URR", name, dir))
 			}
 		}
 	}
 	return unbuilt
 }
 
+// metered reports whether the rules on node are to refer to their rating group's URR: with charging
+// on, on the anchor of its path.
+func metered(node *smfContext.DataPathNode) bool {
+	return factory.SmfConfig.Configuration.ChargingEnabled() && node.IsAnchorUPF()
+}
+
 // addedPccRules names the rules the pending update adds. Their PDRs are built by
 // ActivateUlDlTunnel, under the same names.
 func addedPccRules(smContext *smfContext.SMContext) map[string]*models.PccRule {
-	if len(smContext.SmPolicyUpdates) == 0 || smContext.SmPolicyUpdates[0] == nil ||
-		smContext.SmPolicyUpdates[0].PccRuleUpdate == nil {
+	if len(smContext.SmPolicyUpdates) == 0 {
 		return nil
 	}
 
-	return smContext.SmPolicyUpdates[0].PccRuleUpdate.GetAddPccRuleUpdate()
+	return rulesAddedBy(smContext.SmPolicyUpdates[0])
+}
+
+// rulesAddedBy names the rules update adds.
+func rulesAddedBy(update *qos.PolicyUpdate) map[string]*models.PccRule {
+	if update == nil || update.PccRuleUpdate == nil {
+		return nil
+	}
+
+	return update.PccRuleUpdate.GetAddPccRuleUpdate()
 }
 
 // requalifiedPccRules names the established rules whose QoS data or traffic control data the pending
@@ -421,7 +440,10 @@ func requalifiedPccRules(smContext *smfContext.SMContext) map[string]string {
 			continue
 		}
 
+		// A change to the charging data a rule refers to, and to nothing else of the rule, does not
+		// requalify it: rechargeRules moves its PDRs to the new rating group's URR.
 		_, ok := update.PccRuleUpdate.GetModPccRuleUpdate()[name]
+		ok = ok && !update.PccRuleUpdate.ChangesOnlyChargingOf(name)
 		qosRef := ""
 		if len(rule.GetRefQosData()) > 0 {
 			qosRef = rule.GetRefQosData()[0]
@@ -617,7 +639,8 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 		}
 
 		pfcpParam.requalified = append(pfcpParam.requalified, requalifiedPDR{
-			pdr: pdr, qer: pdr.QER, precedence: pdr.Precedence, state: pdr.State, localFTeid: pdr.PDI.LocalFTeid,
+			pdr: pdr, qer: pdr.QER, urr: pdr.URR, precedence: pdr.Precedence, state: pdr.State,
+			localFTeid: pdr.PDI.LocalFTeid,
 		})
 		if fteid != nil {
 			pdr.PDI.LocalFTeid = fteid
@@ -663,7 +686,7 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 // told from here whether a request that failed was applied. The caller holds SMLock.
 func undoRequalified(pfcpParam *pfcpParam) {
 	for _, r := range pfcpParam.requalified {
-		r.pdr.QER, r.pdr.Precedence, r.pdr.State = r.qer, r.precedence, r.state
+		r.pdr.QER, r.pdr.URR, r.pdr.Precedence, r.pdr.State = r.qer, r.urr, r.precedence, r.state
 		r.pdr.PDI.LocalFTeid = r.localFTeid
 	}
 }
@@ -894,6 +917,10 @@ func NfSubscriptionStatusNotifyProcedure(notificationData models.NotificationDat
 			ok := NRFCacheRemoveNfProfileFromNrfCache(nfInstanceId)
 			logger.ProducerLog.Debugf("nfinstance %v deleted from cache: %v", nfInstanceId, ok)
 		}
+		// After the cache removal, so the discovery this prompts cannot find the CHF there.
+		if chf := smfContext.SMF_Self().CHF; chf != nil && nfInstanceId != "" {
+			chf.Forget(nfInstanceId)
+		}
 		if subscriptionId, ok := smfContext.SMF_Self().NfStatusSubscriptions.Load(nfInstanceId); ok {
 			logger.ConsumerLog.Debugf("SubscriptionId of nfInstance %v is %v", nfInstanceId, subscriptionId.(string))
 			problemDetails, err := SendRemoveSubscription(subscriptionId.(string))
@@ -995,7 +1022,10 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	// subclause 9.11.4.12 does not allow. A UE discards such a Command without answering, so
 	// T3591 ran out its retransmissions, every decision behind it was held for as long, and the
 	// IMS call whose re-authorization it was failed.
-	if update.ChangesNothing() {
+	//
+	// So is a change to charging data alone that moves no rule's traffic to another rating group:
+	// neither the UE nor the radio carries charging data, and the URRs on the user plane stay.
+	if update.ChangesNothing() || (update.ChangesOnlyCharging() && !movesRatingGroups(smContext, update)) {
 		smContext.SubPduSessLog.Infof("the policy decision changes nothing the session carries; recording it without a modification procedure")
 		// A procedure the caller reserved is released, as ApplyModification's refusal releases it:
 		// nothing will run it now.
@@ -1035,7 +1065,8 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	if err := errors.Join(append(pfcpParam.unbuilt, qos.CheckRuleIDs(update))...); err != nil {
 		smContext.SubPduSessLog.Errorf("the modification could not be built, and is not sent: %v", err)
 		undoRequalified(pfcpParam)
-		discardBuiltRules(smContext)
+		discardBuiltRules(smContext, addedPccRules(smContext))
+		discardBuiltURRs(smContext, pfcpParam)
 		smContext.NwModificationPending = false
 		smContext.NwModificationUnsent = false
 		if discardErr := smContext.CommitSmPolicyDecisionLocked(false); discardErr != nil {
@@ -1052,12 +1083,17 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	}
 
 	smContext.ChangeState(smfContext.SmStatePfcpModify)
+	// Before the send: the response's usage is counted before this is woken, and an update it starts
+	// would otherwise still ask units for the rating groups the modification ends.
+	reportRemovedRatingGroups(smContext, pfcpParam.removeURR)
 	smContext.SMLock.Unlock()
 
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SubCtxLog.Errorf("PFCP session modify error: %v", err)
 		smContext.SMLock.Lock()
 		undoRequalified(pfcpParam)
+		takeBackUnapplied(smContext, pfcpParam, err)
+		takeBackRemovedRatingGroups(smContext, pfcpParam.removeURR)
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
 		smContext.NwModificationPending = false
@@ -1088,6 +1124,24 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	// allocated, as releasing the session leaves them (DeactivateUpLinkTunnel). One this start added
 	// to it since is left allocated too: a few identifiers lost, against taking a live session's.
 	forgetRemovedRules(smContext, pfcpParam, !smContext.RestoredFromStore())
+	if update.ChangesOnlyCharging() {
+		// Nothing to tell the UE or the radio: neither carries charging data, and a Modification
+		// Command with nothing in it is one the UE discards unanswered. The update is in force once
+		// the user plane has it.
+		smContext.NwModificationPending = false
+		smContext.NwModificationUnsent = false
+		if err := smContext.CommitSmPolicyDecisionLocked(true); err != nil {
+			smContext.SubPduSessLog.Errorf("committing the charging-only modification failed: %v", err)
+		}
+		// The radio's resources are the ones the rules had; their URRs are on the user plane now.
+		reportAnsweredLocked(smContext, update, radioAnswer{})
+		smContext.ChangeState(smfContext.SmStateActive)
+		smContext.SubPduSessLog.Infof("charging-only policy update applied to the user plane")
+		startDeferredModificationLocked(smContext)
+		smContext.SMLock.Unlock()
+
+		return nil
+	}
 	smContext.SMLock.Unlock()
 
 	// Expected from before the transfer rather than after it. The radio's answer travels its own
@@ -1354,7 +1408,8 @@ var storeSmContext = smfContext.AsyncStoreSmContextInDB
 // empty reports whether the parameters change nothing on the user plane.
 func (p *pfcpParam) empty() bool {
 	return len(p.pdrList) == 0 && len(p.farList) == 0 && len(p.barList) == 0 && len(p.qerList) == 0 &&
-		len(p.removePDR) == 0 && len(p.removeFAR) == 0 && len(p.removeQER) == 0
+		len(p.urrList) == 0 && len(p.removePDR) == 0 && len(p.removeFAR) == 0 && len(p.removeQER) == 0 &&
+		len(p.removeURR) == 0
 }
 
 // lockAfterRevert takes SMLock once no revert is owed on the session, and returns holding it.
@@ -1494,6 +1549,9 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	// empty one is not the no-op below. Its parameters were never put back either way.
 	if err := errors.Join(pfcpParam.unbuilt...); err != nil {
 		undoRequalified(pfcpParam)
+		// A rule the revert brings back is built afresh, and its PDRs refer to the URR built with it.
+		discardBuiltRules(smContext, rulesAddedBy(revert))
+		discardBuiltURRs(smContext, pfcpParam)
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, fmt.Errorf("building the revert: %w", err), "not_built")
 
@@ -1517,6 +1575,12 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SMLock.Lock()
 		undoRequalified(pfcpParam)
+		// The rules the revert brings back, and the URRs built for it, are not at the user plane if it
+		// refused the revert or was never sent it; one that went unanswered may have created them.
+		if notApplied(err) {
+			discardBuiltRules(smContext, rulesAddedBy(revert))
+			discardBuiltURRs(smContext, pfcpParam)
+		}
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, err, "upf_unreachable")
 
@@ -1752,7 +1816,17 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 // session on the wire, and one per rate change is what a superseded flow QER costs; freeing them
 // safely would mean proving no PDR still names one, for a pool that does not run out.
 func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, freeIDs bool) {
-	if len(pfcpParam.removePDR) == 0 || smContext.Tunnel == nil {
+	if smContext.Tunnel == nil {
+		return
+	}
+	// The user plane has stopped applying the URRs taken off these PDRs.
+	for _, pdr := range pfcpParam.pdrList {
+		pdr.URRCleared = false
+	}
+	if freeIDs {
+		forgetRemovedURRs(smContext, pfcpParam)
+	}
+	if len(pfcpParam.removePDR) == 0 {
 		return
 	}
 
@@ -1801,12 +1875,28 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 	}
 }
 
+// takeBackUnapplied takes back what a modification the user plane refused, or was never sent, added,
+// as for one that could not be built: the user plane holds none of it (TS 29.244 clause 6.3.3.3).
+// The added rules' PDRs and FARs leave the tunnels and the URRs built for them return to the pool,
+// so the next request builds them afresh. Left behind, the PDRs would be restored by a UPF restart
+// and named in later requests, which the user plane refuses for naming rules it does not hold, and
+// the URRs, which no PDR refers to once the rule is gone, would never be freed. A modification that
+// went unanswered is not taken back: the user plane may hold it. The caller holds SMLock, and calls
+// this before the pending update is discarded, since the added rules are read from it.
+func takeBackUnapplied(smContext *smfContext.SMContext, pfcpParam *pfcpParam, err error) {
+	if !notApplied(err) {
+		return
+	}
+	discardBuiltRules(smContext, addedPccRules(smContext))
+	discardBuiltURRs(smContext, pfcpParam)
+}
+
 // discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR and FAR identifiers, of
-// the rules the pending update adds, for a modification that is not sent. BuildPfcpParam makes
-// them in the tunnels before anything is sent, and a rule the user plane never received would
-// otherwise stay in the maps restoration re-installs from. The caller holds SMLock.
-func discardBuiltRules(smContext *smfContext.SMContext) {
-	added := addedPccRules(smContext)
+// added, the rules an update adds, for a modification or revert the user plane does not hold.
+// BuildPfcpParam makes them in the tunnels before anything is sent, and a rule the user plane never
+// received would otherwise stay in the maps restoration re-installs from, and keep its URR from
+// being freed. The caller holds SMLock.
+func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule) {
 	if len(added) == 0 || smContext.Tunnel == nil {
 		return
 	}
