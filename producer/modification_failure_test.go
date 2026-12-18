@@ -126,7 +126,7 @@ func TestAFailedRevertHoldsOffModificationsThoughItsStateIsSetBack(t *testing.T)
 
 	t.Run("a held decision", func(t *testing.T) {
 		s := failedRevert(t)
-		s.sm.DeferredPolicyDecisions = []*models.SmPolicyDecision{s.rateChange()}
+		s.sm.DeferredPolicyDecisions = []smf_context.DeferredPolicyDecision{{Decision: s.rateChange()}}
 		runDeferredModification(s.sm)
 		if len(s.sm.DeferredPolicyDecisions) != 0 {
 			t.Errorf("%d held decisions kept for a session that will not be modified", len(s.sm.DeferredPolicyDecisions))

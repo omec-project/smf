@@ -47,3 +47,38 @@ func DecidedTcData(decision *models.SmPolicyDecision, committed *SmCtxtPolicyDat
 
 	return committed.SmCtxtTCData.TrafficControlData[name]
 }
+
+// decidedPolicy is the policy of a session with a decision applied to it, by name. Only what the answer
+// to a report of PCC rule outcomes is compared with (ReportAnswer).
+type decidedPolicy struct {
+	pccRules  map[string]*models.PccRule
+	qosData   map[string]*models.QosData
+	tcData    map[string]*models.TrafficControlData
+	sessRules map[string]*models.SessionRule
+}
+
+// policyDecidedBy is the policy once decision is applied to committed. Neither is modified by it, nor
+// sees what happens to the maps of the other later.
+func policyDecidedBy(decision *models.SmPolicyDecision, committed *SmCtxtPolicyData) decidedPolicy {
+	return decidedPolicy{
+		pccRules:  withDecided(committed.SmCtxtPccRules.PccRules, decision.GetPccRules(), (*models.PccRule).GetPccRuleId),
+		qosData:   withDecided(committed.SmCtxtQosData.QosData, decision.GetQosDecs(), (*models.QosData).GetQosId),
+		tcData:    withDecided(committed.SmCtxtTCData.TrafficControlData, decision.GetTraffContDecs(), (*models.TrafficControlData).GetTcId),
+		sessRules: withDecided(committed.SmCtxtSessionRules.SessionRules, decision.GetSessRules(), (*models.SessionRule).GetSessRuleId),
+	}
+}
+
+// withDecided is a copy of committed with the entries of decided in it. One with no identifier is a
+// deletion.
+func withDecided[T any](committed, decided map[string]*T, id func(*T) string) map[string]*T {
+	entries := cloneOrNew(committed)
+	for name, entry := range decided {
+		if id(entry) == "" {
+			delete(entries, name)
+		} else {
+			entries[name] = entry
+		}
+	}
+
+	return entries
+}

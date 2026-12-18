@@ -103,3 +103,50 @@ func TestTheEstablishmentAcceptIsRefusedWithoutASessionRule(t *testing.T) {
 		t.Error("the accept was built for a session with no active rule, so it carries no Session-AMBR and the builder read one that is not there")
 	}
 }
+
+// The session QER marks with the default flow's QFI. An identifier that only narrows into one would
+// mark the session's packets as another flow's.
+func TestSessionQerRefusesADefaultFlowThatIsNotAQfi(t *testing.T) {
+	for _, id := range []string{"257", "64", "0", "default"} {
+		ctx := modifyingContext(t, nil)
+		ctx.SmPolicyUpdates = nil
+		ctx.SmPolicyData.SmCtxtQosData.QosData["1"].SetQosId(id)
+
+		if qer, err := (&DataPathNode{UPF: qerCapableUPF()}).CreateSessRuleQer(ctx); err == nil {
+			t.Errorf("default QoS data %q was given a session QER with QFI %d, want an error", id, qer.QFI.QFI)
+		}
+	}
+}
+
+// A PCC rule with no usable identifier would be left out of the Accept while the user plane and the radio
+// are given its flow, so the session is not accepted, whether or not its other rules can be built.
+func TestEstablishmentAcceptIsNotBuiltWithAnUnusableRuleIdentifier(t *testing.T) {
+	for _, tc := range []struct {
+		ruleIDs []string
+		wantErr bool
+	}{{[]string{"1"}, false}, {[]string{"default-rule"}, true}, {[]string{"1", "voice"}, true}} {
+		ctx := modifyingContext(t, nil)
+		ctx.Snssai = models.NewSnssai(1)
+		ctx.PDUAddress = &UeIpAddr{}
+		ctx.ProtocolConfigurationOptions = &ProtocolConfigurationOptions{}
+		flowInfo := models.NewFlowInformation()
+		flowInfo.SetPackFiltId("1")
+		flowInfo.SetFlowDescription("permit out ip from any to assigned")
+		pccRules := make(map[string]*models.PccRule)
+		for _, ruleID := range tc.ruleIDs {
+			pccRule := models.NewPccRule(ruleID)
+			pccRule.SetRefQosData([]string{"1"})
+			pccRule.SetFlowInfos([]models.FlowInformation{*flowInfo})
+			pccRules[ruleID] = pccRule
+		}
+
+		decision := models.NewSmPolicyDecision()
+		decision.SetPccRules(pccRules)
+		decision.SetQosDecs(ctx.SmPolicyData.SmCtxtQosData.QosData)
+		ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
+
+		if _, err := BuildGSMPDUSessionEstablishmentAccept(ctx); (err != nil) != tc.wantErr {
+			t.Errorf("PCC rules %v: error = %v, want one: %v", tc.ruleIDs, err, tc.wantErr)
+		}
+	}
+}

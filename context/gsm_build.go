@@ -67,6 +67,11 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	pDUSessionEstablishmentAccept.SessionAMBR = sessionAmbrForNas(sessRule.AuthSessAmbr)
 	pDUSessionEstablishmentAccept.SessionAMBR.SetLen(uint8(len(pDUSessionEstablishmentAccept.SessionAMBR.Octet)))
 
+	// A rule left out for its identifier would still be installed in the user plane, and its flow at the
+	// radio, with the UE not told of it. The session is refused, as a modification with such a rule is.
+	if err := qos.CheckRuleIDs(smContext.SmPolicyUpdates[0]); err != nil {
+		return nil, fmt.Errorf("a QoS rule of the session cannot be built: %w", err)
+	}
 	qoSRules := qos.BuildQosRules(smContext.SmPolicyUpdates[0])
 
 	qosRulesBytes, err := qoSRules.MarshalBinary()

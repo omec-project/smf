@@ -134,6 +134,10 @@ func (upd *PccRulesUpdate) GetModPccRuleUpdate() map[string]*models.PccRule {
 }
 
 func (upd *PccRulesUpdate) GetAddPccRuleUpdate() map[string]*models.PccRule {
+	if upd == nil {
+		return nil
+	}
+
 	return upd.add
 }
 

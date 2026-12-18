@@ -279,10 +279,23 @@ func HandleStateActiveEventPolicyUpdateNotify(event SmEvent, eventData *SmEventD
 	if err := producer.HandleSMPolicyUpdateNotify(eventData.Txn); err != nil {
 		txn.Err = err
 		smCtxt.SubFsmLog.Errorf("sm policy update error, %v ", err.Error())
-		return smf_context.SmStateActive, fmt.Errorf("pdu session create error, %v ", err.Error())
+		return stateAfterPolicyUpdate(smCtxt), fmt.Errorf("pdu session create error, %v ", err.Error())
 	}
 
-	return smf_context.SmStateActive, nil
+	return stateAfterPolicyUpdate(smCtxt), nil
+}
+
+// stateAfterPolicyUpdate is SmStateActive, unless the session was released meanwhile: the UE can
+// answer the Command that it has no such session before the transfer that carried it returns, and a
+// session that is gone must not be active again.
+func stateAfterPolicyUpdate(smContext *smf_context.SMContext) smf_context.SMContextState {
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+	if smContext.SMContextState == smf_context.SmStateRelease {
+		return smf_context.SmStateRelease
+	}
+
+	return smf_context.SmStateActive
 }
 
 // queueSessionTask runs task as a transaction in the session's queue: after whatever the session is

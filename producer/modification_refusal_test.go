@@ -5,6 +5,7 @@ package producer
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/nas/v2/nasMessage"
+	"github.com/omec-project/nas/v2/nasType"
 	"github.com/omec-project/openapi/v2/models"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/transaction"
@@ -183,8 +185,8 @@ func TestRefusalDoesNotStartTheNetworkModificationTimer(t *testing.T) {
 // An N1 message type the dispatch has no case for is logged at error level rather than dropped in
 // silence.
 //
-// 5GSM STATUS is used here because it is a real UE-to-network message the SMF still has no case
-// for, so this is the next instance of the same defect rather than an invented one. The switch had
+// PDU SESSION AUTHENTICATION COMPLETE is used here because it is a real UE-to-network message the SMF
+// still has no case for, so this is the next instance of the same defect rather than an invented one. The switch had
 // no default branch at all: an unhandled type was decoded, debug-logged and dropped, and the SMF
 // answered 200 with nothing. Finding that took a packet capture. It should take a log line.
 func TestUnhandledN1MessageTypeIsLoggedLoudly(t *testing.T) {
@@ -192,17 +194,16 @@ func TestUnhandledN1MessageTypeIsLoggedLoudly(t *testing.T) {
 
 	m := nas.NewMessage()
 	m.GsmMessage = nas.NewGsmMessage()
-	m.GsmHeader.SetMessageType(nas.MsgTypeStatus5GSM)
+	m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionAuthenticationComplete)
 	m.GsmHeader.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
-	m.Status5GSM = nasMessage.NewStatus5GSM(0x0)
-	m.Status5GSM.SetMessageType(nas.MsgTypeStatus5GSM)
-	m.Status5GSM.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
-	m.Status5GSM.SetPDUSessionID(10)
-	m.Status5GSM.SetPTI(0)
-	m.Status5GSM.SetCauseValue(nasMessage.Cause5GSMInvalidPDUSessionIdentity)
+	m.PDUSessionAuthenticationComplete = nasMessage.NewPDUSessionAuthenticationComplete(0x0)
+	m.PDUSessionAuthenticationComplete.SetMessageType(nas.MsgTypePDUSessionAuthenticationComplete)
+	m.PDUSessionAuthenticationComplete.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
+	m.PDUSessionAuthenticationComplete.SetPDUSessionID(10)
+	m.PDUSessionAuthenticationComplete.EAPMessage.SetLen(4)
 	buf, err := m.PlainNasEncode()
 	if err != nil {
-		t.Fatalf("could not encode a 5GSM STATUS: %v", err)
+		t.Fatalf("could not encode an authentication complete: %v", err)
 	}
 
 	smContext := activeSmContext(10)
@@ -214,8 +215,50 @@ func TestUnhandledN1MessageTypeIsLoggedLoudly(t *testing.T) {
 	if len(entries) == 0 {
 		t.Fatal("an unhandled N1 message type produced no error-level log; the next missing case will need a packet capture to find")
 	}
-	if got := entries[0].Message; !strings.Contains(got, "0xd6") {
+	if got := entries[0].Message; !strings.Contains(got, fmt.Sprintf("0x%02x", nas.MsgTypePDUSessionAuthenticationComplete)) {
 		t.Errorf("log line %q does not name the message type; it has to say which case is missing", got)
+	}
+}
+
+// A UE that found an error in the QoS rules it was given says which in the request that follows, and
+// the refusal alone does not show it. The rules it names are optional.
+func TestTheCauseOfAModificationRequestIsLogged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rules []byte
+		want  string
+	}{
+		"with the rule to delete": {[]byte{0x03, 0x00, 0x01, 0x40}, "5GSM cause 83; requested QoS rules [03000140]"},
+		"with the cause alone":    {nil, "5GSM cause 83; requested QoS rules []"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := nas.NewMessage()
+			m.GsmMessage = nas.NewGsmMessage()
+			request := craftModificationRequest(t, 10, 33)
+			if err := m.GsmMessageDecode(&request); err != nil {
+				t.Fatal(err)
+			}
+			m.PDUSessionModificationRequest.Cause5GSM = nasType.NewCause5GSM(nasMessage.PDUSessionModificationRequestCause5GSMType)
+			m.PDUSessionModificationRequest.SetCauseValue(nasMessage.Cause5GSMSemanticErrorInTheQoSOperation)
+			if tc.rules != nil {
+				rules := nasType.NewRequestedQosRules(nasMessage.PDUSessionModificationRequestRequestedQosRulesType)
+				rules.SetLen(uint16(len(tc.rules)))
+				rules.SetQoSRules(tc.rules)
+				m.RequestedQosRules = rules
+			}
+			buf, err := m.PlainNasEncode()
+			if err != nil {
+				t.Fatalf("could not encode the request: %v", err)
+			}
+
+			core, recorded := observer.New(zapcore.WarnLevel)
+			smContext := activeSmContext(10)
+			smContext.SubPduSessLog = zap.New(core).Sugar()
+			postUpdateSmContext(t, buf, smContext)
+
+			if recorded.FilterMessageSnippet(tc.want).Len() != 1 {
+				t.Errorf("no log line with %q in %v", tc.want, recorded.All())
+			}
+		})
 	}
 }
 

@@ -43,10 +43,12 @@ const (
 	QFBitRate1Gbps uint8 = 0x0B
 )
 
+// Operation codes of a QoS flow description, in bits 8 to 6 of the octet (TS 24.501 table
+// 9.11.4.12.1). Delete comes before modify, unlike the order the operations are usually listed in.
 const (
 	QFDOpCreate uint8 = 0x20
-	QFDOpModify uint8 = 0x40
-	QFDOpDelete uint8 = 0x60
+	QFDOpDelete uint8 = 0x40
+	QFDOpModify uint8 = 0x60
 )
 
 const (
@@ -125,27 +127,24 @@ func BuildAuthorizedQosFlowDescriptions(smPolicyUpdates *PolicyUpdate) *QosFlowD
 	hasUpdates := false // Track if any QoS flows were processed
 
 	// ===============================
-	// Handle PCC rule deletions if QoS flow updates are nil
+	// Handle the flows left without a PCC rule. The update can add, modify and delete other flows as
+	// well, which is below
 	// ===============================
-	if smPolicyUpdates == nil || smPolicyUpdates.QosFlowUpdate == nil {
-		logger.QosLog.Warn("QosFlowUpdate is nil, processing PCC rule deletions only")
-
+	if smPolicyUpdates == nil || smPolicyUpdates.QosFlowUpdate == nil || len(smPolicyUpdates.OrphanedFlows) > 0 {
 		if smPolicyUpdates != nil && smPolicyUpdates.PccRuleUpdate != nil {
-			logger.QosLog.Warn("smPolicyUpdates or QosFlowUpdate is nil, processing PCC rule deletions only")
-
-			for pccRuleID := range smPolicyUpdates.PccRuleUpdate.del {
-				logger.QosLog.Infof("Processing deletion for PCC rule ID: %s", pccRuleID)
-
+			// The flows the deleted and moved rules leave unused, and not the rule identifiers read as flow
+			// identifiers: a rule can be on a flow of another number, or on one other rules still use.
+			for name, flow := range smPolicyUpdates.OrphanedFlows {
 				// Range-checked before narrowing, like every other identifier here. The check
 				// for zero came after the conversion, so 256 was caught and 257 was not: it
 				// arrived as 1 and told the UE to drop whatever flow 1 is on this session.
-				qfi, err := ParseQosFlowId(pccRuleID)
+				qfi, err := ParseQosFlowId(flow.GetQosId())
 				if err != nil {
-					logger.QosLog.Errorf("PCC rule %q names no usable flow identifier (%v); the UE is not told to drop it", pccRuleID, err)
+					logger.QosLog.Errorf("QoS data %q carries no usable flow identifier (%v); the UE is not told to drop it", name, err)
 					continue
 				}
 
-				logger.QosLog.Infof("Deleting QoS Flow Description for QFI=%d (from PCC rule %s)", qfi, pccRuleID)
+				logger.QosLog.Infof("Deleting QoS Flow Description for QFI=%d, which no PCC rule uses any more", qfi)
 
 				// Build delete QoS Flow Description
 				QFDescriptions.BuildDelQosFlowDescFromQoSDesc(qfi)
@@ -153,7 +152,7 @@ func BuildAuthorizedQosFlowDescriptions(smPolicyUpdates *PolicyUpdate) *QosFlowD
 			}
 
 			if hasUpdates {
-				logger.QosLog.Infof("Completed building delete QoS flow descriptions for %d PCC rules", len(smPolicyUpdates.PccRuleUpdate.del))
+				logger.QosLog.Infof("Completed building delete QoS flow descriptions for %d flows without a PCC rule", len(smPolicyUpdates.OrphanedFlows))
 			} else {
 				logger.QosLog.Warn("No QoS flow deletions were processed")
 			}
@@ -617,8 +616,157 @@ func GetQosFlowDescUpdate(pcfQosData map[string]*models.QosData, ctxtQosData map
 	return &update
 }
 
+// redriveUnconfirmed makes a change of the QoS data the decision repeats and the radio has not
+// confirmed. Compared with the record alone it would come out as nothing to do.
+func (q *QosFlowsUpdate) redriveUnconfirmed(decided map[string]*models.QosData, unconfirmed map[string]bool) {
+	if q == nil {
+		return
+	}
+
+	for name := range unconfirmed {
+		flow := decided[name]
+		if flow.GetQosId() == "" || q.add[name] != nil || q.mod[name] != nil {
+			continue
+		}
+		repeated := *flow
+		q.mod[name] = &repeated
+	}
+}
+
+// orphanedFlows are the committed QoS flows whose every PCC rule the update deletes or moves
+// elsewhere. The default flow is never one: it lasts as long as the session. Nor is a flow the decision
+// deletes itself, which flows names, or one released already.
+func orphanedFlows(committed *SmCtxtPolicyData, rules *PccRulesUpdate, flows *QosFlowsUpdate) map[string]*models.QosData {
+	deleted, modified := rules.GetDelPccRuleUpdate(), rules.GetModPccRuleUpdate()
+	if len(deleted)+len(modified) == 0 {
+		return nil
+	}
+
+	remaining := maps.Clone(committed.SmCtxtPccRules.PccRules)
+	if remaining == nil {
+		return nil
+	}
+	maps.Copy(remaining, modified)
+	maps.Copy(remaining, rules.GetAddPccRuleUpdate())
+	for name := range deleted {
+		delete(remaining, name)
+	}
+
+	used := make(map[string]bool)
+	for _, rule := range remaining {
+		for _, name := range rule.GetRefQosData() {
+			used[name] = true
+		}
+	}
+
+	orphaned := make(map[string]*models.QosData)
+	for _, left := range []map[string]*models.PccRule{deleted, modified} {
+		for ruleName := range left {
+			for _, name := range committed.SmCtxtPccRules.PccRules[ruleName].GetRefQosData() {
+				flow := committed.SmCtxtQosData.QosData[name]
+				if flow == nil || used[name] || flow.GetDefQosFlowIndication() ||
+					flows.GetDeleted()[name] != nil || committed.SmCtxtQosData.Released[name] {
+					continue
+				}
+				orphaned[name] = flow
+			}
+		}
+	}
+
+	return orphaned
+}
+
+// resolveRuleQosData records the QoS data the added and changed rules refer to.
+func (u *PolicyUpdate) resolveRuleQosData(committed *SmCtxtPolicyData) {
+	u.ruleQosData = make(map[string]*models.QosData)
+	for _, rules := range []map[string]*models.PccRule{
+		u.PccRuleUpdate.GetAddPccRuleUpdate(), u.PccRuleUpdate.GetModPccRuleUpdate(),
+	} {
+		for _, rule := range rules {
+			for _, name := range rule.GetRefQosData() {
+				if flow := DecidedQosData(u.SmPolicyDecision, committed, name); flow != nil {
+					u.ruleQosData[name] = flow
+				}
+			}
+		}
+	}
+}
+
+// qosDataOf is the QoS data called name that a rule of the update refers to, or nil.
+func (u *PolicyUpdate) qosDataOf(name string) *models.QosData {
+	if flow := u.ruleQosData[name]; flow != nil {
+		return flow
+	}
+
+	return GetQoSDataFromPolicyDecision(u.SmPolicyDecision, name)
+}
+
+// recordQosData makes data what the record has under name once the update is committed, with no flow for
+// it, or nothing when data is nil.
+func (u *PolicyUpdate) recordQosData(name string, data *models.QosData) {
+	if u.recordedQosData == nil {
+		u.recordedQosData = make(map[string]*models.QosData)
+	}
+	u.recordedQosData[name] = data
+}
+
+// settleReleasedFlows makes the update say of the flows released before, and of the ones it releases
+// itself, what the UE and the radio have to be told. Compared with the record, which keeps their QoS
+// data, a released flow a rule uses again comes out as unchanged or as one to modify. It is one to
+// create, as a UE rejects a Command that modifies a flow description it does not have (TS 24.501 clause
+// 6.3.2.4, item a) 13)). Data that changes or is deleted with no rule using it has no flow to signal,
+// and only the record follows.
+func (u *PolicyUpdate) settleReleasedFlows(released map[string]bool) {
+	if len(released)+len(u.OrphanedFlows) == 0 {
+		return
+	}
+
+	for name, flow := range u.ruleQosData {
+		if !released[name] || u.QosFlowUpdate.GetAdded()[name] != nil {
+			continue
+		}
+		if u.QosFlowUpdate == nil {
+			u.QosFlowUpdate = &QosFlowsUpdate{
+				add: make(map[string]*models.QosData),
+				mod: make(map[string]*models.QosData),
+				del: make(map[string]*models.QosData),
+			}
+		}
+		created := *flow
+		u.QosFlowUpdate.add[name] = &created
+		delete(u.QosFlowUpdate.mod, name)
+		if u.recreatedFlows == nil {
+			u.recreatedFlows = make(map[string]bool)
+		}
+		u.recreatedFlows[name] = true
+	}
+
+	for name, flow := range u.QosFlowUpdate.GetModified() {
+		if released[name] || u.OrphanedFlows[name] != nil {
+			u.recordQosData(name, flow)
+			delete(u.QosFlowUpdate.mod, name)
+		}
+	}
+
+	for name := range u.QosFlowUpdate.GetDeleted() {
+		if released[name] {
+			u.recordQosData(name, nil)
+			delete(u.QosFlowUpdate.del, name)
+		}
+	}
+}
+
 func CommitQosFlowDescUpdate(smCtxtPolData *SmCtxtPolicyData, update *QosFlowsUpdate) {
 	// Iterate through Add/Mod/Del Qos Flows
+
+	// What is committed here is what was just asked for. A change the radio refuses is marked again by
+	// the handling of its answer, or was taken out of the update before this.
+	for _, flows := range []map[string]*models.QosData{update.add, update.mod, update.del} {
+		for name := range flows {
+			delete(smCtxtPolData.SmCtxtQosData.Unconfirmed, name)
+			delete(smCtxtPolData.SmCtxtQosData.Released, name)
+		}
+	}
 
 	// Add new Flows
 	if len(update.add) > 0 {

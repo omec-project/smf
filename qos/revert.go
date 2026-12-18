@@ -63,6 +63,9 @@ func (obj *SmCtxtPolicyData) clone() SmCtxtPolicyData {
 	c := *obj
 	c.SmCtxtPccRules.PccRules = cloneOrNew(obj.SmCtxtPccRules.PccRules)
 	c.SmCtxtQosData.QosData = cloneOrNew(obj.SmCtxtQosData.QosData)
+	// Left out: the copy serves a revert, which puts back the record and confirms nothing.
+	c.SmCtxtQosData.Unconfirmed = nil
+	c.SmCtxtQosData.Released = maps.Clone(obj.SmCtxtQosData.Released)
 	c.SmCtxtTCData.TrafficControlData = cloneOrNew(obj.SmCtxtTCData.TrafficControlData)
 	c.SmCtxtChargingData.ChargingData = cloneOrNew(obj.SmCtxtChargingData.ChargingData)
 	c.SmCtxtCondData.CondData = cloneOrNew(obj.SmCtxtCondData.CondData)

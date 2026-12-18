@@ -4,13 +4,16 @@
 package context
 
 import (
+	"bytes"
 	"maps"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/ngap/v2/aper"
 	"github.com/omec-project/ngap/v2/ngapType"
+	"github.com/omec-project/openapi/v2"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/qos"
 	"go.uber.org/zap"
@@ -171,9 +174,10 @@ func TestModifyRequestFallsBackToTheDefaultFlowWhenNoFlowsAreNamed(t *testing.T)
 
 func TestModifyRequestUsesConfiguredGBRForDefaultFlow(t *testing.T) {
 	ctx := modifyingContext(t, nil)
-	// A GBR default flow, as a DNN configuration may set up (TS 23.501 clause 5.7.2.7).
-	ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule.AuthDefQos.SetVar5qi(1)
+	// A GBR default flow, as a DNN configuration may set up (TS 23.501 clause 5.7.2.7). Its 5QI is that
+	// of its QoS data, which binds it with its parameters (TS 23.503 clause 6.1.3.2.4, NOTE 2).
 	defaultFlow := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
+	defaultFlow.SetVar5qi(1)
 	defaultFlow.SetMaxbrUl("128 Kbps")
 	defaultFlow.SetGbrUl("64 Kbps")
 
@@ -286,8 +290,8 @@ func TestModifyRequestCarriesGBRInformationForGBRFlowWithoutGuaranteedRate(t *te
 
 func TestModifyRequestRejectsInvalidDefaultFlowGBR(t *testing.T) {
 	ctx := modifyingContext(t, nil)
-	ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule.AuthDefQos.SetVar5qi(1)
 	defaultFlow := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
+	defaultFlow.SetVar5qi(1)
 	defaultFlow.SetMaxbrDl("1 Mbps")
 	defaultFlow.SetGbrDl("2 Mbps")
 
@@ -762,81 +766,220 @@ func TestModifyRequestReleasesAFlowNamedByAReferenceRatherThanItsIdentifier(t *t
 	}
 }
 
-// A decision whose PCC rules are empty or unusable takes the release-only path, and that path
-// returns before the release list is built from the policy's deletions. So a decision that also
-// withdrew a dedicated flow had the withdrawal dropped: its bearer stayed up at the radio with no
-// rule behind it, which is the fault the release list exists to fix, reached through the one path
-// that never reached it.
-func TestReleaseOnlyAlsoReleasesTheFlowsTheDecisionWithdraws(t *testing.T) {
-	ctx := modifyingContext(t, nil)
-
-	// A flow this session holds, withdrawn by the decision under the name it was committed under.
-	ctx.SmPolicyData.SmCtxtQosData.QosData["QosData7"] = models.NewQosData("7")
-	ctx.SmPolicyUpdates[0].QosFlowUpdate = qos.GetQosFlowDescUpdate(
-		map[string]*models.QosData{"QosData7": {}},
-		ctx.SmPolicyData.SmCtxtQosData.QosData,
-	)
-
-	// And a PCC rule with no identity, which is what puts this decision on the release-only path.
-	decision := models.NewSmPolicyDecision()
-	decision.SetPccRules(map[string]*models.PccRule{"": {}})
-	ctx.SmPolicyUpdates[0].SmPolicyDecision = decision
-
-	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
-	if err != nil {
-		t.Fatalf("build failed: %v", err)
-	}
+// releasedFlows are the flows the transfer asks the radio to release.
+func releasedFlows(t *testing.T, encoded []byte) []int64 {
+	t.Helper()
 
 	list := decodeReleaseList(t, encoded)
 	if list == nil {
-		t.Fatal("no release list in the request")
+		return nil
 	}
 
-	seen := map[int64]bool{}
+	var flows []int64
 	for _, item := range list.List {
-		seen[item.QosFlowIdentifier.Value] = true
+		flows = append(flows, item.QosFlowIdentifier.Value)
 	}
 
-	if !seen[7] {
-		t.Errorf("QFI 7 is not released; its bearer stays up at the radio with no rule behind it (released: %v)", seen)
+	return flows
+}
+
+// requestedFlows are the flows the transfer asks the radio to add or modify.
+func requestedFlows(t *testing.T, encoded []byte) []int64 {
+	t.Helper()
+
+	list := decodeModifyRequest(t, encoded)
+	if list == nil {
+		return nil
 	}
 
-	if !seen[1] {
-		t.Errorf("the default flow is no longer released on this path (released: %v)", seen)
+	var flows []int64
+	for _, item := range list.List {
+		flows = append(flows, item.QosFlowIdentifier.Value)
+	}
+
+	return flows
+}
+
+// A decision deletes a PCC rule with a NULL map entry (TS 29.512 clause 4.2.6.2.1), beside whatever
+// else it decides. Any such entry, or an empty map, was once read as "release only": the session's
+// default flow was released with the deleted ones, and the flows the decision added were left out.
+// An IMS call that ended took the whole PDU session's default flow with it, and one that dropped its
+// video lost its audio.
+func TestDeletedPccRulesReleaseOnlyTheirOwnFlows(t *testing.T) {
+	media := func(id string, var5qi int32) *models.QosData {
+		qosData := models.NewQosData(id)
+		qosData.SetVar5qi(var5qi)
+		return qosData
+	}
+	rule := func(id string) *models.PccRule {
+		pccRule := models.NewPccRule(id)
+		pccRule.SetRefQosData([]string{id})
+		return pccRule
+	}
+
+	for _, tc := range []struct {
+		name                      string
+		pccRules                  map[string]*models.PccRule
+		qosDecs                   map[string]*models.QosData
+		wantRequest, wantReleased []int64
+	}{
+		{
+			name:         "the call ends",
+			pccRules:     map[string]*models.PccRule{"1": rule("1"), "2": nil, "3": nil},
+			qosDecs:      map[string]*models.QosData{"2": nil, "3": nil},
+			wantReleased: []int64{2, 3},
+		},
+		{
+			name:         "the video ends and the audio is reinstalled",
+			pccRules:     map[string]*models.PccRule{"1": rule("1"), "2": nil, "3": nil, "4": rule("4")},
+			qosDecs:      map[string]*models.QosData{"2": nil, "3": nil, "4": media("4", 5)},
+			wantRequest:  []int64{4},
+			wantReleased: []int64{2, 3},
+		},
+		{
+			name:        "an empty map of rules",
+			pccRules:    map[string]*models.PccRule{},
+			qosDecs:     map[string]*models.QosData{},
+			wantRequest: []int64{1},
+		},
+		{
+			name:         "a rule with no identity",
+			pccRules:     map[string]*models.PccRule{"": {}},
+			qosDecs:      map[string]*models.QosData{"3": nil},
+			wantReleased: []int64{3},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := modifyingContext(t, nil)
+			ctx.SmPolicyData.SmCtxtPccRules.PccRules = map[string]*models.PccRule{"1": rule("1"), "2": rule("2"), "3": rule("3")}
+			ctx.SmPolicyData.SmCtxtQosData.QosData["2"] = media("2", 5)
+			ctx.SmPolicyData.SmCtxtQosData.QosData["3"] = media("3", 6)
+
+			decision := models.NewSmPolicyDecision()
+			decision.SetPccRules(tc.pccRules)
+			decision.SetQosDecs(tc.qosDecs)
+			ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
+
+			encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+			if err != nil {
+				t.Fatalf("build failed: %v", err)
+			}
+
+			if got := requestedFlows(t, encoded); !slices.Equal(got, tc.wantRequest) {
+				t.Errorf("flows added or modified = %v, want %v", got, tc.wantRequest)
+			}
+			if got := releasedFlows(t, encoded); !slices.Equal(got, tc.wantReleased) {
+				t.Errorf("flows released = %v, want %v", got, tc.wantReleased)
+			}
+		})
 	}
 }
 
-// A decision that withdraws PCC rules and carries no QoS-flow update at all reaches the UE through
-// the NAS descriptions, which fall back to the rule ids. The release list has to fall back with
-// them: otherwise the UE is told to drop the flow while the radio keeps the bearer, which is the
-// disagreement this list exists to end, in the one shape that skipped it.
-func TestAPccOnlyDeletionIsAlsoReleasedAtTheRadio(t *testing.T) {
-	ctx := modifyingContext(t, nil)
+// TS 29.512 clause 4.2.6.2.2: the flow status says which of a rule's two gates are open. A call on
+// hold sends in one direction only.
+func TestPccRuleQerGatesFollowTheFlowStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status models.FlowStatus
+		ul, dl uint8
+	}{
+		{"", GateOpen, GateOpen},
+		{models.FLOWSTATUS_ENABLED, GateOpen, GateOpen},
+		{models.FLOWSTATUS_ENABLED_UPLINK, GateOpen, GateClose},
+		{models.FLOWSTATUS_ENABLED_DOWNLINK, GateClose, GateOpen},
+		{models.FLOWSTATUS_DISABLED, GateClose, GateClose},
+		{models.FLOWSTATUS_REMOVED, GateClose, GateClose},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			ctx := modifyingContext(t, nil)
+			decision := models.NewSmPolicyDecision()
+			decision.SetQosDecs(map[string]*models.QosData{"2": models.NewQosData("2")})
+			tcData := models.NewTrafficControlData("2")
+			if tc.status != "" {
+				tcData.SetFlowStatus(tc.status)
+			}
+			decision.SetTraffContDecs(map[string]*models.TrafficControlData{"2": tcData})
+			ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
 
-	// No QoS-flow update at all, and one PCC rule withdrawn under the id of the flow it carried.
-	ctx.SmPolicyUpdates[0].QosFlowUpdate = nil
-	ctx.SmPolicyUpdates[0].PccRuleUpdate = qos.GetPccRulesUpdate(
-		map[string]*models.PccRule{"5": {}},
-		map[string]*models.PccRule{"5": {PccRuleId: "5"}},
-	)
+			qer, err := (&DataPathNode{UPF: qerCapableUPF()}).CreatePccRuleQer(ctx, "2", "2")
+			if err != nil {
+				t.Fatalf("building the QER: %v", err)
+			}
+			if qer.GateStatus.ULGate != tc.ul || qer.GateStatus.DLGate != tc.dl {
+				t.Errorf("gates = UL %d DL %d, want UL %d DL %d", qer.GateStatus.ULGate, qer.GateStatus.DLGate, tc.ul, tc.dl)
+			}
+		})
+	}
+}
 
-	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
-	if err != nil {
-		t.Fatalf("build failed: %v", err)
+// A QoS data identifier that only narrows into a QFI would mark the rule's packets as another flow's.
+func TestPccRuleQerRefusesAnIdentifierThatIsNotAQfi(t *testing.T) {
+	for _, id := range []string{"257", "64", "0", "voice"} {
+		ctx := modifyingContext(t, nil)
+		decision := models.NewSmPolicyDecision()
+		decision.SetQosDecs(map[string]*models.QosData{id: models.NewQosData(id)})
+		ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
+
+		if qer, err := (&DataPathNode{UPF: qerCapableUPF()}).CreatePccRuleQer(ctx, id, ""); err == nil {
+			t.Errorf("QoS data %q was given a QER with QFI %d, want an error", id, qer.QFI.QFI)
+		}
+	}
+}
+
+// A decision that deletes PCC rules and says nothing of QoS data releases the flows the rules were on,
+// at the radio and on the UE alike. The flow is the one the rule refers to, whatever the rule's own
+// number, and it stays while another rule uses it or when it is the default one.
+func TestADeletionOfPccRulesAloneReleasesTheFlowsLeftUnused(t *testing.T) {
+	ruleOn := func(id, qosID string) *models.PccRule {
+		pccRule := models.NewPccRule(id)
+		pccRule.SetRefQosData([]string{qosID})
+		return pccRule
 	}
 
-	list := decodeReleaseList(t, encoded)
-	if list == nil {
-		t.Fatal("no release list in the request; the radio keeps a bearer the UE has been told to drop")
-	}
+	for _, tc := range []struct {
+		name    string
+		deleted []string
+		want    []int64
+	}{
+		{"its own flow", []string{"5"}, []int64{5}},
+		{"a flow of another number", []string{"3"}, []int64{7}},
+		{"a flow another rule uses", []string{"8"}, nil},
+		{"every rule of a shared flow", []string{"8", "9"}, []int64{6}},
+		{"the default flow", []string{"1"}, nil},
+		{"a rule the session does not have", []string{"4"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := modifyingContext(t, nil)
+			ctx.SmPolicyData.SmCtxtPccRules.PccRules = map[string]*models.PccRule{
+				"1": ruleOn("1", "1"), "3": ruleOn("3", "7"), "5": ruleOn("5", "5"), "8": ruleOn("8", "6"), "9": ruleOn("9", "6"),
+			}
+			for _, id := range []string{"5", "6", "7"} {
+				ctx.SmPolicyData.SmCtxtQosData.QosData[id] = models.NewQosData(id)
+			}
 
-	seen := map[int64]bool{}
-	for _, item := range list.List {
-		seen[item.QosFlowIdentifier.Value] = true
-	}
+			decision := models.NewSmPolicyDecision()
+			rules := make(map[string]*models.PccRule)
+			for _, id := range tc.deleted {
+				rules[id] = nil
+			}
+			decision.SetPccRules(rules)
+			update := qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)
+			ctx.SmPolicyUpdates = []*qos.PolicyUpdate{update}
 
-	if !seen[5] {
-		t.Errorf("QFI 5 is not released (released: %v)", seen)
+			encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+			if err != nil {
+				t.Fatalf("build failed: %v", err)
+			}
+			if got := releasedFlows(t, encoded); !slices.Equal(got, tc.want) {
+				t.Errorf("flows released = %v, want %v", got, tc.want)
+			}
+			if got := requestedFlows(t, encoded); got != nil {
+				t.Errorf("flows added or modified = %v, want none", got)
+			}
+			// The UE is told of the same flows: one description of three octets for each.
+			if got := len(qos.BuildAuthorizedQosFlowDescriptions(update).Content); got != 3*len(tc.want) {
+				t.Errorf("the UE is sent %d octets of flow descriptions, want %d", got, 3*len(tc.want))
+			}
+		})
 	}
 }
 
@@ -1038,5 +1181,260 @@ func TestBuildGBRQosInformationComparesDecimalRatesExactly(t *testing.T) {
 	got, err := buildGBRQosInformation(1, flow, nil)
 	if err != nil || got == nil || got.MaximumFlowBitRateUL.Value != 501 || got.GuaranteedFlowBitRateUL.Value != 501 {
 		t.Errorf("GBR information = %+v, err = %v, want UL MFBR and GFBR both 501 bps", got, err)
+	}
+}
+
+// A decision can leave one flow without a rule and use a released one again, with no QoS data in it. The
+// radio is asked to release the first and to set up the second, and the UE is told the same.
+func TestAReleasedFlowIsSetUpAgainBesideTheReleaseOfAnother(t *testing.T) {
+	ctx := modifyingContext(t, nil)
+	policy := &ctx.SmPolicyData
+	for _, id := range []string{"3", "7"} {
+		qosData := models.NewQosData(id)
+		qosData.SetVar5qi(9)
+		policy.SmCtxtQosData.QosData[id] = qosData
+	}
+	policy.SmCtxtQosData.Released = map[string]bool{"7": true}
+	ruleOn := func(id string) *models.PccRule {
+		rule := models.NewPccRule(id)
+		rule.SetRefQosData([]string{id})
+		return rule
+	}
+	policy.SmCtxtPccRules.PccRules = map[string]*models.PccRule{"3": ruleOn("3")}
+
+	decision := models.NewSmPolicyDecision()
+	decision.SetPccRules(map[string]*models.PccRule{"3": nil, "7": ruleOn("7")})
+	ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(policy, decision)}
+
+	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	if list := decodeModifyRequest(t, encoded); list == nil || len(list.List) != 1 || list.List[0].QosFlowIdentifier.Value != 7 {
+		t.Errorf("flows to set up = %+v, want only QFI 7", list)
+	}
+	if list := decodeReleaseList(t, encoded); list == nil || len(list.List) != 1 || list.List[0].QosFlowIdentifier.Value != 3 {
+		t.Errorf("flows to release = %+v, want only QFI 3", list)
+	}
+	// One description to delete flow 3 and one to create flow 7, in either order.
+	described := qos.BuildAuthorizedQosFlowDescriptions(ctx.SmPolicyUpdates[0]).Content
+	for _, want := range [][]byte{{3, qos.QFDOpDelete}, {7, qos.QFDOpCreate}} {
+		if !bytes.Contains(described, want) {
+			t.Errorf("flow descriptions % x do not carry % x", described, want)
+		}
+	}
+}
+
+// When the user plane is activated again the radio is asked for the flows the session has, and not for one
+// that was released and of which only the QoS data is left.
+func TestSetupRequestLeavesOutAReleasedFlow(t *testing.T) {
+	flows := make(map[string]*models.QosData)
+	for _, id := range []string{"1", "7"} {
+		flows[id] = models.NewQosData(id)
+		flows[id].SetVar5qi(9)
+	}
+	ctx := settingUpContext(t, flows)
+	ctx.SmPolicyData.SmCtxtQosData.Released = map[string]bool{"7": true}
+
+	encoded, err := BuildPDUSessionResourceSetupRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	if list := decodeSetupRequest(t, encoded); list == nil || len(list.List) != 1 || list.List[0].QosFlowIdentifier.Value != 1 {
+		t.Errorf("flows to set up = %+v, want only QFI 1", list)
+	}
+}
+
+// The radio is asked to release a flow left without a rule when the decision changes another flow as well,
+// and is asked about no other flow when the rule only moved to one that does not change.
+func TestAFlowWithoutARuleIsReleasedAtTheRadioInAMixedDecision(t *testing.T) {
+	ruleOn := func(ruleID, qosID string) *models.PccRule {
+		rule := models.NewPccRule(ruleID)
+		rule.SetRefQosData([]string{qosID})
+		return rule
+	}
+	changed := models.NewQosData("3")
+	changed.SetVar5qi(7)
+
+	for name, tc := range map[string]struct {
+		rules   map[string]*models.PccRule
+		qosDecs map[string]*models.QosData
+		setUp   []int64
+	}{
+		"rule deleted, another flow changed": {map[string]*models.PccRule{"2": nil}, map[string]*models.QosData{"3": changed}, []int64{3}},
+		"rule moved":                         {map[string]*models.PccRule{"2": ruleOn("2", "3")}, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := modifyingContext(t, nil)
+			policy := &ctx.SmPolicyData
+			policy.SmCtxtPccRules.PccRules = make(map[string]*models.PccRule)
+			for _, id := range []string{"2", "3"} {
+				policy.SmCtxtPccRules.PccRules[id] = ruleOn(id, id)
+				policy.SmCtxtQosData.QosData[id] = models.NewQosData(id)
+				policy.SmCtxtQosData.QosData[id].SetVar5qi(9)
+			}
+			decision := models.NewSmPolicyDecision()
+			decision.SetPccRules(tc.rules)
+			decision.SetQosDecs(tc.qosDecs)
+			ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(policy, decision)}
+
+			encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+			if err != nil {
+				t.Fatalf("build failed: %v", err)
+			}
+			if list := decodeReleaseList(t, encoded); list == nil || len(list.List) != 1 || list.List[0].QosFlowIdentifier.Value != 2 {
+				t.Errorf("flows to release = %+v, want only QFI 2", list)
+			}
+			var asked []int64
+			if list := decodeModifyRequest(t, encoded); list != nil {
+				for _, item := range list.List {
+					asked = append(asked, item.QosFlowIdentifier.Value)
+				}
+			}
+			if !slices.Equal(asked, tc.setUp) {
+				t.Errorf("flows to add or modify = %v, want %v", asked, tc.setUp)
+			}
+		})
+	}
+}
+
+// A decision that withdraws a dedicated flow can change the default flow too. The default flow has the
+// parameters of its QoS data (TS 23.503 clause 6.2.2.4), so a change of that data is a change of the flow,
+// named to the radio beside the release as it is to the UE. A change of the authorized default QoS alone
+// leaves the flow as it is (clause 6.1.3.2.4, NOTE 3), and the modification stays delete-only: asking the
+// radio for the new 5QI would give it one the UE and the record do not have.
+func TestADeletionBesideADefaultQosChangeNamesTheDefaultFlowOnlyForItsQosData(t *testing.T) {
+	ruleOn := func(id, qosID string) *models.PccRule {
+		pccRule := models.NewPccRule(id)
+		pccRule.SetRefQosData([]string{qosID})
+		return pccRule
+	}
+
+	for _, tc := range []struct {
+		name         string
+		deleteQos    bool
+		changeData   bool // the default flow's QoS data, rather than the authorized default QoS
+		wantRequests []int64
+	}{
+		{"rule deleted, default QoS data changed", false, true, []int64{1}},
+		{"QoS data deleted, default QoS data changed", true, true, []int64{1}},
+		{"rule deleted, authorized default QoS changed", false, false, nil},
+		{"QoS data deleted, authorized default QoS changed", true, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := modifyingContext(t, nil)
+			active := ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule
+			ctx.SmPolicyData.SmCtxtSessionRules.SessionRules = map[string]*models.SessionRule{testRuleID1: active}
+			ctx.SmPolicyData.SmCtxtSessionRules.ActiveRuleName = testRuleID1
+			ctx.SmPolicyData.SmCtxtPccRules.PccRules = map[string]*models.PccRule{"5": ruleOn("5", "5")}
+			ctx.SmPolicyData.SmCtxtQosData.QosData["5"] = models.NewQosData("5")
+
+			decision := models.NewSmPolicyDecision()
+			decision.SetPccRules(map[string]*models.PccRule{"5": nil})
+			qosDecs := map[string]*models.QosData{}
+			if tc.changeData {
+				defQos := models.NewQosData("1")
+				defQos.SetVar5qi(8)
+				defQos.SetDefQosFlowIndication(true)
+				qosDecs["1"] = defQos
+			} else {
+				sessionRule := models.NewSessionRule(testRuleID1)
+				sessionRule.SetAuthSessAmbr(*models.NewAmbr(testSessionAmbr, testSessionAmbr))
+				authDefQos := models.NewAuthorizedDefaultQos()
+				authDefQos.SetVar5qi(8)
+				sessionRule.SetAuthDefQos(*authDefQos)
+				decision.SetSessRules(map[string]*models.SessionRule{testRuleID1: sessionRule})
+			}
+			if tc.deleteQos {
+				qosDecs["5"] = nil
+			}
+			decision.SetQosDecs(qosDecs)
+			ctx.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)}
+
+			encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+			if err != nil {
+				t.Fatalf("build failed: %v", err)
+			}
+			if got := releasedFlows(t, encoded); !slices.Equal(got, []int64{5}) {
+				t.Errorf("flows released = %v, want [5]", got)
+			}
+			if got := requestedFlows(t, encoded); !slices.Equal(got, tc.wantRequests) {
+				t.Fatalf("flows added or modified = %v, want %v", got, tc.wantRequests)
+			}
+			if tc.wantRequests == nil {
+				return
+			}
+			params := decodeModifyRequest(t, encoded).List[0].QosFlowLevelQosParameters
+			if got := params.QosCharacteristics.NonDynamic5QI.FiveQI.Value; got != 8 {
+				t.Errorf("default flow 5QI = %d, want 8", got)
+			}
+		})
+	}
+}
+
+// A modification that names no flow asks the radio about the default flow, with the parameters the UE and
+// the record have for it: those of its QoS data, and not the authorized default QoS, which they can differ
+// from (TS 23.503 clause 6.2.2.4).
+func TestTheDefaultFlowIsAskedAboutWithItsQosData(t *testing.T) {
+	ctx := modifyingContext(t, nil)
+	authDefQos := models.NewAuthorizedDefaultQos()
+	authDefQos.SetVar5qi(5)
+	authDefQos.SetArp(*models.NewArp(*openapi.NewNullableInt32(openapi.PtrInt32(1)), models.PREEMPTIONCAPABILITY_MAY_PREEMPT, models.PREEMPTIONVULNERABILITY_PREEMPTABLE))
+	ctx.SmPolicyData.SmCtxtSessionRules.ActiveRule.SetAuthDefQos(*authDefQos)
+	defQos := ctx.SmPolicyData.SmCtxtQosData.QosData["1"]
+	defQos.SetArp(*models.NewArp(*openapi.NewNullableInt32(openapi.PtrInt32(9)), models.PREEMPTIONCAPABILITY_NOT_PREEMPT, models.PREEMPTIONVULNERABILITY_NOT_PREEMPTABLE))
+
+	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	list := decodeModifyRequest(t, encoded)
+	if list == nil || len(list.List) != 1 {
+		t.Fatalf("flows in the request = %v, want exactly the default flow", list)
+	}
+	params := list.List[0].QosFlowLevelQosParameters
+	if got := params.QosCharacteristics.NonDynamic5QI.FiveQI.Value; got != 9 {
+		t.Errorf("default flow 5QI = %d, want its QoS data's 9", got)
+	}
+	arp := params.AllocationAndRetentionPriority
+	if arp.PriorityLevelARP.Value != 9 || arp.PreEmptionCapability.Value != ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption ||
+		arp.PreEmptionVulnerability.Value != ngapType.PreEmptionVulnerabilityPresentNotPreEmptable {
+		t.Errorf("default flow ARP = %+v, want its QoS data's", arp)
+	}
+}
+
+// A correction that leaves an established flow without a rule asks the radio to release it, and
+// still not the refused flows it deletes, which the radio never established.
+func TestACorrectionReleasesTheEstablishedFlowItLeavesWithoutARule(t *testing.T) {
+	ruleOn := func(id, qosID string) *models.PccRule {
+		pccRule := models.NewPccRule(id)
+		pccRule.SetRefQosData([]string{qosID})
+		return pccRule
+	}
+	ctx := modifyingContext(t, nil)
+	ctx.SmPolicyData.SmCtxtPccRules.PccRules = map[string]*models.PccRule{"2": ruleOn("2", "7")}
+	ctx.SmPolicyData.SmCtxtQosData.QosData["7"] = models.NewQosData("7")
+	refusedFlow := models.NewQosData("9")
+	decision := models.NewSmPolicyDecision()
+	decision.SetPccRules(map[string]*models.PccRule{"2": nil, "3": ruleOn("3", "7"), "4": ruleOn("4", "9")})
+	decision.SetQosDecs(map[string]*models.QosData{"9": refusedFlow})
+	update := qos.BuildSmPolicyUpdate(&ctx.SmPolicyData, decision)
+	if err := qos.CommitSmPolicyDecision(&ctx.SmPolicyData, update); err != nil {
+		t.Fatal(err)
+	}
+
+	corrective := update.WithdrawRefused(map[uint8]bool{9: true})
+	corrective.ReleaseOrphanedFlows(&ctx.SmPolicyData)
+	ctx.SmPolicyUpdates = []*qos.PolicyUpdate{corrective}
+
+	encoded, err := BuildPDUSessionResourceModifyRequestTransfer(ctx)
+	if err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	if got := releasedFlows(t, encoded); !slices.Equal(got, []int64{7}) {
+		t.Errorf("flows released = %v, want [7]: the established flow, and not the refused one", got)
+	}
+	if got := requestedFlows(t, encoded); got != nil {
+		t.Errorf("flows added or modified = %v, want none", got)
 	}
 }

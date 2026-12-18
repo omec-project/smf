@@ -4,6 +4,8 @@
 package qos
 
 import (
+	"maps"
+
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/logger"
 )
@@ -27,6 +29,10 @@ import (
 // modification replaces them. Putting the previous ones back would need the record from before
 // the update, which the update does not carry.
 //
+// Nor is the QoS data of a refused addition always new. A rule can have used again a flow released
+// earlier, whose data the PCF provided then and has not deleted (TS 29.512 clause 4.2.6.1). That data
+// stays on the record as it was decided, with its flow released, for a later rule to refer to.
+//
 // It returns a delete-only update describing the refused additions it removed, or nil if there
 // were none. That is what the corrective modification is built from: the UE was told these flows
 // were authorized and has to be told they are not, and their identities are only available here.
@@ -38,6 +44,7 @@ func (u *PolicyUpdate) RemoveFlows(refused map[uint8]bool) *PolicyUpdate {
 	removedQosIDs := make(map[string]bool)
 	removedFlows := make(map[string]*models.QosData)
 	removedRules := make(map[string]*models.PccRule)
+	corrective := &PolicyUpdate{}
 
 	if u.QosFlowUpdate != nil {
 		for _, flows := range []struct {
@@ -70,6 +77,12 @@ func (u *PolicyUpdate) RemoveFlows(refused map[uint8]bool) *PolicyUpdate {
 				}
 				removedQosIDs[qosID] = true
 				removedFlows[qosID] = flow
+				if u.recreatedFlows[qosID] {
+					// On both: the update is committed first when the radio answers first, and the
+					// correction, which deletes the flow, always last.
+					u.recordQosData(qosID, flow)
+					corrective.recordQosData(qosID, flow)
+				}
 			}
 		}
 	}
@@ -95,20 +108,63 @@ func (u *PolicyUpdate) RemoveFlows(refused map[uint8]bool) *PolicyUpdate {
 		}
 	}
 
-	return &PolicyUpdate{
-		QosFlowUpdate: &QosFlowsUpdate{
-			add: map[string]*models.QosData{},
-			mod: map[string]*models.QosData{},
-			del: removedFlows,
-		},
-		PccRuleUpdate: &PccRulesUpdate{
-			add: map[string]*models.PccRule{},
-			mod: map[string]*models.PccRule{},
-			del: removedRules,
-		},
-		SmPolicyDecision: u.SmPolicyDecision,
-		Corrective:       true,
+	corrective.QosFlowUpdate = &QosFlowsUpdate{
+		add: map[string]*models.QosData{},
+		mod: map[string]*models.QosData{},
+		del: removedFlows,
 	}
+	corrective.PccRuleUpdate = &PccRulesUpdate{
+		add: map[string]*models.PccRule{},
+		mod: map[string]*models.PccRule{},
+		del: removedRules,
+	}
+	corrective.SmPolicyDecision = u.SmPolicyDecision
+	corrective.Corrective = true
+
+	return corrective
+}
+
+// WithdrawRefused is RemoveFlows for a modification the radio refused as a whole: the PCC rules it
+// added go too when they are on flows the session already had, since the radio took nothing of it.
+func (u *PolicyUpdate) WithdrawRefused(flows map[uint8]bool) *PolicyUpdate {
+	corrective := u.RemoveFlows(flows)
+	if u == nil || len(u.PccRuleUpdate.GetAddPccRuleUpdate()) == 0 {
+		return corrective
+	}
+
+	if corrective == nil {
+		corrective = &PolicyUpdate{
+			QosFlowUpdate: &QosFlowsUpdate{
+				add: map[string]*models.QosData{},
+				mod: map[string]*models.QosData{},
+				del: map[string]*models.QosData{},
+			},
+			PccRuleUpdate: &PccRulesUpdate{
+				add: map[string]*models.PccRule{},
+				mod: map[string]*models.PccRule{},
+				del: map[string]*models.PccRule{},
+			},
+			SmPolicyDecision: u.SmPolicyDecision,
+			Corrective:       true,
+		}
+	}
+	maps.Copy(corrective.PccRuleUpdate.del, u.PccRuleUpdate.add)
+	clear(u.PccRuleUpdate.add)
+
+	return corrective
+}
+
+// ReleaseOrphanedFlows makes a correction of a committed update release the flows that the PCC rules
+// it withdraws leave without a rule. Those flows were established before the update, so the radio and
+// the UE have them: a whole refusal that withdraws the rules the update added on a flow whose other
+// rules the update deleted leaves the flow with none, and it is released as in an ordinary decision
+// (OrphanedFlows). The flows the correction deletes are the refused new ones, never established, and
+// are not counted. committed is the record with the update committed.
+func (u *PolicyUpdate) ReleaseOrphanedFlows(committed *SmCtxtPolicyData) {
+	if u == nil {
+		return
+	}
+	u.OrphanedFlows = orphanedFlows(committed, u.PccRuleUpdate, u.QosFlowUpdate)
 }
 
 // RefusedFlowSet turns the radio access network's refused QoS flow identifiers into the form

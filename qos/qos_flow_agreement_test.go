@@ -4,6 +4,7 @@
 package qos
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/omec-project/openapi/v2/models"
@@ -47,5 +48,48 @@ func TestAnIdentifierThatCannotBeAFlowReachesTheUeAsNothing(t *testing.T) {
 	descriptions := BuildAuthorizedQosFlowDescriptions(&PolicyUpdate{QosFlowUpdate: update})
 	if len(descriptions.Content) != 0 {
 		t.Errorf("the UE was given QFI %d for an identifier that cannot be one", descriptions.Content[0])
+	}
+}
+
+// The operation codes are the ones of TS 24.501 table 9.11.4.12.1. Delete and modify were swapped, so
+// the UE was told to modify, with no parameters, each flow that ended, and to delete each one whose
+// rates changed.
+func TestQosFlowDescriptionOperationCodes(t *testing.T) {
+	committed := map[string]*models.QosData{"3": {QosId: "3"}}
+	committed["3"].SetVar5qi(1)
+	changed := &models.QosData{QosId: "3"}
+	changed.SetVar5qi(2)
+
+	for name, tc := range map[string]struct {
+		decided, committed map[string]*models.QosData
+		want               []byte
+	}{
+		"create": {committed, nil, []byte{0x03, 0x20, 0x41, 0x01, 0x01, 0x01}},
+		"delete": {map[string]*models.QosData{"3": nil}, committed, []byte{0x03, 0x40, 0x00}},
+		"modify": {map[string]*models.QosData{"3": changed}, committed, []byte{0x03, 0x60, 0x01, 0x01, 0x01, 0x02}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			update := GetQosFlowDescUpdate(tc.decided, tc.committed)
+			got := BuildAuthorizedQosFlowDescriptions(&PolicyUpdate{QosFlowUpdate: update}).Content
+			if !bytes.Equal(got, tc.want) {
+				t.Errorf("QoS flow description %x, want %x", got, tc.want)
+			}
+		})
+	}
+}
+
+// A deleted QoS rule is sent without the default QoS rule indication (TS 24.501 table 9.11.4.13.1):
+// deleting the default QoS rule is an error the UE answers by releasing the PDU session.
+func TestADeletedQosRuleIsNotMarkedAsTheDefaultOne(t *testing.T) {
+	rule := BuildDeleteQosRuleFromPccRule("3")
+	if rule == nil {
+		t.Fatal("no QoS rule built for the deletion")
+	}
+	got, err := rule.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []byte{0x03, 0x00, 0x01, 0x40}; !bytes.Equal(got, want) {
+		t.Errorf("QoS rule %x, want %x", got, want)
 	}
 }

@@ -334,7 +334,7 @@ func TestAHeldDecisionWaitsForTheRevertBeforeIt(t *testing.T) {
 
 	s := programmedRateChange(t)
 	s.sm.SMLock.Lock()
-	s.sm.DeferredPolicyDecisions = append(s.sm.DeferredPolicyDecisions, changingDecision())
+	s.sm.DeferredPolicyDecisions = append(s.sm.DeferredPolicyDecisions, smf_context.DeferredPolicyDecision{Decision: changingDecision()})
 	s.sm.SMLock.Unlock()
 	t.Cleanup(func() {
 		s.sm.SMLock.Lock()

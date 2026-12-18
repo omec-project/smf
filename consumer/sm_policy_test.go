@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/models"
@@ -28,6 +29,41 @@ func TestSendSMPolicyAssociationDeleteWithNoPCFIsANoOp(t *testing.T) {
 	}
 	if status != http.StatusNoContent {
 		t.Errorf("status = %d, want %d", status, http.StatusNoContent)
+	}
+}
+
+// A PCF or an AMF that takes a request and never answers does not hold the release of the session, which
+// waits for the PCF under SMLock.
+func TestAReleaseDoesNotWaitForASilentPeer(t *testing.T) {
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-done }))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(done) })
+	originalDelete, originalNotify := policyDeleteTimeout, statusNotificationTimeout
+	t.Cleanup(func() { policyDeleteTimeout, statusNotificationTimeout = originalDelete, originalNotify })
+	policyDeleteTimeout, statusNotificationTimeout = 20*time.Millisecond, 20*time.Millisecond
+	smContext := smContextWithPCF(t, server)
+
+	for name, send := range map[string]func() error{
+		"PCF": func() error {
+			_, err := SendSMPolicyAssociationDelete(smContext, models.NewReleaseSmContextRequest())
+			return err
+		},
+		"AMF": func() error {
+			_, err := SendSMContextStatusNotification(server.URL)
+			return err
+		},
+	} {
+		answered := make(chan error, 1)
+		go func() { answered <- send() }()
+		select {
+		case err := <-answered:
+			if err == nil {
+				t.Errorf("%s: the missing answer is not an error", name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: still waiting for an answer", name)
+		}
 	}
 }
 
