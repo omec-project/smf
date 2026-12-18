@@ -1211,7 +1211,8 @@ func HandlePFCPResponse(smContext *smf_context.SMContext,
 			Status: http.StatusForbidden,
 			Body:   errBody, // Depends on the reason why N4 fail
 		}
-	case smf_context.SessionUpdateTimeout:
+	// A request never sent is answered as an unanswered one was before it was told apart.
+	case smf_context.SessionUpdateTimeout, smf_context.SessionUpdateNotSent:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification Timeout")
 
 		problemDetail := smferrors.NewExtProblemDetailsWithCause("PFCP Session Mod Timeout", http.StatusGatewayTimeout, "PFCP Session Modification Timeout", "UPF_NOT_RESPONDING")

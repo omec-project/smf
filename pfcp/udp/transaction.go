@@ -30,6 +30,11 @@ var ErrRequestTimeout = errors.New("request timeout")
 // Prometheus label.
 var ErrWriteFailed = errors.New("pfcp write failed")
 
+// ErrRequestNotSent is wrapped, beside ErrWriteFailed, when a request's first datagram could not be
+// written: the peer received none of it. A write that fails on a retransmission follows one that
+// went out, which the peer may have received and acted on.
+var ErrRequestNotSent = errors.New("pfcp request not sent")
+
 type TransactionType uint8
 
 type TxTable struct {
@@ -157,11 +162,14 @@ func (transaction *Transaction) Start() error {
 	responseTimeout := time.Duration(resendResponseTimeout.Load())
 
 	if transaction.TxType == SendingRequest {
-		for range retries {
+		for attempt := range retries {
 			timer := time.NewTimer(requestTimeout)
 			_, err := transaction.Conn.WriteToUDP(transaction.SendMsg, transaction.DestAddr)
 			if err != nil {
 				logger.PfcpLog.Warnf("request transaction [%d]: %s", transaction.SequenceNumber, err)
+				if attempt == 0 {
+					return fmt.Errorf("%w: %w: %w", ErrWriteFailed, ErrRequestNotSent, err)
+				}
 				return fmt.Errorf("%w: %w", ErrWriteFailed, err)
 			}
 

@@ -5,12 +5,14 @@ package producer
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"testing"
 
 	"github.com/omec-project/openapi/v2/models"
 	smf_context "github.com/omec-project/smf/context"
+	pfcp_message "github.com/omec-project/smf/pfcp/message"
 	"github.com/omec-project/smf/transaction"
 	"github.com/omec-project/util/httpwrapper"
 	"go.uber.org/zap"
@@ -25,9 +27,10 @@ type modificationOutcome struct {
 }
 
 var modificationOutcomes = []modificationOutcome{
-	{name: "never sent", sendErr: errors.New("PFCP Context not found")},
+	{name: "never sent", sendErr: fmt.Errorf("%w: PFCP Context not found", pfcp_message.ErrModificationNotSent)},
 	{name: "refused", verdict: smf_context.SessionUpdateFailed},
 	{name: "unanswered", verdict: smf_context.SessionUpdateTimeout},
+	{name: "not written", verdict: smf_context.SessionUpdateNotSent},
 }
 
 // sessionWhoseModificationEnds is an active session whose next modification ends as outcome says.
@@ -153,8 +156,26 @@ func TestAModificationWithNoTunnelReturnsAnError(t *testing.T) {
 	smContext := sessionWhoseModificationEnds(t, modificationOutcomes[0])
 	smContext.Tunnel = nil
 
-	if err := SendPfcpSessionModifyReq(smContext, &pfcpParam{}); err == nil {
+	err := SendPfcpSessionModifyReq(smContext, &pfcpParam{})
+	if err == nil {
 		t.Fatal("a modification with no tunnel reported success")
+	}
+	if !errors.Is(err, pfcp_message.ErrModificationNotSent) {
+		t.Errorf("the failure %q does not say the request was not sent", err)
+	}
+}
+
+// Nor does one whose default path has no user plane to send to, and it says it was not sent.
+func TestAModificationWithNoUserPlaneOnItsDefaultPathIsNotSent(t *testing.T) {
+	smContext := sessionWhoseModificationEnds(t, modificationOutcomes[0])
+	smContext.Tunnel.DataPathPool[1].FirstDPNode = nil
+
+	err := SendPfcpSessionModifyReq(smContext, &pfcpParam{})
+	if err == nil {
+		t.Fatal("a modification with no user plane on its default path reported success")
+	}
+	if !errors.Is(err, pfcp_message.ErrModificationNotSent) {
+		t.Errorf("the failure %q does not say the request was not sent", err)
 	}
 }
 
@@ -184,5 +205,30 @@ func TestAPolicyUpdateForASessionWithNoTunnelIsRefusedAndLeavesItUnlocked(t *tes
 
 	if got := smContext.SMContextState; got != smf_context.SmStateActive {
 		t.Errorf("state = %s, want it untouched: nothing was attempted", got)
+	}
+}
+
+// The waiter takes a modification whose first datagram was never written for one the user plane
+// holds none of, as it does a refused one, and an unanswered one for one it may hold.
+func TestAModificationNeverWrittenIsNotApplied(t *testing.T) {
+	for _, tc := range []struct {
+		verdict    smf_context.PFCPSessionResponseStatus
+		notApplied bool
+	}{
+		{smf_context.SessionUpdateNotSent, true},
+		{smf_context.SessionUpdateFailed, true},
+		{smf_context.SessionUpdateTimeout, false},
+	} {
+		t.Run(tc.verdict.String(), func(t *testing.T) {
+			smContext := sessionWhoseModificationEnds(t, modificationOutcome{verdict: tc.verdict})
+
+			err := SendPfcpSessionModifyReq(smContext, &pfcpParam{})
+			if err == nil {
+				t.Fatal("the failed modification was reported as applied")
+			}
+			if got := notApplied(err); got != tc.notApplied {
+				t.Errorf("%v: not applied = %v, want %v", err, got, tc.notApplied)
+			}
+		})
 	}
 }
