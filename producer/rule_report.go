@@ -279,8 +279,8 @@ func (o *ruleOutcome) fail(ruleID string, status models.RuleStatus) {
 }
 
 // failUpdate fails every rule update adds, with addedStatus, and every one it changes: itself, or
-// through the QoS data or the traffic control data it refers to, which modifies the rule as well
-// (TS 29.512 clause 4.2.6.2.1).
+// through the QoS data, the traffic control data or the charging data it refers to, which modifies the
+// rule as well (TS 29.512 clause 4.2.6.2.1).
 func (o *ruleOutcome) failUpdate(smContext *smfContext.SMContext, update *qos.PolicyUpdate, addedStatus models.RuleStatus) {
 	for ruleID := range update.PccRuleUpdate.GetAddPccRuleUpdate() {
 		o.fail(ruleID, addedStatus)
@@ -290,13 +290,15 @@ func (o *ruleOutcome) failUpdate(smContext *smfContext.SMContext, update *qos.Po
 	}
 
 	modifiedQos, modifiedTc := update.QosFlowUpdate.GetModified(), update.TCUpdate.GetModified()
+	modifiedChg := update.ChgDataUpdate.GetModified()
 	deleted := update.PccRuleUpdate.GetDelPccRuleUpdate()
 	for ruleID, rule := range smContext.SmPolicyData.SmCtxtPccRules.PccRules {
 		if _, gone := deleted[ruleID]; gone {
 			continue
 		}
 		if slices.ContainsFunc(rule.GetRefQosData(), func(qosID string) bool { return modifiedQos[qosID] != nil }) ||
-			slices.ContainsFunc(rule.GetRefTcData(), func(tcID string) bool { return modifiedTc[tcID] != nil }) {
+			slices.ContainsFunc(rule.GetRefTcData(), func(tcID string) bool { return modifiedTc[tcID] != nil }) ||
+			slices.ContainsFunc(rule.GetRefChgData(), func(chgID string) bool { return modifiedChg[chgID] != nil }) {
 			o.fail(ruleID, models.RULESTATUS_ACTIVE)
 		}
 	}
