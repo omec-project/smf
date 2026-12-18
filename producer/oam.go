@@ -46,7 +46,7 @@ func HandleOAMGetUEPDUSessionInfo(smContextRef string) *httpwrapper.Response {
 			Supi:         smContext.Supi,
 			PDUSessionID: strconv.Itoa(int(smContext.PDUSessionID)),
 			Dnn:          smContext.Dnn,
-			Sst:          strconv.Itoa(int(smContext.Snssai.Sst)),
+			Sst:          strconv.Itoa(int(smContext.Snssai.GetSst())),
 			Sd:           smContext.Snssai.GetSd(),
 			AnType:       smContext.AnType,
 			PDUAddress:   smContext.PDUAddress.Ip.String(),

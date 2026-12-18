@@ -48,7 +48,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	// refused and carried on anyway. Dereferencing blindly turns that into a panic in a builder
 	// that cannot say what went wrong.
 	sessRule := smContext.SelectedSessionRule()
-	if sessRule == nil || sessRule.AuthSessAmbr == nil {
+	if sessRule == nil || !sessRule.HasAuthSessAmbr() {
 		return nil, fmt.Errorf("no active session rule for UE [%s]: the establishment accept carries no Session-AMBR", smContext.Supi)
 	}
 
@@ -111,7 +111,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 
 	pDUSessionEstablishmentAccept.SNSSAI = nasType.NewSNSSAI(nasMessage.ULNASTransportSNSSAIType)
 	pDUSessionEstablishmentAccept.SNSSAI.SetLen(4)
-	pDUSessionEstablishmentAccept.SetSST(uint8(smContext.Snssai.Sst))
+	pDUSessionEstablishmentAccept.SetSST(uint8(smContext.Snssai.GetSst()))
 	pDUSessionEstablishmentAccept.SetSD(sd)
 
 	dnn := []byte(smContext.Dnn)
@@ -272,7 +272,7 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 	if len(smContext.SmPolicyUpdates) > 0 &&
 		smContext.SmPolicyUpdates[0].SessRuleUpdate != nil &&
 		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule != nil &&
-		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr != nil {
+		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.HasAuthSessAmbr() {
 		modAmbr := sessionAmbrForNas(smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr)
 		pDUSessionModificationCommand.SessionAMBR = &modAmbr
 		// Optional here, so it carries its IEI; the converter builds the establishment accept's

@@ -77,7 +77,7 @@ func GetPccRuleChanges(s, d *models.PccRule) bool {
 
 	// By value, for the reason GetQosDataChanges gives: compared by pointer, every rule of a decoded
 	// decision read as modified.
-	if s.PccRuleId != d.PccRuleId ||
+	if s.GetPccRuleId() != d.GetPccRuleId() ||
 		!sameValue(s.AppId, d.AppId) ||
 		!sameValue(s.ContVer, d.ContVer) ||
 		!sameValue(s.Precedence, d.Precedence) ||
@@ -87,23 +87,23 @@ func GetPccRuleChanges(s, d *models.PccRule) bool {
 		return true
 	}
 
-	if !stringSlicesEqual(s.RefQosData, d.RefQosData) ||
-		!stringSlicesEqual(s.RefTcData, d.RefTcData) ||
-		!stringSlicesEqual(s.RefChgData, d.RefChgData) ||
-		!stringSlicesEqual(s.RefUmData, d.RefUmData) {
+	if !stringSlicesEqual(s.GetRefQosData(), d.GetRefQosData()) ||
+		!stringSlicesEqual(s.GetRefTcData(), d.GetRefTcData()) ||
+		!stringSlicesEqual(s.GetRefChgData(), d.GetRefChgData()) ||
+		!stringSlicesEqual(s.GetRefUmData(), d.GetRefUmData()) {
 		return true
 	}
 
-	if len(s.FlowInfos) != len(d.FlowInfos) {
+	if len(s.GetFlowInfos()) != len(d.GetFlowInfos()) {
 		return true
 	}
-	for i := range s.FlowInfos {
-		sf, df := s.FlowInfos[i], d.FlowInfos[i]
+	for i := range s.GetFlowInfos() {
+		sf, df := s.GetFlowInfos()[i], d.GetFlowInfos()[i]
 		if sf.GetFlowDescription() != df.GetFlowDescription() ||
 			sf.GetPackFiltId() != df.GetPackFiltId() ||
 			sf.GetFlowDirection() != df.GetFlowDirection() ||
-			(sf.PacketFilterUsage == nil) != (df.PacketFilterUsage == nil) ||
-			(sf.PacketFilterUsage != nil && *sf.PacketFilterUsage != *df.PacketFilterUsage) {
+			sf.HasPacketFilterUsage() != df.HasPacketFilterUsage() ||
+			(sf.HasPacketFilterUsage() && sf.GetPacketFilterUsage() != df.GetPacketFilterUsage()) {
 			return true
 		}
 	}

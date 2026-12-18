@@ -306,7 +306,7 @@ func SendNrfForNfInstance(ctx context.Context, nrfUri string, targetNfType, requ
 			metrics.IncrementSvcNrfMsgStats(smfSelf.NfInstanceID, string(svcMsgType), "In", "Failure", "NilResult")
 			return nil, openapi.ReportError("SearchNFInstances returned nil result")
 		}
-		if result.NfInstances == nil {
+		if result.GetNfInstances() == nil {
 			if status := httpResp.StatusCode; status != http.StatusOK {
 				logger.ConsumerLog.Warnln("handler returned wrong status code", status)
 			}
@@ -338,7 +338,7 @@ func SendNrfForNfInstance(ctx context.Context, nrfUri string, targetNfType, requ
 		return nil, localErr
 	}
 
-	for _, nfProfile := range result.NfInstances {
+	for _, nfProfile := range result.GetNfInstances() {
 		if _, ok := smfSelf.NfStatusSubscriptions.Load(nfProfile.GetNfInstanceId()); !ok {
 			nfInstanceIdCond := models.NewNfInstanceIdCond()
 			nfInstanceIdCond.SetNfInstanceId(nfProfile.GetNfInstanceId())
@@ -374,7 +374,7 @@ func SendNFDiscoveryUDM() (*models.ProblemDetails, error) {
 		if localErr != nil {
 			logger.ConsumerLog.Warnf("UDM discovery via NRF cache failed: %v, retrying direct NRF query", localErr)
 			result, localErr = SendNrfForNfInstance(ctx, smfSelf.NrfUri, models.NFTYPE_UDM, models.NFTYPE_SMF, localVarOptionals)
-		} else if result == nil || len(result.NfInstances) == 0 {
+		} else if result == nil || len(result.GetNfInstances()) == 0 {
 			logger.ConsumerLog.Warnln("UDM discovery via NRF cache returned no instances, retrying direct NRF query")
 			result, localErr = SendNrfForNfInstance(ctx, smfSelf.NrfUri, models.NFTYPE_UDM, models.NFTYPE_SMF, localVarOptionals)
 		}
@@ -383,10 +383,10 @@ func SendNFDiscoveryUDM() (*models.ProblemDetails, error) {
 	}
 
 	if localErr == nil {
-		if result == nil || len(result.NfInstances) == 0 {
+		if result == nil || len(result.GetNfInstances()) == 0 {
 			return nil, openapi.ReportError("UDM discovery returned no NF instances")
 		}
-		smfSelf.UDMProfile = result.NfInstances[0]
+		smfSelf.UDMProfile = result.GetNfInstances()[0]
 
 		if service, ok := util.FindServiceByName(util.NFProfileDiscoveryServices(&smfSelf.UDMProfile), models.SERVICENAME_NUDM_SDM); ok {
 			SDMConf := Nudm_SDM.NewConfiguration()

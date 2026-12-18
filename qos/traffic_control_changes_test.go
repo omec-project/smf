@@ -51,3 +51,40 @@ func TestTrafficControlDataIsComparedAndCommittedByValue(t *testing.T) {
 		t.Errorf("committed flow status = %v, want the accepted %v", got, disabled)
 	}
 }
+
+// The redirect and route comparisons had the same defect: their optional fields were compared by
+// pointer, so an unchanged redirect or route, decoded afresh, read as modified.
+func TestRedirectAndRouteAreComparedByValue(t *testing.T) {
+	redirect := models.NewRedirectInformation()
+	redirect.SetRedirectEnabled(true)
+	redirect.SetRedirectAddressType(models.REDIRECTADDRESSTYPE_URL)
+	redirect.SetRedirectServerAddress("http://portal.example")
+
+	route := models.NewRouteInformation(8080)
+	route.SetIpv4Addr("192.0.2.1")
+	route.SetIpv6Addr("2001:db8::1")
+	toLoc := models.NewRouteToLocation("dnai-1")
+	toLoc.SetRouteInfo(*route)
+	toLoc.SetRouteProfId("profile-1")
+
+	committedTc := models.NewTrafficControlData("tc")
+	committedTc.SetRedirectInfo(*redirect)
+	committedTc.SetRouteToLocs([]models.RouteToLocation{*toLoc})
+
+	raw, err := json.Marshal(committedTc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded := &models.TrafficControlData{}
+	if err := json.Unmarshal(raw, decoded); err != nil {
+		t.Fatal(err)
+	}
+	if GetTCDataChanges(decoded, committedTc) {
+		t.Error("an unchanged redirect and route, decoded afresh, read as modified")
+	}
+
+	decoded.RedirectInfo.SetRedirectServerAddress("http://other.example")
+	if !GetTCDataChanges(decoded, committedTc) {
+		t.Error("a changed redirect server address does not read as a modification")
+	}
+}

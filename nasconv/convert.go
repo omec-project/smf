@@ -57,8 +57,8 @@ func ModelsToSessionAMBR(ambr *models.Ambr) nasType.SessionAMBR {
 	logger.ConvertLog.Infof("%v", ambr)
 
 	result := nasType.SessionAMBR{}
-	encodeSessionAMBR(ambr.Uplink, result.SetSessionAMBRForUplink, result.SetUnitForSessionAMBRForUplink, "uplink")
-	encodeSessionAMBR(ambr.Downlink, result.SetSessionAMBRForDownlink, result.SetUnitForSessionAMBRForDownlink, "downlink")
+	encodeSessionAMBR(ambr.GetUplink(), result.SetSessionAMBRForUplink, result.SetUnitForSessionAMBRForUplink, "uplink")
+	encodeSessionAMBR(ambr.GetDownlink(), result.SetSessionAMBRForDownlink, result.SetUnitForSessionAMBRForDownlink, "downlink")
 	return result
 }
 

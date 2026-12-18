@@ -137,12 +137,12 @@ func (node *DataPathNode) ActivateUpLinkTunnel(smContext *SMContext) error {
 		for name, rule := range addRules {
 			if pdr, err = destUPF.BuildCreatePdrFromPccRule(rule); err == nil {
 				qosRef := ""
-				if len(rule.RefQosData) > 0 {
-					qosRef = rule.RefQosData[0]
+				if len(rule.GetRefQosData()) > 0 {
+					qosRef = rule.GetRefQosData()[0]
 				}
 				tcRef := ""
-				if len(rule.RefTcData) > 0 {
-					tcRef = rule.RefTcData[0]
+				if len(rule.GetRefTcData()) > 0 {
+					tcRef = rule.GetRefTcData()[0]
 				}
 				// Add PCC Rule Qos Data QER
 				if flowQer, err = node.CreatePccRuleQer(smContext, qosRef, tcRef); err == nil && flowQer != nil {
@@ -203,13 +203,13 @@ func (node *DataPathNode) ActivateDownLinkTunnel(smContext *SMContext) error {
 				// that names neither is a rule with no QoS data of its own, not a reason to index
 				// past the end of an empty slice and take the SMF down.
 				qosRef := ""
-				if len(rule.RefQosData) > 0 {
-					qosRef = rule.RefQosData[0]
+				if len(rule.GetRefQosData()) > 0 {
+					qosRef = rule.GetRefQosData()[0]
 				}
 
 				tcRef := ""
-				if len(rule.RefTcData) > 0 {
-					tcRef = rule.RefTcData[0]
+				if len(rule.GetRefTcData()) > 0 {
+					tcRef = rule.GetRefTcData()[0]
 				}
 
 				// Add PCC Rule Qos Data QER
@@ -608,9 +608,9 @@ func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData strin
 		// rule, which is itself nil on a session that never had one. Dereferencing it takes the
 		// SMF down on the ordinary case of an application function adding a flow mid-session.
 		var ulMbr, dlMbr string
-		if sessRule := smContext.SelectedSessionRule(); sessRule != nil && sessRule.AuthSessAmbr != nil {
-			ulMbr = sessRule.AuthSessAmbr.Uplink
-			dlMbr = sessRule.AuthSessAmbr.Downlink
+		if sessRule := smContext.SelectedSessionRule(); sessRule != nil && sessRule.HasAuthSessAmbr() {
+			ulMbr = sessRule.AuthSessAmbr.GetUplink()
+			dlMbr = sessRule.AuthSessAmbr.GetDownlink()
 		} else {
 			logger.PduSessLog.Warnf("no session-level AMBR for UE [%s]; the flow's own rates are the only bound",
 				smContext.Supi)
@@ -665,7 +665,7 @@ func (dpNode *DataPathNode) CreateSessRuleQer(smContext *SMContext) (*QER, error
 	// SessRuleUpdate nil, and the fallback to the committed active rule is itself nil on a session
 	// that never had one.
 	sessionRule := smContext.SelectedSessionRule()
-	if sessionRule == nil || sessionRule.AuthSessAmbr == nil {
+	if sessionRule == nil || !sessionRule.HasAuthSessAmbr() {
 		return nil, fmt.Errorf("no session-level AMBR for UE [%s]: the session QER cannot be built", smContext.Supi)
 	}
 
@@ -700,8 +700,8 @@ func (dpNode *DataPathNode) CreateSessRuleQer(smContext *SMContext) (*QER, error
 			DLGate: GateOpen,
 		}
 		newQER.MBR = &MBR{
-			ULMBR: util.BitRateTokbps(sessionRule.AuthSessAmbr.Uplink),
-			DLMBR: util.BitRateTokbps(sessionRule.AuthSessAmbr.Downlink),
+			ULMBR: util.BitRateTokbps(sessionRule.AuthSessAmbr.GetUplink()),
+			DLMBR: util.BitRateTokbps(sessionRule.AuthSessAmbr.GetDownlink()),
 		}
 
 		flowQER = newQER

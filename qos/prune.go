@@ -97,7 +97,7 @@ func (u *PolicyUpdate) RemoveFlows(refused map[uint8]bool) *PolicyUpdate {
 				if rule == nil {
 					continue
 				}
-				for _, qosID := range rule.RefQosData {
+				for _, qosID := range rule.GetRefQosData() {
 					if removedQosIDs[qosID] {
 						removedRules[ruleID] = rule
 						delete(rules, ruleID)

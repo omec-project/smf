@@ -43,7 +43,7 @@ func TestSelectedSessionRuleReturnsTheCommittedRule(t *testing.T) {
 	smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule = rule
 
 	got := smContext.SelectedSessionRule()
-	if got == nil || got.SessRuleId != "rule-1" {
+	if got == nil || got.GetSessRuleId() != "rule-1" {
 		t.Fatalf("SelectedSessionRule() = %+v, want the committed rule", got)
 	}
 }

@@ -154,7 +154,7 @@ func QosDataString(q *models.QosData) string {
 		return ""
 	}
 	return fmt.Sprintf("QosData:[QosId:[%v], Var5QI:[%v], MaxBrUl:[%v], MaxBrDl:[%v], GBrUl:[%v], GBrDl:[%v], PriorityLevel:[%v], ARP:[%v], DQFI:[%v]]",
-		q.QosId, q.Var5qi, q.MaxbrUl, q.MaxbrDl, q.GbrUl, q.GbrDl, q.PriorityLevel, q.Arp, q.DefQosFlowIndication)
+		q.GetQosId(), q.GetVar5qi(), q.GetMaxbrUl(), q.GetMaxbrDl(), q.GetGbrUl(), q.GetGbrDl(), q.GetPriorityLevel(), q.GetArp(), q.GetDefQosFlowIndication())
 }
 
 func SessRuleString(s *models.SessionRule) string {
@@ -166,7 +166,7 @@ func SessRuleString(s *models.SessionRule) string {
 		return fmt.Sprintf("SessRule:[RuleId:[%v]]", s.GetSessRuleId())
 	}
 	return fmt.Sprintf("SessRule:[RuleId:[%v], Ambr:[Dl:[%v], Ul:[%v]], AuthDefQos:[Var5QI:[%v], PriorityLevel:[%v], ARP:[%v]]]",
-		s.SessRuleId, s.AuthSessAmbr.Downlink, s.AuthSessAmbr.Uplink, s.AuthDefQos.Var5qi, s.AuthDefQos.PriorityLevel, s.AuthDefQos.Arp)
+		s.GetSessRuleId(), s.AuthSessAmbr.GetDownlink(), s.AuthSessAmbr.GetUplink(), s.AuthDefQos.GetVar5qi(), s.AuthDefQos.GetPriorityLevel(), s.AuthDefQos.GetArp())
 }
 
 func PccRuleString(pcc *models.PccRule) string {
@@ -177,25 +177,25 @@ func PccRuleString(pcc *models.PccRule) string {
 	// A deletion carries no QoS reference.
 	refQosData := ""
 	if len(pcc.GetRefQosData()) > 0 {
-		refQosData = pcc.RefQosData[0]
+		refQosData = pcc.GetRefQosData()[0]
 	}
 
 	return fmt.Sprintf("PccRule:[RuleId:[%v], Precdence:[%v], RefQosData:[%v], flow:[%v]]",
-		pcc.PccRuleId, pcc.Precedence, refQosData, PccFlowInfosString(pcc.FlowInfos))
+		pcc.GetPccRuleId(), pcc.GetPrecedence(), refQosData, PccFlowInfosString(pcc.GetFlowInfos()))
 }
 
 func TCDataString(tcData *models.TrafficControlData) string {
 	if tcData == nil {
 		return ""
 	}
-	return fmt.Sprintf("TC Data:[Id:[%v], FlowStatus:[%v]]", tcData.TcId, tcData.FlowStatus)
+	return fmt.Sprintf("TC Data:[Id:[%v], FlowStatus:[%v]]", tcData.GetTcId(), tcData.GetFlowStatus())
 }
 
 func PccFlowInfosString(flows []models.FlowInformation) []string {
 	var flowStrs []string
 	for _, flow := range flows {
 		str := fmt.Sprintf("\nFlowInfo:[flowDesc:[%v], PFId:[%v], direction:[%v]]",
-			flow.FlowDescription, flow.PackFiltId, flow.FlowDirection)
+			flow.GetFlowDescription(), flow.GetPackFiltId(), flow.GetFlowDirection())
 
 		flowStrs = append(flowStrs, str)
 	}

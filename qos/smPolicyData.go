@@ -224,8 +224,8 @@ func normalizeSessionAmbrRates(smPolicyDecision *models.SmPolicyDecision) {
 		if rule == nil || !rule.HasAuthSessAmbr() {
 			continue
 		}
-		rule.AuthSessAmbr.Uplink = util.NormalizeBitRate(rule.AuthSessAmbr.Uplink)
-		rule.AuthSessAmbr.Downlink = util.NormalizeBitRate(rule.AuthSessAmbr.Downlink)
+		rule.AuthSessAmbr.Uplink = util.NormalizeBitRate(rule.AuthSessAmbr.GetUplink())
+		rule.AuthSessAmbr.Downlink = util.NormalizeBitRate(rule.AuthSessAmbr.GetDownlink())
 	}
 }
 

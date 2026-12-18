@@ -117,9 +117,9 @@ func TestAnEstablishmentThatBuildsSendsAcceptAndSetupTogether(t *testing.T) {
 		t.Fatalf("%d transfer(s) sent, want 1", len(*sent))
 	}
 	request := (*sent)[0]
-	if request.BinaryDataN1Message == nil || request.BinaryDataN2Information == nil {
+	if !request.HasBinaryDataN1Message() || !request.HasBinaryDataN2Information() {
 		t.Errorf("transfer carries N1 %t and N2 %t, want both",
-			request.BinaryDataN1Message != nil, request.BinaryDataN2Information != nil)
+			request.HasBinaryDataN1Message(), request.HasBinaryDataN2Information())
 	}
 	if _, ok := sm.SmPolicyData.SmCtxtQosData.QosData["2"]; !ok {
 		t.Error("the delivered establishment's decision was not committed")
@@ -135,7 +135,7 @@ func TestADeliveredRejectDoesNotCommitTheDecision(t *testing.T) {
 	if err := SendPduSessN1N2Transfer(sm, false); err != nil {
 		t.Fatalf("SendPduSessN1N2Transfer: %v", err)
 	}
-	if len(*sent) != 1 || (*sent)[0].BinaryDataN2Information != nil {
+	if len(*sent) != 1 || (*sent)[0].HasBinaryDataN2Information() {
 		t.Fatalf("sent %d transfer(s), want one Reject with no N2 setup", len(*sent))
 	}
 	if len(sm.SmPolicyUpdates) != 0 {

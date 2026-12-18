@@ -531,8 +531,8 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	// first entry regardless took the SMF down while the tunnel was being built for such a rule.
 	// Refused before a PDR is allocated, so a rule this cannot describe costs no PDR ID and no
 	// FAR from the pools.
-	if len(rule.FlowInfos) == 0 {
-		return nil, fmt.Errorf("PCC rule %s carries no flow information", rule.PccRuleId)
+	if len(rule.GetFlowInfos()) == 0 {
+		return nil, fmt.Errorf("PCC rule %s carries no flow information", rule.GetPccRuleId())
 	}
 
 	// create empty PDR
@@ -544,7 +544,7 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	sdfFilter := SDFFilter{}
 
 	// First Flow
-	flow := rule.FlowInfos[0]
+	flow := rule.GetFlowInfos()[0]
 
 	// Flow Description
 	if flow.GetFlowDescription() != "" {
@@ -559,19 +559,19 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	}
 
 	// ToS Traffic Class
-	if flow.TosTrafficClass.IsSet() {
+	if flow.HasTosTrafficClass() {
 		sdfFilter.Ttc = true
 		sdfFilter.TosTrafficClass = []byte(flow.GetTosTrafficClass())
 	}
 
 	// Flow Label
-	if flow.FlowLabel.IsSet() {
+	if flow.HasFlowLabel() {
 		sdfFilter.Fl = true
 		sdfFilter.FlowLabel = []byte(flow.GetFlowLabel())
 	}
 
 	// Security Parameter Index
-	if flow.Spi.IsSet() {
+	if flow.HasSpi() {
 		sdfFilter.Spi = true
 		sdfFilter.SecurityParameterIndex = []byte(flow.GetSpi())
 	}

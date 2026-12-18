@@ -27,11 +27,11 @@ func TestBuildSmPolicyUpdateCanonicalizesTheSessionAmbr(t *testing.T) {
 	BuildSmPolicyUpdate(&SmCtxtPolicyData{}, decision)
 
 	rule := decision.GetSessRules()[ruleName]
-	if rule.AuthSessAmbr.Uplink != ambrAfter {
-		t.Errorf("Uplink = %q, want the double space collapsed", rule.AuthSessAmbr.Uplink)
+	if rule.AuthSessAmbr.GetUplink() != ambrAfter {
+		t.Errorf("Uplink = %q, want the double space collapsed", rule.AuthSessAmbr.GetUplink())
 	}
-	if rule.AuthSessAmbr.Downlink != ambrAfter {
-		t.Errorf("Downlink = %q, want the unit's casing canonicalized", rule.AuthSessAmbr.Downlink)
+	if rule.AuthSessAmbr.GetDownlink() != ambrAfter {
+		t.Errorf("Downlink = %q, want the unit's casing canonicalized", rule.AuthSessAmbr.GetDownlink())
 	}
 }
 
