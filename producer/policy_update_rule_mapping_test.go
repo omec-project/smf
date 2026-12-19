@@ -1954,6 +1954,11 @@ func qerIDs(pdr *smf_context.PDR) map[uint32]bool {
 // flow QER at establishment. The builder requalified only rules that name QoS data, so one that no
 // longer did kept the flow QER and its rates -- after a decision took the QoS data away, and after
 // a revert of one that gave it some, which then reported the user plane put back.
+//
+// A decision that leaves "refQosData" out keeps it (TS 29.512 clause 4.2.6.2.1), and the attribute
+// is not nullable, so the decision here sends it empty. That is outside what the API allows (it has
+// at least one item), but it is the only way a decision can take the QoS data away, and the builder
+// is to cope with it.
 func TestARuleThatLosesItsQosDataLosesItsFlowQER(t *testing.T) {
 	type outcome struct {
 		param  *pfcpParam
@@ -1967,7 +1972,7 @@ func TestARuleThatLosesItsQosDataLosesItsFlowQER(t *testing.T) {
 	}{
 		{"a decision", func(t *testing.T, s *twoRuleSession) outcome {
 			allow := s.allowRule
-			allow.RefQosData = nil
+			allow.SetRefQosData([]string{})
 			s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, roundTrip(&models.SmPolicyDecision{
 				PccRules: map[string]*models.PccRule{allowRuleID: &allow, cirRuleID: &s.cirRule},
 				QosDecs:  &map[string]*models.QosData{allowQosID: &s.allowQos, cirQosID: &s.cirQosSent},
@@ -2049,13 +2054,16 @@ func TestAPrecedenceChangeReachesTheRulesPDRs(t *testing.T) {
 		precedence *int32
 		revert     bool
 		want       uint32
+		// unchanged is a decision that changes nothing of the rule, whose PDRs are left alone.
+		unchanged bool
 	}{
-		{"a new precedence", nil, 0, openapi.PtrInt32(150), false, 150},
-		{"a precedence the decision leaves out", nil, 0, nil, false, 200},
-		{"the revert of a new precedence", nil, 0, openapi.PtrInt32(150), true, 200},
+		{"a new precedence", nil, 0, openapi.PtrInt32(150), false, 150, false},
+		// Left out, the precedence in force stays (TS 29.512 clause 4.2.6.2.1).
+		{"a precedence the decision leaves out", nil, 0, nil, false, 200, true},
+		{"the revert of a new precedence", nil, 0, openapi.PtrInt32(150), true, 200, false},
 		// The top of the order, programmed as 1 as an added rule's zero is.
-		{"a zero precedence", nil, 0, openapi.PtrInt32(0), false, 1},
-		{"the revert to a zero precedence", openapi.PtrInt32(0), 1, openapi.PtrInt32(150), true, 1},
+		{"a zero precedence", nil, 0, openapi.PtrInt32(0), false, 1, false},
+		{"the revert to a zero precedence", openapi.PtrInt32(0), 1, openapi.PtrInt32(150), true, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTwoRuleSession(t, false)
@@ -2079,8 +2087,8 @@ func TestAPrecedenceChangeReachesTheRulesPDRs(t *testing.T) {
 			}
 
 			for dir, pdr := range map[string]*smf_context.PDR{"UL": s.cirUL, "DL": s.cirDL} {
-				if !param.touches(pdr) {
-					t.Errorf("%s: the rule's PDR was not updated", dir)
+				if param.touches(pdr) == tc.unchanged {
+					t.Errorf("%s: the rule's PDR updated = %v, want %v", dir, param.touches(pdr), !tc.unchanged)
 				}
 				if pdr.Precedence != tc.want {
 					t.Errorf("%s: the PDR is sent with precedence %d, want %d", dir, pdr.Precedence, tc.want)

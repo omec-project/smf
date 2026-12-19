@@ -20,7 +20,6 @@ package pdusession
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/omec-project/openapi/v2"
@@ -36,10 +35,18 @@ import (
 	"github.com/omec-project/util/httpwrapper"
 )
 
-var (
-	multipartRelated string = "multipart/related"
-	applicationJson  string = "application/json"
-)
+// requestMediaType is the media type of the request's body, in lower case and without parameters, for
+// media types are compared in any case (RFC 9110 section 8.3.1). A Content-Type that does not parse names
+// none, and is unsupported, unless only its parameters are malformed: the decoder then reports them.
+func requestMediaType(c *gin.Context) string {
+	contentType := c.GetHeader("Content-Type")
+	mediaType, err := openapi.MediaType(contentType)
+	if err != nil {
+		logger.PduSessLog.Debugf("reading Content-Type %q: %v", contentType, err)
+	}
+
+	return mediaType
+}
 
 func shouldRenderUpdateSmContextMultipart(body any) bool {
 	switch response := body.(type) {
@@ -76,12 +83,11 @@ func HTTPReleaseSmContext(c *gin.Context) {
 	request := models.NewReleaseSmContextRequest()
 	request.SetJsonData(*models.NewSmContextReleaseData())
 
-	s := strings.Split(c.GetHeader("Content-Type"), ";")
-	switch s[0] {
-	case applicationJson:
+	switch requestMediaType(c) {
+	case openapi.MediaTypeJSON:
 		jsonData, _ := request.GetJsonDataOk()
 		err = c.ShouldBindJSON(jsonData)
-	case multipartRelated:
+	case openapi.MediaTypeMultipartRelated:
 		err = c.ShouldBindWith(request, openapi.MultipartRelatedBinding{})
 	default:
 		problemDetail := "[Request Body] unsupported Content-Type: " + c.GetHeader("Content-Type")
@@ -149,12 +155,11 @@ func HTTPUpdateSmContext(c *gin.Context) {
 	request := models.NewUpdateSmContextRequest()
 	request.SetJsonData(*models.NewSmContextUpdateData())
 
-	s := strings.Split(c.GetHeader("Content-Type"), ";")
-	switch s[0] {
-	case applicationJson:
+	switch requestMediaType(c) {
+	case openapi.MediaTypeJSON:
 		jsonData, _ := request.GetJsonDataOk()
 		err = c.ShouldBindJSON(jsonData)
-	case multipartRelated:
+	case openapi.MediaTypeMultipartRelated:
 		err = c.ShouldBindWith(request, openapi.MultipartRelatedBinding{})
 	default:
 		problemDetail := "[Request Body] unsupported Content-Type: " + c.GetHeader("Content-Type")

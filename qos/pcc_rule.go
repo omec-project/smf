@@ -82,7 +82,8 @@ func GetPccRuleChanges(s, d *models.PccRule) bool {
 		!sameValue(s.ContVer, d.ContVer) ||
 		!sameValue(s.Precedence, d.Precedence) ||
 		!sameNullable(s.AfSigProtocol, d.AfSigProtocol) ||
-		!sameValue(s.AppReloc, d.AppReloc) ||
+		// appReloc defaults to false (TS 29.512 clause 5.6.2.6).
+		s.GetAppReloc() != d.GetAppReloc() ||
 		!sameNullable(s.RefCondData, d.RefCondData) {
 		return true
 	}

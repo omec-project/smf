@@ -36,7 +36,11 @@ func RevertOf(committed *SmCtxtPolicyData, abandoned *PolicyUpdate) *PolicyUpdat
 	// Session rules are left out. The user plane carries none of them directly, and with none in
 	// the update the session rule in force is read from the committed record, which is the one to
 	// fall back on when a flow names no rate of its own.
-	return BuildSmPolicyUpdate(&applied, target)
+	//
+	// Built without completing the entries (completeDecision): each is the committed entry whole,
+	// and has to replace the applied one as it is. Merged into it, an attribute the abandoned
+	// update added would survive the revert.
+	return buildSmPolicyUpdate(&applied, target)
 }
 
 // backTo is the decision entries that turn applied into committed: each committed entry as it is,

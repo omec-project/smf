@@ -798,22 +798,26 @@ func GetQosDataChanges(qf1, qf2 *models.QosData) bool {
 		return true
 	}
 
+	// Both are whole entries (completeDecision), so an attribute absent from one was never supplied.
+	// Where the spec gives it a default, that is its value; the rest are compared with their
+	// absence: the PCF can supply a zero maxPacketLossRate (TS 29.571 clause 5.5.2).
 	if qf1.GetQosId() != qf2.GetQosId() ||
 		!sameValue(qf1.Var5qi, qf2.Var5qi) ||
 		!sameNullable(qf1.MaxbrUl, qf2.MaxbrUl) ||
 		!sameNullable(qf1.MaxbrDl, qf2.MaxbrDl) ||
 		!sameNullable(qf1.GbrUl, qf2.GbrUl) ||
 		!sameNullable(qf1.GbrDl, qf2.GbrDl) ||
-		!sameValue(qf1.Qnc, qf2.Qnc) ||
+		// qnc, reflectiveQos and defQosFlowIndication default to false (TS 29.512 clause 5.6.2.8).
+		qf1.GetQnc() != qf2.GetQnc() ||
 		!sameNullable(qf1.PriorityLevel, qf2.PriorityLevel) ||
 		!sameNullable(qf1.AverWindow, qf2.AverWindow) ||
 		!sameNullable(qf1.MaxDataBurstVol, qf2.MaxDataBurstVol) ||
-		!sameValue(qf1.ReflectiveQos, qf2.ReflectiveQos) ||
+		qf1.GetReflectiveQos() != qf2.GetReflectiveQos() ||
 		!sameValue(qf1.SharingKeyDl, qf2.SharingKeyDl) ||
 		!sameValue(qf1.SharingKeyUl, qf2.SharingKeyUl) ||
 		!sameNullable(qf1.MaxPacketLossRateDl, qf2.MaxPacketLossRateDl) ||
 		!sameNullable(qf1.MaxPacketLossRateUl, qf2.MaxPacketLossRateUl) ||
-		!sameValue(qf1.DefQosFlowIndication, qf2.DefQosFlowIndication) {
+		qf1.GetDefQosFlowIndication() != qf2.GetDefQosFlowIndication() {
 		return true
 	}
 

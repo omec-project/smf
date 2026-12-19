@@ -26,7 +26,7 @@ func postSMContextStatusNotification(ctx context.Context, uri string, request mo
 	if err != nil {
 		return nil, err
 	}
-	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Content-Type", openapi.MediaTypeJSON)
 	httpRequest.Header.Set("Accept", "application/problem+json")
 
 	return http.DefaultClient.Do(httpRequest)

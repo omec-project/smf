@@ -85,12 +85,6 @@ func sendPendingRuleReports(smContext *smfContext.SMContext) {
 func applyReportAnswer(smContext *smfContext.SMContext, update *qos.PolicyUpdate, reports []models.RuleReport,
 	decision *models.SmPolicyDecision,
 ) {
-	answered := qos.ReportedRules(update, reports)
-	answer := qos.ReportAnswer(decision, update, answered)
-	if answer == nil {
-		return
-	}
-
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
@@ -100,6 +94,13 @@ func applyReportAnswer(smContext *smfContext.SMContext, update *qos.PolicyUpdate
 	// does for a notification.
 	if smContext.Tunnel == nil || smContext.RevertFailed || smContext.NwReleasePending ||
 		isSmContextInactive(smContext.CurrentState()) {
+		return
+	}
+
+	// Read under the lock: the answer's entries modify those the session has.
+	answered := qos.ReportedRules(update, reports)
+	answer := qos.ReportAnswer(&smContext.SmPolicyData, decision, update, answered)
+	if answer == nil {
 		return
 	}
 

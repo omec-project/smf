@@ -72,14 +72,14 @@ func HTTPSmPolicyUpdateNotification(c *gin.Context) {
 		c.Header(key, val[0])
 	}
 
-	resBody, err := openapi.SetBody(HTTPResponse.Body, "application/json")
+	resBody, err := openapi.SetBody(HTTPResponse.Body, openapi.MediaTypeJSON)
 	if err != nil {
 		logger.PduSessLog.Errorln(err)
 		problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
 		c.JSON(http.StatusInternalServerError, problemDetails)
 		return
 	}
-	c.Data(HTTPResponse.Status, "application/json", resBody.Bytes())
+	c.Data(HTTPResponse.Status, openapi.MediaTypeJSON, resBody.Bytes())
 }
 
 func SmPolicyControlTerminationRequestNotification(c *gin.Context) {
