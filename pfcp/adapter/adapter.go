@@ -22,6 +22,59 @@ func init() {
 	PfcpTxns = make(map[uint32]*context.NodeID)
 }
 
+// POIRestarted is the Lawful Interception hook this package calls when a UPF stops answering.
+// Nil unless LI is wired, and nil-checked at every call site. A detected restart does not call
+// it: it calls context.OnRestart, which the LI wiring wraps so the same discard is settled
+// before any session is restored (lawfulintercept.GateRestoration).
+//
+// **A package variable rather than a direct call, because this package may not import
+// lawfulintercept.** pfcp/message imports this one, and lawfulintercept's own tests import
+// pfcp/message, so the direct call is an import cycle. The same shape the producer's
+// teardown hooks take, for the same reason, and it is assigned once by the service wiring
+// that already builds the LI subsystem.
+var POIRestarted func(node context.NodeID)
+
+// ReportEstablishment and TriggerCC are the Lawful Interception hooks
+// this package raises when a PFCP session establishment response completes. They are assigned by
+// the same service wiring that assigns POIRestarted, for the same reason: this package may not
+// import lawfulintercept.
+//
+// **They exist because only one of the native and adapter handlers runs in a deployment.** The
+// native handler in pfcp/handler raises the same two. Without them here, with enableUPFAdapter
+// set (the chart's default), the SMF would never send the ActivateTask that has the CC-POI
+// duplicate the session's traffic, and the establishment record would never be produced, with
+// nothing raising a fault, because from the SMF's side nothing failed.
+var (
+	ReportEstablishment func(sc *context.SMContext)
+	TriggerCC           func(sc *context.SMContext)
+)
+
+// notifyReportEstablishment calls the hook if one is wired.
+func notifyReportEstablishment(sc *context.SMContext) {
+	if ReportEstablishment != nil {
+		ReportEstablishment(sc)
+	}
+}
+
+// notifyTriggerCC calls the hook if one is wired.
+//
+// One helper per hook, named for it, rather than one that raises both: the call site is what a
+// reader and a parity check both look at, and a helper that groups two hooks hides their names
+// from it, and the parity guard in this package fails until each hook is named here.
+func notifyTriggerCC(sc *context.SMContext) {
+	if TriggerCC != nil {
+		TriggerCC(sc)
+	}
+}
+
+// notifyPOIRestarted calls the hook if one is wired. Written once so a new call site cannot
+// forget the nil check — a nil function value panics, and these are PFCP message handlers.
+func notifyPOIRestarted(node context.NodeID) {
+	if POIRestarted != nil {
+		POIRestarted(node)
+	}
+}
+
 var (
 	PfcpTxns    map[uint32]*context.NodeID
 	PfcpTxnLock sync.Mutex
@@ -252,7 +305,9 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 	logger.PfcpLog.Infof("in HandlePfcpSessionEstablishmentResponse SEID %v", SEID)
-	logger.PfcpLog.Infof("in HandlePfcpSessionEstablishmentResponse smContext %+v", smContext)
+	// The session's reference, not the context: the context's text carries the subscriber's
+	// identities, the PEI among them now that the SM context keeps it.
+	logger.PfcpLog.Infof("in HandlePfcpSessionEstablishmentResponse smContext Ref %s", smContext.Ref)
 
 	// Get NodeId from Seq:NodeId Map
 	seq := rsp.Sequence()
@@ -375,6 +430,18 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 			SetUpfInactive(*rspNodeID)
 		}
 	} else {
+		// Lawful Interception IRI-POI: the session now exists on the UPF, so its F-SEID
+		// (the X2 correlation identifier) and F-TEID are known — both were set above from
+		// this response. At most once per session; silent no-op unless LI is configured.
+		// SMLock is held for the whole handler.
+		//
+		// Only on the anchor's response, as in the native handler: the record's correlation
+		// identifier is the *default path's* F-SEID, so emitting it on some other UPF's
+		// response would produce the one record describing the session with nothing to
+		// join it to.
+		if ANUPF.UPF.NodeID.ResolveNodeIdToIp().Equal(nodeID.ResolveNodeIdToIp()) {
+			notifyReportEstablishment(smContext)
+		}
 		smContext.SubPfcpLog.Infof("PFCP Session Establishment accepted")
 	}
 
@@ -389,6 +456,18 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 				smContext.SubPfcpLog.Warnf("an establishment verdict is already waiting; not queueing %v", verdict)
 			}
 		}
+	}
+
+	// Lawful Interception CC-TF: task the CC-POI of the UPF that has just created this session.
+	// The trigger's packet detection criterion is the F-SEID that response assigns, so this is
+	// the earliest point it can be sent. The CC-POI duplicates the session's traffic on that
+	// trigger (TS 33.128 clause 6.2.3.3).
+	//
+	// Not gated on the anchor, as in the native handler, because a session can be served by
+	// more than one UPF, and each must be triggered to intercept what it forwards. Triggering
+	// is idempotent per (warrant, session, UPF).
+	if accepted {
+		notifyTriggerCC(smContext)
 	}
 	return nil
 }
@@ -537,6 +616,18 @@ func SetUpfInactive(nodeID context.NodeID) {
 		return
 	}
 
+	// Once per loss, as in the native handler's twin: only the first establishment answered
+	// this way is the loss.
+	lost := upf.UPFStatus == context.AssociatedSetUpSuccess
 	upf.UPFStatus = context.NotAssociated
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
+
+	// Lawful Interception: this UPF has stopped answering, so what it holds is no longer
+	// knowable and the claims this element keeps for it are worse than useless — they make
+	// the planning path skip every triple as already claimed, and they keep this element
+	// telling a POI it may not be reaching that its triggering function is present, which is
+	// what disables that POI's own fail-safe.
+	if lost {
+		notifyPOIRestarted(upf.NodeID)
+	}
 }

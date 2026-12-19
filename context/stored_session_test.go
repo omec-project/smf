@@ -2014,3 +2014,35 @@ func TestReleaseOwnerIDFallsBackToTheSystemHostName(t *testing.T) {
 		t.Errorf("ReleaseOwnerID() = %q without HOSTNAME, want the system's %q", got, want)
 	}
 }
+
+// A session the datastore serves back is announced to SessionRestored once, when a lookup puts it
+// in the pool: Lawful Interception applies the warrants it holds then, which no warrant's scan could
+// have done while the session was only stored. A later lookup finds it in the pool and announces
+// nothing; a read for a release does not announce at all.
+func TestARestoredSessionIsAnnouncedOnce(t *testing.T) {
+	db := withStore(t)
+	var announced []*context.SMContext
+	prev := context.SessionRestored
+	context.SessionRestored = func(sc *context.SMContext) { announced = append(announced, sc) }
+	t.Cleanup(func() { context.SessionRestored = prev })
+
+	a := stored(t, db, "imsi-208930018809031", storedOpts{seid: 9031})
+	t.Cleanup(func() { context.RemoveSMContext(a.Ref) })
+	got := context.GetSMContext(a.Ref)
+	if got == nil {
+		t.Fatal("the stored session was not restored")
+	}
+	context.GetSMContext(a.Ref)
+	if len(announced) != 1 || announced[0] != got {
+		t.Fatalf("the restored session was announced %d times, want once, as the pooled instance", len(announced))
+	}
+
+	b := stored(t, db, "imsi-208930018809032", storedOpts{seid: 9032})
+	t.Cleanup(func() { context.RemoveSMContext(b.Ref) })
+	if context.GetSMContextForRelease(b.Ref) == nil {
+		t.Fatal("the stored session was not read for its release")
+	}
+	if len(announced) != 1 {
+		t.Errorf("a session read back for its release was announced")
+	}
+}

@@ -360,7 +360,7 @@ func TestAReleasedSessionDoesNotStillReadAsActive(t *testing.T) {
 		t.Fatalf("precondition: the session should start active")
 	}
 
-	if err := releaseOneSession(smContext); err == nil {
+	if err := releaseOneSession(smContext, nil); err == nil {
 		t.Logf("release completed without error")
 	}
 
@@ -381,7 +381,7 @@ func TestAReleasedSessionIsNoLongerResolvable(t *testing.T) {
 	smContext := sessionOn(t, supi, psi, restarted)
 	ref := smContext.Ref
 
-	if err := releaseOneSession(smContext); err == nil {
+	if err := releaseOneSession(smContext, nil); err == nil {
 		t.Logf("release completed without error")
 	}
 
@@ -779,7 +779,7 @@ func TestAPanicWhileReleasingDoesNotLeaveTheSessionLocked(t *testing.T) {
 		smContext.SMLock.Unlock()
 	})
 
-	err := releaseOneSession(smContext)
+	err := releaseOneSession(smContext, nil)
 	// The panic, and where: an ordinary failure of the release would also return an error, without
 	// the lock ever being at stake.
 	if err == nil || !strings.Contains(err.Error(), "panicked") || !strings.Contains(err.Error(), "RemoveSMContextLocked") {
