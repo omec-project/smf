@@ -4,8 +4,6 @@
 package handler
 
 import (
-	"errors"
-
 	"github.com/wmnsk/go-pfcp/ie"
 )
 
@@ -30,14 +28,25 @@ func malformedUsageReport(reportIEs []*ie.IE) bool {
 	return false
 }
 
-// undecodableMeasurement is the error decoding the Volume Measurement or Duration Measurement a
-// usage report carries, as one cut short. Either may be absent, which is no error.
+// undecodableMeasurement is the error decoding a Volume Measurement or Duration Measurement a usage
+// report carries, as one cut short. Each is decoded, not only the first of its type, which is all
+// go-pfcp's accessors on the grouped IE read. Either may be absent, which is no error.
 func undecodableMeasurement(reportIE *ie.IE) error {
-	if _, err := reportIE.VolumeMeasurement(); err != nil && !errors.Is(err, ie.ErrIENotFound) {
+	children, err := reportIE.UsageReport()
+	if err != nil {
 		return err
 	}
-	if _, err := reportIE.DurationMeasurement(); err != nil && !errors.Is(err, ie.ErrIENotFound) {
-		return err
+	for _, child := range children {
+		switch child.Type {
+		case ie.VolumeMeasurement:
+			if _, err := child.VolumeMeasurement(); err != nil {
+				return err
+			}
+		case ie.DurationMeasurement:
+			if _, err := child.DurationMeasurement(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

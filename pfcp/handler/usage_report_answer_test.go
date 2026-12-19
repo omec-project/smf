@@ -197,6 +197,11 @@ func TestAMalformedUsageReportIsRefused(t *testing.T) {
 			ie.NewUsageReportTrigger(0x02), ie.New(ie.VolumeMeasurement, []byte{0}))},
 		{"a Duration Measurement cut short", ie.NewUsageReportWithinSessionReportRequest(ie.NewURRID(1), ie.NewURSEQN(0),
 			ie.NewUsageReportTrigger(0x02), volume, ie.New(ie.DurationMeasurement, []byte{0, 42}))},
+		// go-pfcp's accessors on the grouped IE read only the first of each.
+		{"a Volume Measurement cut short after a complete one", ie.NewUsageReportWithinSessionReportRequest(ie.NewURRID(1), ie.NewURSEQN(0),
+			ie.NewUsageReportTrigger(0x02), volume, ie.New(ie.VolumeMeasurement, []byte{0x07, 0, 0, 0, 0, 0, 0, 0x0b, 0xb8}))},
+		{"a Duration Measurement cut short after a complete one", ie.NewUsageReportWithinSessionReportRequest(ie.NewURRID(1), ie.NewURSEQN(0),
+			ie.NewUsageReportTrigger(0x02), volume, ie.NewDurationMeasurement(42*time.Second), ie.New(ie.DurationMeasurement, []byte{0, 42}))},
 	} {
 		HandlePfcpSessionReportRequest(usageReportRequest(t, upf, seid, uint32(8131+i), usageReportIE(3, 0x02, 0), tc.incomplete))
 		if rsp := reportResponse(t, upf); accepted(t, rsp) {
@@ -253,5 +258,30 @@ func TestADownlinkAndUsageReportActedOnKeepsTheBufferedDownlink(t *testing.T) {
 	}
 	if got := pagings(); got != 1 {
 		t.Errorf("the AMF was asked to page the UE %d time(s), want 1", got)
+	}
+}
+
+// A malformed usage report beside a well-formed downlink data report refuses the request whole: the
+// UE is not paged, and the buffered downlink is dropped.
+func TestADownlinkReportBesideAMalformedUsageReportIsRefused(t *testing.T) {
+	initMissingIEConfig(t)
+	upf := smfSocket(t)
+	_, seid, pagings := pageableSession(t, "imsi-208930000099207")
+
+	ies := []*ie.IE{
+		ie.NewReportType(0, 0, 1, 1),
+		ie.NewDownlinkDataReport(ie.NewPDRID(1)),
+		ie.NewUsageReportWithinSessionReportRequest(ie.NewURSEQN(0), ie.NewUsageReportTrigger(0x02)),
+	}
+	HandlePfcpSessionReportRequest(&udp.Message{
+		RemoteAddr:  upf.LocalAddr().(*net.UDPAddr),
+		PfcpMessage: decoded(t, message.NewSessionReportRequest(0, 0, seid, 8161, 0, ies...)),
+	})
+
+	if rsp := reportResponse(t, upf); accepted(t, rsp) || !dropsBuffered(rsp) {
+		t.Errorf("the report was answered accepted=%v, DROBU=%v; want refused, with DROBU", accepted(t, rsp), dropsBuffered(rsp))
+	}
+	if got := pagings(); got != 0 {
+		t.Errorf("the AMF was asked to page the UE %d time(s), want none", got)
 	}
 }
