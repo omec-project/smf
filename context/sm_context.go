@@ -169,6 +169,14 @@ type SMContext struct {
 	// Read and written under SMLock; not persisted, for the reason NwModificationPending is not.
 	NwModificationGen uint64 `json:"-" yaml:"-" bson:"-"`
 
+	// RulesReissued counts the times a restoration has set this session's rules to be sent again, in
+	// an establishment, to a node that had lost them. A modification or revert the user plane did not
+	// take is undone -- the rules it added taken back, the ones it changed put back -- only if this
+	// has not moved since the build: a restoration run while the lock was released for the exchange
+	// sent the rules as built. Read and written under SMLock; not persisted, for the reason
+	// NwModificationPending is not.
+	RulesReissued uint64 `json:"-" yaml:"-" bson:"-"`
+
 	// DeferredPolicyDecisions holds the policy decisions that arrived while a network-requested
 	// modification was pending, oldest first. Each is applied as a procedure of its own once the one
 	// before it ends. TS 24.501 subclause 6.3.2.5 gives the network no way to run two at once: the

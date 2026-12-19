@@ -1060,13 +1060,16 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	}
 
 	smContext.ChangeState(smfContext.SmStatePfcpModify)
+	reissued := smContext.RulesReissued
 	smContext.SMLock.Unlock()
 
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SubCtxLog.Errorf("PFCP session modify error: %v", err)
 		smContext.SMLock.Lock()
-		undoRequalified(pfcpParam)
-		takeBackUnapplied(smContext, err)
+		if !reissuedSince(smContext, reissued) {
+			undoRequalified(pfcpParam)
+			takeBackUnapplied(smContext, err)
+		}
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
 		smContext.NwModificationPending = false
@@ -1523,15 +1526,18 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	// once it has released the lock, and its state machine writes that back after the handler
 	// returns: read while the revert was out and written once it had settled, SmStatePfcpModify
 	// stayed for good, and no policy notification or release is handled in that state.
+	reissued := smContext.RulesReissued
 	smContext.SMLock.Unlock()
 
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SMLock.Lock()
-		undoRequalified(pfcpParam)
-		// The rules the revert brings back are not at the user plane if it refused the revert or was
-		// never sent it; one that went unanswered may have created them.
-		if notApplied(err) {
-			discardBuiltRules(smContext, rulesAddedBy(revert))
+		if !reissuedSince(smContext, reissued) {
+			undoRequalified(pfcpParam)
+			// The rules the revert brings back are not at the user plane if it refused the revert or
+			// was never sent it; one that went unanswered may have created them.
+			if notApplied(err) {
+				discardBuiltRules(smContext, rulesAddedBy(revert))
+			}
 		}
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, err, "upf_unreachable")
@@ -1829,6 +1835,22 @@ func takeBackUnapplied(smContext *smfContext.SMContext, err error) {
 		return
 	}
 	discardBuiltRules(smContext, addedPccRules(smContext))
+}
+
+// reissuedSince reports whether a restoration has set the session's rules to be sent again since
+// reissued was read, when the modification or revert was built. The lock is released for the
+// exchange, and a restoration in that window re-establishes the session with its rules as they stand
+// in the tunnels: the ones just built, and the established ones as the build changed them. The
+// original request's answer, or its failure to be sent, says nothing of that establishment. Taking
+// the added rules back after it would forget, and free the identifiers of, rules the user plane holds,
+// and putting the changed ones back (undoRequalified) would leave the SMF's copy differing from the
+// user plane's. Both are left as the restoration sent them. The caller holds SMLock.
+func reissuedSince(smContext *smfContext.SMContext, reissued uint64) bool {
+	if smContext.RulesReissued == reissued {
+		return false
+	}
+	smContext.SubPduSessLog.Warnf("a restoration sent the session's rules again while the modification was out; its rules are left as the restoration sent them")
+	return true
 }
 
 // discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR and FAR identifiers, of

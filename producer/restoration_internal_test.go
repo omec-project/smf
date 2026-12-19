@@ -56,6 +56,19 @@ func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 	}
 }
 
+// A modification out while the session is re-established must not take back the rules it built, which
+// the establishment sent too; the count is how it learns of one.
+func TestReissueCountsTheRulesSentAgain(t *testing.T) {
+	smContext := sessionOn(t, "imsi-208930000000108", 8, restarted)
+
+	if !reissue(smContext, restarted) {
+		t.Fatalf("expected the session to be re-issued")
+	}
+	if smContext.RulesReissued != 1 {
+		t.Errorf("RulesReissued is %d after a reissue, want 1", smContext.RulesReissued)
+	}
+}
+
 // The snapshot bounds which sessions are candidates; this decides whether each still should be.
 func TestReissueSkipsASessionReleasedSinceTheSnapshot(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000102", 2, restarted)
