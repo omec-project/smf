@@ -46,6 +46,12 @@ type PFCPSessionContext struct {
 	// unknown -- a session restored from a document stored before it was kept -- which restoration
 	// treats as lost.
 	AcknowledgedAtRecovery time.Time
+	// Reissued counts the times a restoration has set the session's rules to be sent again to this
+	// node, in an establishment. A modification or revert the user plane did not take is undone on a
+	// node -- the rules it added taken back, the ones it changed put back -- only if this has not
+	// moved since the build: a restoration of the node while the lock was released for the exchange
+	// sent them as built. Read and written under SMLock.
+	Reissued uint64
 }
 
 func (pfcpSessionContext *PFCPSessionContext) String() string {

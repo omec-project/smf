@@ -56,16 +56,19 @@ func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 	}
 }
 
-// A modification out while the session is re-established must not take back the rules it built, which
-// the establishment sent too; the count is how it learns of one.
+// A modification out while the session is re-established on a node must not take back the rules it
+// built there, which the establishment sent too; the node's count is how it learns of one.
 func TestReissueCountsTheRulesSentAgain(t *testing.T) {
-	smContext := sessionOn(t, "imsi-208930000000108", 8, restarted)
+	smContext := sessionOn(t, "imsi-208930000000108", 8, restarted, untouched)
 
 	if !reissue(smContext, restarted) {
 		t.Fatalf("expected the session to be re-issued")
 	}
-	if smContext.RulesReissued != 1 {
-		t.Errorf("RulesReissued is %d after a reissue, want 1", smContext.RulesReissued)
+	if got := smContext.PFCPContext[restarted].Reissued; got != 1 {
+		t.Errorf("the restarted node's count is %d after a reissue, want 1", got)
+	}
+	if got := smContext.PFCPContext[untouched].Reissued; got != 0 {
+		t.Errorf("the other node's count is %d, want 0: nothing was sent to it again", got)
 	}
 }
 

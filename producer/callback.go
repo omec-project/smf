@@ -625,7 +625,7 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 		}
 
 		pfcpParam.requalified = append(pfcpParam.requalified, requalifiedPDR{
-			pdr: pdr, qer: pdr.QER, precedence: pdr.Precedence, state: pdr.State, localFTeid: pdr.PDI.LocalFTeid,
+			node: node, pdr: pdr, qer: pdr.QER, precedence: pdr.Precedence, state: pdr.State, localFTeid: pdr.PDI.LocalFTeid,
 		})
 		if fteid != nil {
 			pdr.PDI.LocalFTeid = fteid
@@ -670,7 +670,16 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 // would install the refused rates. The flow QERs built for them keep their IDs, since it cannot be
 // told from here whether a request that failed was applied. The caller holds SMLock.
 func undoRequalified(pfcpParam *pfcpParam) {
+	undoRequalifiedExcept(nil, pfcpParam, nil)
+}
+
+// undoRequalifiedExcept is undoRequalified, leaving the PDRs of the nodes in restored as they are.
+// The caller holds SMLock.
+func undoRequalifiedExcept(smContext *smfContext.SMContext, pfcpParam *pfcpParam, restored map[string]bool) {
 	for _, r := range pfcpParam.requalified {
+		if len(restored) > 0 && restored[pfcpContextKeyOf(smContext, r.node)] {
+			continue
+		}
 		r.pdr.QER, r.pdr.Precedence, r.pdr.State = r.qer, r.precedence, r.state
 		r.pdr.PDI.LocalFTeid = r.localFTeid
 	}
@@ -1060,16 +1069,15 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	}
 
 	smContext.ChangeState(smfContext.SmStatePfcpModify)
-	reissued := smContext.RulesReissued
+	reissued := reissueCounts(smContext)
 	smContext.SMLock.Unlock()
 
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SubCtxLog.Errorf("PFCP session modify error: %v", err)
 		smContext.SMLock.Lock()
-		if !reissuedSince(smContext, reissued) {
-			undoRequalified(pfcpParam)
-			takeBackUnapplied(smContext, err)
-		}
+		restored := reissuedSince(smContext, reissued)
+		undoRequalifiedExcept(smContext, pfcpParam, restored)
+		takeBackUnapplied(smContext, err, restored)
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
 		smContext.NwModificationPending = false
@@ -1526,18 +1534,17 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	// once it has released the lock, and its state machine writes that back after the handler
 	// returns: read while the revert was out and written once it had settled, SmStatePfcpModify
 	// stayed for good, and no policy notification or release is handled in that state.
-	reissued := smContext.RulesReissued
+	reissued := reissueCounts(smContext)
 	smContext.SMLock.Unlock()
 
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SMLock.Lock()
-		if !reissuedSince(smContext, reissued) {
-			undoRequalified(pfcpParam)
-			// The rules the revert brings back are not at the user plane if it refused the revert or
-			// was never sent it; one that went unanswered may have created them.
-			if notApplied(err) {
-				discardBuiltRules(smContext, rulesAddedBy(revert))
-			}
+		restored := reissuedSince(smContext, reissued)
+		undoRequalifiedExcept(smContext, pfcpParam, restored)
+		// The rules the revert brings back are not at the user plane if it refused the revert or was
+		// never sent it; one that went unanswered may have created them.
+		if notApplied(err) {
+			discardBuiltRulesExcept(smContext, rulesAddedBy(revert), restored)
 		}
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, err, "upf_unreachable")
@@ -1828,29 +1835,63 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 // The added rules' PDRs and FARs leave the tunnels, so the next request builds them afresh. Left
 // behind, the PDRs would be restored by a UPF restart and named in later requests, which the user
 // plane refuses for naming rules it does not hold. A modification that went unanswered is not taken
-// back: the user plane may hold it. The caller holds SMLock, and calls this before the pending update
-// is discarded, since the added rules are read from it.
-func takeBackUnapplied(smContext *smfContext.SMContext, err error) {
+// back: the user plane may hold it. Nor are the rules on a node in restored (reissuedSince). The
+// caller holds SMLock, and calls this before the pending update is discarded, since the added rules
+// are read from it.
+func takeBackUnapplied(smContext *smfContext.SMContext, err error, restored map[string]bool) {
 	if !notApplied(err) {
 		return
 	}
-	discardBuiltRules(smContext, addedPccRules(smContext))
+	discardBuiltRulesExcept(smContext, addedPccRules(smContext), restored)
 }
 
-// reissuedSince reports whether a restoration has set the session's rules to be sent again since
-// reissued was read, when the modification or revert was built. The lock is released for the
-// exchange, and a restoration in that window re-establishes the session with its rules as they stand
-// in the tunnels: the ones just built, and the established ones as the build changed them. The
-// original request's answer, or its failure to be sent, says nothing of that establishment. Taking
-// the added rules back after it would forget, and free the identifiers of, rules the user plane holds,
-// and putting the changed ones back (undoRequalified) would leave the SMF's copy differing from the
-// user plane's. Both are left as the restoration sent them. The caller holds SMLock.
-func reissuedSince(smContext *smfContext.SMContext, reissued uint64) bool {
-	if smContext.RulesReissued == reissued {
-		return false
+// reissueCounts is, for each node the session has a PFCP session on, the times a restoration has set
+// the session's rules to be sent to it again. Read when a modification or revert is built, under
+// SMLock, for reissuedSince.
+func reissueCounts(smContext *smfContext.SMContext) map[string]uint64 {
+	counts := make(map[string]uint64, len(smContext.PFCPContext))
+	for nodeIP, pfcpContext := range smContext.PFCPContext {
+		if pfcpContext != nil {
+			counts[nodeIP] = pfcpContext.Reissued
+		}
 	}
-	smContext.SubPduSessLog.Warnf("a restoration sent the session's rules again while the modification was out; its rules are left as the restoration sent them")
-	return true
+	return counts
+}
+
+// reissuedSince is the nodes a restoration has set the session's rules to be sent to again since
+// counts was read, when the modification or revert was built. The lock is released for the exchange,
+// and a restoration in that window re-establishes the session on the node with its rules as they
+// stand in its tunnels: the ones just built, and the established ones as the build changed them. The
+// request's answer, or its failure to be sent, says nothing of that establishment. Taking the added
+// rules back on such a node would forget, and free the identifiers of, rules it holds, and putting the
+// changed ones back (undoRequalified) would leave the SMF's copy differing from its own. Both are left
+// there as the restoration sent them; the other nodes are undone as usual. The caller holds SMLock.
+func reissuedSince(smContext *smfContext.SMContext, counts map[string]uint64) map[string]bool {
+	var restored map[string]bool
+	for nodeIP, pfcpContext := range smContext.PFCPContext {
+		if pfcpContext == nil || pfcpContext.Reissued == counts[nodeIP] {
+			continue
+		}
+		if restored == nil {
+			restored = make(map[string]bool)
+		}
+		restored[nodeIP] = true
+		smContext.SubPduSessLog.Warnf("a restoration sent the session's rules to UPF[%s] again while the modification was out; "+
+			"its rules there are left as the restoration sent them", nodeIP)
+	}
+	return restored
+}
+
+// pfcpContextKeyOf is the key of the PFCP context the session holds on node, under which its
+// restorations are counted, or "" when it holds none there. Matched on the NodeID the context was
+// created with (PFCPContextKeyForNode), so an FQDN UPF whose address has moved is still found, and no
+// name is resolved under the lock. The caller holds SMLock.
+func pfcpContextKeyOf(smContext *smfContext.SMContext, node *smfContext.DataPathNode) string {
+	if node == nil || node.UPF == nil {
+		return ""
+	}
+	key, _ := smContext.PFCPContextKeyForNode(node.UPF.NodeID)
+	return key
 }
 
 // discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR and FAR identifiers, of
@@ -1858,6 +1899,11 @@ func reissuedSince(smContext *smfContext.SMContext, reissued uint64) bool {
 // BuildPfcpParam makes them in the tunnels before anything is sent, and a rule the user plane never
 // received would otherwise stay in the maps restoration re-installs from. The caller holds SMLock.
 func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule) {
+	discardBuiltRulesExcept(smContext, added, nil)
+}
+
+// discardBuiltRulesExcept is discardBuiltRules, leaving the rules on the nodes in restored.
+func discardBuiltRulesExcept(smContext *smfContext.SMContext, added map[string]*models.PccRule, restored map[string]bool) {
 	if len(added) == 0 || smContext.Tunnel == nil {
 		return
 	}
@@ -1866,6 +1912,9 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		// The build makes the added rule's PDRs on every node of the path, not only the first.
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			if len(restored) > 0 && restored[pfcpContextKeyOf(smContext, node)] {
+				continue
+			}
 			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
 				if tunnel == nil {
 					continue

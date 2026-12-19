@@ -558,7 +558,7 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	pfcpContext.RemoteSEID = 0
 	pfcpContext.ClearedByRestoration = true
 	markRulesUncreated(smContext, nodeIP)
-	smContext.RulesReissued++
+	pfcpContext.Reissued++
 	nameTheUeAddressInUse(smContext, nodeIP)
 	pinUplinkTunnelsToTheirExistingTeids(smContext, nodeIP)
 
