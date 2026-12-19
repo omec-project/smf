@@ -53,7 +53,7 @@ func TestAnAnswerIsComparedWithTheWholePolicy(t *testing.T) {
 			answer.SetLastReqRuleData([]models.RequestedRuleData{*models.NewRequestedRuleData(
 				[]string{"2", "5"}, []models.RequestedRuleDataType{models.REQUESTEDRULEDATATYPE_SUCC_RES_ALLO})})
 
-			left := ReportAnswer(answer, reported, ReportedRules(reported, reportOn("2")))
+			left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("2")))
 			if left == nil {
 				t.Fatal("nothing left to carry out, want the request about rule 5")
 			}
@@ -92,7 +92,7 @@ func TestOnlyRequestsTheReportDidNotAnswerStay(t *testing.T) {
 	answer.SetLastReqRuleData([]models.RequestedRuleData{*models.NewRequestedRuleData(
 		[]string{"5", "6"}, []models.RequestedRuleDataType{models.REQUESTEDRULEDATATYPE_SUCC_RES_ALLO})})
 
-	left := ReportAnswer(answer, reported, ReportedRules(reported, reportOn("5")))
+	left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("5")))
 	if left == nil {
 		t.Fatal("nothing left, want the request about rule 6")
 	}
@@ -105,7 +105,7 @@ func TestOnlyRequestsTheReportDidNotAnswerStay(t *testing.T) {
 
 	reportedDecision.SetLastReqRuleData(answer.GetLastReqRuleData())
 	reported = BuildSmPolicyUpdate(&data, reportedDecision)
-	if left := ReportAnswer(answer, reported, ReportedRules(reported, reportOn("5", "6"))); left != nil {
+	if left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("5", "6"))); left != nil {
 		t.Errorf("left to carry out: %+v, want nothing: the report answered every request", left)
 	}
 }
@@ -128,7 +128,7 @@ func TestARepeatedRuleNoReportWasAboutIsAskedAbout(t *testing.T) {
 	answer.SetLastReqRuleData([]models.RequestedRuleData{*models.NewRequestedRuleData(
 		[]string{"5"}, []models.RequestedRuleDataType{models.REQUESTEDRULEDATATYPE_SUCC_RES_ALLO})})
 
-	left := ReportAnswer(answer, reported, ReportedRules(reported, reportOn("2")))
+	left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("2")))
 	if requested := left.GetLastReqRuleData(); len(requested) != 1 || !slices.Equal(requested[0].GetRefPccRuleIds(), []string{"5"}) {
 		t.Errorf("allocation reports requested = %+v, want one of [5]", requested)
 	}
@@ -186,7 +186,7 @@ func TestARequestStaysForARuleTheAnswerChangesThroughItsData(t *testing.T) {
 			tc.answerData(answer)
 			answer.SetLastReqRuleData(allocation)
 
-			left := ReportAnswer(answer, reported, ReportedRules(reported, reportOn("5")))
+			left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("5")))
 			requested := left.GetLastReqRuleData()
 			if got := len(requested) == 1 && slices.Equal(requested[0].GetRefPccRuleIds(), []string{"5"}); got != tc.wantRequest {
 				t.Errorf("allocation reports requested = %+v, want the request about rule 5: %v", requested, tc.wantRequest)
@@ -212,16 +212,116 @@ func TestRepeatedRequestsEndWithTheChain(t *testing.T) {
 	reported := BuildSmPolicyUpdate(&data, first)
 
 	answered := ReportedRules(reported, reportOn("2"))
-	left := ReportAnswer(both, reported, answered)
+	left := ReportAnswer(&data, both, reported, answered)
 	if requested := left.GetLastReqRuleData(); len(requested) != 1 || !slices.Equal(requested[0].GetRefPccRuleIds(), []string{"5"}) {
 		t.Fatalf("allocation reports requested = %+v, want one of [5]", requested)
 	}
 
 	next := BuildSmPolicyUpdate(&data, left)
 	next.AnswersReport, next.AnsweredRules = true, answered
-	if left := ReportAnswer(both, next, ReportedRules(next, reportOn("5"))); left != nil {
+	if left := ReportAnswer(&data, both, next, ReportedRules(next, reportOn("5"))); left != nil {
 		t.Errorf("left to carry out: %+v, want nothing: the chain reported both", left.GetLastReqRuleData())
 	}
+}
+
+// An answer's entry need carry only what it changes, and modifies the entry the session has: a modification
+// that failed left it as it was (TS 29.512 clause 4.2.4.15). The reported update tried 5QI 8 at 10 Mbps on
+// QoS data the session has at 5QI 9 and 5 Mbps. An answer that tries 10 Mbps alone again tries it on 5QI 9,
+// which is another attempt; one that repeats the whole failed modification is not. Where the modification
+// is in force, an answer that repeats its rate alone changes nothing.
+func TestAnAnswerModifiesWhatTheSessionHas(t *testing.T) {
+	qosData := func(fiveQI int32, rate string) *models.QosData {
+		data := models.NewQosData("2")
+		if fiveQI != 0 {
+			data.SetVar5qi(fiveQI)
+		}
+		data.SetMaxbrDl(rate)
+		return data
+	}
+
+	for _, tc := range []struct {
+		name      string
+		inForce   *models.QosData
+		answer    *models.QosData
+		wantStays bool
+	}{
+		{"the failed modification whole", qosData(9, "5 Mbps"), qosData(8, "10 Mbps"), false},
+		{"the failed rate alone", qosData(9, "5 Mbps"), qosData(0, "10 Mbps"), true},
+		{"the rate in force alone", qosData(8, "10 Mbps"), qosData(0, "10 Mbps"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data SmCtxtPolicyData
+			data.Initialize()
+			data.SmCtxtPccRules.PccRules["2"] = ruleOnQos("2", "2")
+			data.SmCtxtQosData.QosData["2"] = tc.inForce
+			reportedDecision := models.NewSmPolicyDecision()
+			reportedDecision.SetQosDecs(map[string]*models.QosData{"2": qosData(8, "10 Mbps")})
+			reported := BuildSmPolicyUpdate(&data, reportedDecision)
+
+			answer := models.NewSmPolicyDecision()
+			answer.SetQosDecs(map[string]*models.QosData{"2": tc.answer})
+			left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("2")))
+			if stays := left.GetQosDecs()["2"] != nil; stays != tc.wantStays {
+				t.Errorf("the QoS data is left to carry out: %v, want %v", stays, tc.wantStays)
+			}
+			if got := answer.GetQosDecs()["2"]; got.HasVar5qi() != tc.answer.HasVar5qi() {
+				t.Error("the answer was modified")
+			}
+		})
+	}
+}
+
+// A rule and QoS data that the reported update added, and that the session dropped when it failed, are
+// what the PCF modifies when its answer carries only what it changes of them: it provided them, and can
+// refer to them without repeating them (TS 29.512 clause 4.2.6.1). The answer is read so by ReportAnswer,
+// and carried out so with WithOmittedData.
+func TestAnAnswerModifiesWhatAFailedUpdateProvided(t *testing.T) {
+	var data SmCtxtPolicyData
+	data.Initialize()
+	providedRule, providedQos := ruleOnQos("3", "3"), models.NewQosData("3")
+	providedRule.SetPrecedence(100)
+	providedQos.SetVar5qi(8)
+	providedQos.SetMaxbrDl("10 Mbps")
+	reportedDecision := models.NewSmPolicyDecision()
+	reportedDecision.SetPccRules(map[string]*models.PccRule{"3": providedRule})
+	reportedDecision.SetQosDecs(map[string]*models.QosData{"3": providedQos})
+	reported := BuildSmPolicyUpdate(&data, reportedDecision)
+
+	t.Run("the rule and its QoS data", func(t *testing.T) {
+		rule, qosData := models.NewPccRule("3"), models.NewQosData("3")
+		rule.SetPrecedence(50)
+		qosData.SetMaxbrDl("20 Mbps")
+		answer := models.NewSmPolicyDecision()
+		answer.SetPccRules(map[string]*models.PccRule{"3": rule})
+		answer.SetQosDecs(map[string]*models.QosData{"3": qosData})
+
+		left := ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("3")))
+		if left.GetPccRules()["3"] == nil || left.GetQosDecs()["3"] == nil {
+			t.Fatalf("left to carry out: %+v, want the rule and its QoS data", left)
+		}
+		carried := WithOmittedData(&data, left, reported)
+		if got := carried.GetPccRules()["3"]; got.GetPrecedence() != 50 || !slices.Equal(got.GetRefQosData(), []string{"3"}) {
+			t.Errorf("rule = precedence %d on %v, want precedence 50 on [3]", got.GetPrecedence(), got.GetRefQosData())
+		}
+		if got := carried.GetQosDecs()["3"]; got.GetVar5qi() != 8 || got.GetMaxbrDl() != "20 Mbps" {
+			t.Errorf("QoS data = 5QI %d at %q, want 5QI 8 at 20 Mbps", got.GetVar5qi(), got.GetMaxbrDl())
+		}
+		if rule.HasRefQosData() || qosData.HasVar5qi() {
+			t.Error("the answer was modified")
+		}
+	})
+
+	t.Run("the rule alone", func(t *testing.T) {
+		rule := models.NewPccRule("3")
+		rule.SetPrecedence(50)
+		answer := models.NewSmPolicyDecision()
+		answer.SetPccRules(map[string]*models.PccRule{"3": rule})
+
+		carried := WithOmittedData(&data, ReportAnswer(&data, answer, reported, ReportedRules(reported, reportOn("3"))), reported)
+		if got := carried.GetQosDecs()["3"]; got != providedQos {
+			t.Errorf("QoS data = %+v, want the one the reported update provided", got)
+		}
+	})
 }
 
 // reportOn is a report of the successful allocation of the PCC rules.

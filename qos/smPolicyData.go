@@ -177,13 +177,22 @@ func (u *PolicyUpdate) ChangesNothing() bool {
 	return true
 }
 
+// BuildSmPolicyUpdate is the update a decision of the PCF makes to the committed policy. An entry
+// of the decision that modifies one the session has carries only what it changes, and is read as
+// the entry it makes (completeDecision): the update, and its SmPolicyDecision, hold whole entries.
 func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *models.SmPolicyDecision) *PolicyUpdate {
+	normalizeSessionAmbrRates(smPolicyDecision)
+
+	return buildSmPolicyUpdate(smCtxtPolData, completeDecision(smPolicyDecision, smCtxtPolData))
+}
+
+// buildSmPolicyUpdate is BuildSmPolicyUpdate for a decision whose entries are whole already, and
+// replace those of the committed policy as they are.
+func buildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *models.SmPolicyDecision) *PolicyUpdate {
 	update := &PolicyUpdate{}
 
 	// Keep copy of SmPolicyDecision received from PCF
 	update.SmPolicyDecision = smPolicyDecision
-
-	normalizeSessionAmbrRates(smPolicyDecision)
 
 	// Qos Flows update
 	update.QosFlowUpdate = GetQosFlowDescUpdate(smPolicyDecision.GetQosDecs(), smCtxtPolData.SmCtxtQosData.QosData)
@@ -213,9 +222,11 @@ func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *mode
 // place, before anything downstream reads it.
 //
 // The session AMBR reaches three converters as one raw string: the gNB's (sessionAmbrToBps), the
-// user plane's (util.BitRateTokbps) and the UE's (sessionAmbrForNas). They agree on most
-// spellings, but not on a double space or a lowercase unit -- one reads a rate the others read as
-// zero, which is a live mismatch between what the radio enforces and what the user plane does.
+// user plane's (util.BitRateTokbps) and the UE's (sessionAmbrForNas). All three match the unit
+// case-insensitively, but they disagree on spacing: the gNB's and the user plane's read the raw
+// string with util.ParseBitRate, which splits on a single space, while the UE's normalizes first.
+// So a spelling such as "100Mbps", "10  Mbps" or " 10 Mbps" reaches the UE as a rate and the
+// radio and user plane as zero, a live mismatch between what the UE is told and what is enforced.
 // Normalizing separately in each converter would only move the mismatch around; done once here,
 // every reader of this decision sees the same canonical string.
 func normalizeSessionAmbrRates(smPolicyDecision *models.SmPolicyDecision) {

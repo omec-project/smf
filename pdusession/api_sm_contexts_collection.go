@@ -20,7 +20,6 @@ package pdusession
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/omec-project/openapi/v2"
@@ -46,12 +45,11 @@ func HTTPPostSmContexts(c *gin.Context) {
 	request := models.NewPostSmContextsRequest()
 	request.SetJsonData(models.SmContextCreateData{})
 
-	s := strings.Split(c.GetHeader("Content-Type"), ";")
-	switch s[0] {
-	case "application/json":
+	switch requestMediaType(c) {
+	case openapi.MediaTypeJSON:
 		jsonData, _ := request.GetJsonDataOk()
 		err = c.ShouldBindJSON(jsonData)
-	case "multipart/related":
+	case openapi.MediaTypeMultipartRelated:
 		err = c.ShouldBindWith(request, openapi.MultipartRelatedBinding{})
 	default:
 		problemDetail := "[Request Body] unsupported Content-Type: " + c.GetHeader("Content-Type")
