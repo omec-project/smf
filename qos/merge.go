@@ -27,8 +27,14 @@ import (
 // completeDecision is decision with every entry that modifies one the session has completed by it
 // (mergeAttributes): the entry the session will have. Entries the session does not have and
 // deletions are as they are. The decision is not modified, and the entries of committed are not
-// written through.
+// written through. With no decision it is none, and the update changes nothing: TS 29.512 clause
+// 5.6.2.5 makes smPolicyDecision mandatory in an SmPolicyNotification, but the OpenAPI definition
+// does not require it, so a notification without one is decoded.
 func completeDecision(decision *models.SmPolicyDecision, committed *SmCtxtPolicyData) *models.SmPolicyDecision {
+	if decision == nil {
+		return nil
+	}
+
 	completed := *decision
 	if decision.HasPccRules() {
 		completed.SetPccRules(completeEntries(decision.GetPccRules(), committed.SmCtxtPccRules.PccRules,

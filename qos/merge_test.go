@@ -278,3 +278,13 @@ func TestCompletingADecisionModifiesNeitherSide(t *testing.T) {
 		t.Error("completing the decision modified the decision it was given")
 	}
 }
+
+// A notification can be decoded without a decision: TS 29.512 clause 5.6.2.5 makes it mandatory, but
+// the OpenAPI definition does not. The update it makes is empty, as the builder made it before
+// decisions were completed, and does not panic with the session lock held.
+func TestNoDecisionChangesNothing(t *testing.T) {
+	update := BuildSmPolicyUpdate(committedForMerge(t), nil)
+	if update.SmPolicyDecision != nil || !update.ChangesNothing() {
+		t.Errorf("update = %+v, want one that changes nothing", update)
+	}
+}
