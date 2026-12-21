@@ -1098,17 +1098,19 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 	// A well-formed usage report is accepted. Refused, it had the omec UPF keep its usage for the
 	// next report, and the DROBU that went with the refusal dropped the downlink the UPF buffers for
 	// an idle UE, although the report was not about it. Buffered downlink is still dropped when the
-	// report is also about downlink data that was not acted on.
+	// report is also about downlink data that was not acted on, and for a session being released,
+	// which is not given radio resources again: the usage is taken, and what is buffered goes.
 	if !malformedReport && req.ReportType.HasUSAR() {
 		smContext.SubPfcpLog.Infof("accepting %d usage report(s)", len(req.UsageReport))
 		cause = ie.CauseRequestAccepted
-		if !req.ReportType.HasDLDR() {
+		if !req.ReportType.HasDLDR() && !releasing {
 			pfcpSRflag.Drobu = false
 		}
 	}
 
 	// TS 23.502 4.2.3.3 2b. Data Notification Ack, SMF->UPF. Sent on every path: the
-	// cause says whether the report was acted on, and a peer can interpret a cause.
+	// cause says whether the report was taken -- for a usage report, its usage -- and DROBU
+	// whether the downlink buffered for the session is dropped.
 	smContext.SubPfcpLog.Infof("sending Session Report to UPF with Cause %v", cause)
 
 	if err := pfcp_message.SendPfcpSessionReportResponse(msg.RemoteAddr, cause, pfcpSRflag, seqFromUPF, responseSEID); err != nil {

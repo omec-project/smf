@@ -285,3 +285,21 @@ func TestADownlinkReportBesideAMalformedUsageReportIsRefused(t *testing.T) {
 		t.Errorf("the AMF was asked to page the UE %d time(s), want none", got)
 	}
 }
+
+// A session being released is not given radio resources again (TS 24.501 subclause 6.3.3.5 item d),
+// so a usage report for it is accepted, for its usage, and the downlink the UPF buffers for it is
+// still dropped.
+func TestAUsageReportDuringAReleaseStillDropsTheBufferedDownlink(t *testing.T) {
+	initMissingIEConfig(t)
+	upf := smfSocket(t)
+	smContext, seid := reportingSession(t, "imsi-208930000099208")
+	smContext.SMLock.Lock()
+	smContext.NwReleasePending = true
+	smContext.SMLock.Unlock()
+
+	HandlePfcpSessionReportRequest(usageReportRequest(t, upf, seid, 8171, usageReportIE(2, 0x02, 0)))
+
+	if rsp := reportResponse(t, upf); !accepted(t, rsp) || !dropsBuffered(rsp) {
+		t.Errorf("the report was answered accepted=%v, DROBU=%v; want accepted, with DROBU", accepted(t, rsp), dropsBuffered(rsp))
+	}
+}
