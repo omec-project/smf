@@ -41,6 +41,8 @@ func TestARevertsAnswerIsDeliveredWhateverTheState(t *testing.T) {
 	handler.HandlePfcpSessionModificationResponse(&udp.Message{
 		RemoteAddr:  &net.UDPAddr{IP: net.ParseIP(ip), Port: 8805},
 		PfcpMessage: message.NewSessionModificationResponse(0, 0, localSEID, 1, 0, ie.NewCause(ie.CauseRequestAccepted)),
+		// A revert is awaited: it waits on the session's channel for this answer.
+		EventData: udp.PfcpEventData{LSEID: localSEID, Awaited: true},
 	})
 
 	select {

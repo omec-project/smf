@@ -542,6 +542,9 @@ func sendPfcpSessionModificationRequest(
 	// IP: for an FQDN UPF the periodic DNS refresh can move the address between resolutions, and
 	// PFCPContext keyed by the new address returns nil -- dereferencing it for LocalSEID would panic.
 	localSEID := pfcpContext.LocalSEID
+	// What the answer is handed with, on either datapath: whether it is the one the caller waits on
+	// goes with it.
+	eventData := udp.PfcpEventData{LSEID: localSEID, Awaited: awaited}
 
 	if factory.SmfConfig.Configuration.EnableUpfAdapter {
 		if rsp, err := SendPfcpMsgToAdapter(upNodeID, pfcpMsg, upaddr, nil, UPFAdapterURL); err != nil {
@@ -558,7 +561,7 @@ func sendPfcpSessionModificationRequest(
 			}()
 			logger.PfcpLog.Debugf("send pfcp session modify response [%v]", rsp)
 
-			if err := handleAdapterModificationResponse(rsp, localSEID); err != nil {
+			if err := handleAdapterModificationResponse(rsp, eventData); err != nil {
 				// The adapter accepted the POST but rejected the status/body/message or could not
 				// dispatch the response, so this N4 exchange failed with no response coming. Counted
 				// here, as the heartbeat/association adapter paths count their reply failures.
@@ -568,7 +571,7 @@ func sendPfcpSessionModificationRequest(
 		}
 	} else {
 		InsertPfcpTxn(pfcpMsg.Sequence(), &upNodeID)
-		eventData := udp.PfcpEventData{LSEID: localSEID, ErrHandler: sessionSendErrorHandler(localSEID, awaited)}
+		eventData.ErrHandler = sessionSendErrorHandler(localSEID, awaited)
 		if err := udp.SendPfcp(pfcpMsg, upaddr, eventData); err != nil {
 			// Reported here, not just logged: a synchronous send failure never reaches
 			// startTxLifeCycle, so nothing else counts it as a failure or refreshes the DNS cache.
@@ -596,7 +599,7 @@ func sendPfcpSessionModificationRequest(
 // plane's response arrives in the body, so a status other than OK is not a slow answer -- it is
 // the only answer there will be. Returning nil there left the caller waiting on
 // SBIPFCPCommunicationChan for a response nothing would deliver.
-func handleAdapterModificationResponse(rsp *http.Response, localSEID uint64) error {
+func handleAdapterModificationResponse(rsp *http.Response, eventData udp.PfcpEventData) error {
 	if rsp.StatusCode != http.StatusOK {
 		return fmt.Errorf("upf adapter did not accept the session modification: %s", rsp.Status)
 	}
@@ -620,7 +623,7 @@ func handleAdapterModificationResponse(rsp *http.Response, localSEID uint64) err
 		return err
 	}
 
-	eventData := udp.PfcpEventData{LSEID: localSEID, ErrHandler: HandlePfcpSendError}
+	eventData.ErrHandler = HandlePfcpSendError
 	if err = adapter.HandleAdapterPfcpRsp(pfcpRspMsg, &eventData); err != nil {
 		// Returned, not just logged. Dispatching the response is what eventually puts the verdict
 		// on the session's PFCP channel, so a dispatch that failed leaves nothing to signal it --

@@ -558,7 +558,7 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	pfcpContext.RemoteSEID = 0
 	pfcpContext.ClearedByRestoration = true
 	markRulesUncreated(smContext, nodeIP)
-	pfcpContext.Reissued++
+	countRulesSentAgain(smContext)
 	nameTheUeAddressInUse(smContext, nodeIP)
 	pinUplinkTunnelsToTheirExistingTeids(smContext, nodeIP)
 
@@ -573,6 +573,35 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	// disabled.
 	SendPFCPRules(smContext)
 	return true
+}
+
+// countRulesSentAgain counts a restoration on every node SendPFCPRules is about to build a request
+// for from the session's rules: every node of an activated data path. The restored node is sent an
+// establishment carrying all its rules; every other node a modification carrying the rules not yet
+// sent to it, which include those a policy update has built while its own request is not yet built.
+// A modification or revert out meanwhile reads the counts (reissuedSince), and leaves on those nodes
+// the rules as they stand. The count moves whether or not the modification carried the request's
+// rules: built after the request, it carries none of them, and a refusal then leaves them in that
+// node's tunnels although its user plane does not hold them. That is the lesser error: taking them
+// back when it does would free identifiers it holds. Each node's context is found by the NodeID it was created with
+// (PFCPContextKeyForNode), so no name is resolved under the lock. The caller holds SMLock.
+func countRulesSentAgain(smContext *context.SMContext) {
+	counted := map[*context.PFCPSessionContext]bool{}
+	for _, dataPath := range smContext.Tunnel.DataPathPool {
+		if dataPath == nil || !dataPath.Activated {
+			continue
+		}
+		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			if node.UPF == nil {
+				continue
+			}
+			key, found := smContext.PFCPContextKeyForNode(node.UPF.NodeID)
+			if pfcpContext := smContext.PFCPContext[key]; found && pfcpContext != nil && !counted[pfcpContext] {
+				counted[pfcpContext] = true
+				pfcpContext.Reissued++
+			}
+		}
+	}
 }
 
 // tryLockFor acquires the lock if it can be had within d, and reports whether it did.

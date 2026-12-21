@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/omec-project/smf/context"
+	"github.com/omec-project/smf/pfcp/udp"
 )
 
 const (
@@ -56,19 +57,43 @@ func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 	}
 }
 
-// A modification out while the session is re-established on a node must not take back the rules it
-// built there, which the establishment sent too; the node's count is how it learns of one.
-func TestReissueCountsTheRulesSentAgain(t *testing.T) {
-	smContext := sessionOn(t, "imsi-208930000000108", 8, restarted, untouched)
+// A restoration sends the restored node an establishment and every other node of an activated data
+// path a modification carrying all its rules, so a modification out meanwhile must leave those rules
+// on every such node; each node's count is how it learns of one. A node on no activated path is sent
+// nothing, and its count stays.
+func TestReissueCountsEveryNodeItSendsRulesTo(t *testing.T) {
+	const idle = "10.30.0.3"
+	smContext := sessionOn(t, "imsi-208930000000108", 8, restarted, untouched, idle)
+	// Registered after sessionOn's, so it runs first: the requests the reissue sends end, and their
+	// handlers run, before the session they look up is removed.
+	t.Cleanup(udp.WaitForAllTransactions)
+	nodeOn := func(ip string) *context.DataPathNode {
+		return &context.DataPathNode{
+			UPF:            &context.UPF{NodeID: *context.NewNodeID(ip)},
+			UpLinkTunnel:   &context.GTPTunnel{},
+			DownLinkTunnel: &context.GTPTunnel{},
+		}
+	}
+	anchor, branch := nodeOn(untouched), nodeOn(restarted)
+	anchor.AddNext(branch)
+	branch.AddPrev(anchor)
+	smContext.SMLock.Lock()
+	for ip, pfcpContext := range smContext.PFCPContext {
+		pfcpContext.NodeID = *context.NewNodeID(ip)
+	}
+	smContext.Tunnel.DataPathPool = context.DataPathPool{
+		1: &context.DataPath{Activated: true, IsDefaultPath: true, FirstDPNode: anchor},
+		2: &context.DataPath{FirstDPNode: nodeOn(idle)},
+	}
+	smContext.SMLock.Unlock()
 
 	if !reissue(smContext, restarted) {
 		t.Fatalf("expected the session to be re-issued")
 	}
-	if got := smContext.PFCPContext[restarted].Reissued; got != 1 {
-		t.Errorf("the restarted node's count is %d after a reissue, want 1", got)
-	}
-	if got := smContext.PFCPContext[untouched].Reissued; got != 0 {
-		t.Errorf("the other node's count is %d, want 0: nothing was sent to it again", got)
+	for ip, want := range map[string]uint64{restarted: 1, untouched: 1, idle: 0} {
+		if got := smContext.PFCPContext[ip].Reissued; got != want {
+			t.Errorf("node %s's count is %d after the reissue, want %d", ip, got, want)
+		}
 	}
 }
 
