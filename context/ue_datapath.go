@@ -18,31 +18,34 @@ type UEPreConfigPaths struct {
 	PathIDGenerator *idgenerator.IDGenerator
 }
 
-func NewUEDataPathNode(name string) (node *DataPathNode, err error) {
-	if smfContext.UserPlaneInformation == nil {
-		return nil, fmt.Errorf("smfContext.UserPlaneInformation is nil")
+// NewUEDataPathNode makes a data path node for the UPF that upi knows by name. Only a UPF is
+// accepted: a gNB is a user plane node too, but it has no UPF record for the node to carry.
+// UPNodes is read rather than UPFs because it is the map a configuration update prunes of the
+// UPFs it no longer has.
+func NewUEDataPathNode(upi *UserPlaneInformation, name string) (node *DataPathNode, err error) {
+	if upi == nil {
+		return nil, fmt.Errorf("no user plane information")
 	}
-	upNodes := smfContext.UserPlaneInformation.UPNodes
-
-	if _, exist := upNodes[name]; !exist {
-		err = fmt.Errorf("upNode %s isn't exist in smfcfg.yaml, but in UERouting.yaml", name)
-		return nil, err
+	upNode, exist := upi.UPNodes[name]
+	if !exist || upNode == nil || upNode.Type != UPNODE_UPF || upNode.UPF == nil {
+		return nil, fmt.Errorf("UPF %s is in the UE routing configuration but not in the user plane configuration", name)
 	}
 
 	node = &DataPathNode{
-		UPF:            upNodes[name].UPF,
+		UPF:            upNode.UPF,
 		UpLinkTunnel:   &GTPTunnel{},
 		DownLinkTunnel: &GTPTunnel{},
 	}
 	return
 }
 
-func NewUEPreConfigPaths(supi string, paths []factory.Path) (*UEPreConfigPaths, error) {
+// NewUEPreConfigPaths builds the pre-configured paths of supi against the user plane upi.
+func NewUEPreConfigPaths(upi *UserPlaneInformation, supi string, paths []factory.Path) (*UEPreConfigPaths, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("no paths provided for SUPI: %s", supi)
 	}
 
-	logger.PduSessLog.Infof("Initializing UEPreConfigPaths for SUPI: %s", supi)
+	logger.PduSessLog.Debugf("initializing UEPreConfigPaths for SUPI: %s", supi)
 
 	// create a new path ID generator
 	pathIDGenerator := idgenerator.NewGenerator(1, math.MaxInt32)
@@ -64,7 +67,7 @@ func NewUEPreConfigPaths(supi string, paths []factory.Path) (*UEPreConfigPaths, 
 		dataPath.Destination.DestinationPort = pathCfg.DestinationPort
 		var parentNode *DataPathNode
 		for upfIdx, nodeName := range pathCfg.UPF {
-			newUeNode, err := NewUEDataPathNode(nodeName)
+			newUeNode, err := NewUEDataPathNode(upi, nodeName)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create DataPathNode %s for SUPI %s: %w", nodeName, supi, err)
 			}

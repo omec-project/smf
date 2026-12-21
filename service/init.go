@@ -168,7 +168,8 @@ func (smf *SMF) Start() {
 		return
 	}
 
-	// Init UE Specific Config
+	// Init UE Specific Config. The UPFs paths name come from the polled configuration, which
+	// has not arrived yet: the paths are built, and rebuilt, by each UpdateSmfContext.
 	smfContext.InitSMFUERouting(&factory.UERoutingConfig)
 
 	// Lawful Interception IRI-POI: start only when the opt-in Li config is
