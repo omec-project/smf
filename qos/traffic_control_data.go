@@ -85,7 +85,8 @@ func GetTCDataChanges(pcfTc, ctxtTc *models.TrafficControlData) bool {
 	// decision read as modified.
 	if pcfTc.GetTcId() != ctxtTc.GetTcId() ||
 		!sameValue(pcfTc.FlowStatus, ctxtTc.FlowStatus) ||
-		!sameValue(pcfTc.MuteNotif, ctxtTc.MuteNotif) ||
+		// muteNotif defaults to false (TS 29.512 clause 5.6.2.10).
+		pcfTc.GetMuteNotif() != ctxtTc.GetMuteNotif() ||
 		!sameNullable(pcfTc.TrafficSteeringPolIdDl, ctxtTc.TrafficSteeringPolIdDl) ||
 		!sameNullable(pcfTc.TrafficSteeringPolIdUl, ctxtTc.TrafficSteeringPolIdUl) {
 		return true

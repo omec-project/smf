@@ -31,7 +31,7 @@ func HTTPNfSubscriptionStatusNotify(c *gin.Context) {
 		return
 	}
 
-	err = openapi.Decode(&nfSubscriptionStatusNotification, requestBody, "application/json")
+	err = openapi.Decode(&nfSubscriptionStatusNotification, requestBody, openapi.MediaTypeJSON)
 	if err != nil {
 		problemDetail := "[Request Body] " + err.Error()
 		rsp := utils.ProblemDetailsMalformedRequestSyntax(problemDetail)
@@ -44,13 +44,13 @@ func HTTPNfSubscriptionStatusNotify(c *gin.Context) {
 
 	rsp := producer.HandleNfSubscriptionStatusNotify(req)
 
-	responseBody, err := openapi.SetBody(rsp.Body, "application/json")
+	responseBody, err := openapi.SetBody(rsp.Body, openapi.MediaTypeJSON)
 	if err != nil {
 		logger.PduSessLog.Errorf("error fetching response for HTTPNfSubscriptionStatusNotify: %+v", err)
 		problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
 		c.JSON(http.StatusInternalServerError, problemDetails)
 	} else {
-		c.Data(rsp.Status, "application/json", responseBody.Bytes())
+		c.Data(rsp.Status, openapi.MediaTypeJSON, responseBody.Bytes())
 		if nfSubscriptionStatusNotification.GetEvent() != models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED {
 			return
 		}

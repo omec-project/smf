@@ -28,18 +28,27 @@ import (
 // allocation is asked about anew is reported as it is (see ChangesNothing). The others have been reported,
 // and repeating the report would be answered with the request again.
 //
+// An entry of the answer need carry only what it changes, and is read as what it makes of the entry it
+// modifies (answerBase), the one the session has: committed, the policy in force as the answer is received.
+// It repeats what has just failed when that is the decided entry.
+//
 // The answer is not modified.
-func ReportAnswer(answer *models.SmPolicyDecision, reported *PolicyUpdate, answered map[string]bool) *models.SmPolicyDecision {
+func ReportAnswer(committed *SmCtxtPolicyData, answer *models.SmPolicyDecision, reported *PolicyUpdate,
+	answered map[string]bool,
+) *models.SmPolicyDecision {
 	if answer == nil || reported == nil {
 		return nil
 	}
 
+	decided := reported.decided
+	completedRules := completeAnswerEntries(answer.GetPccRules(), committed.SmCtxtPccRules.PccRules, decided.pccRules,
+		(*models.PccRule).GetPccRuleId)
 	left := *answer
 	rules, qosDecs, tcDecs := maps.Clone(answer.GetPccRules()), maps.Clone(answer.GetQosDecs()), maps.Clone(answer.GetTraffContDecs())
 	// Called once the maps hold only what is left to carry out.
 	requested := func() []models.RequestedRuleData {
 		return requestedOf(answer.GetLastReqRuleData(), func(ruleID string) bool {
-			return rules[ruleID] != nil || !answered[ruleID] || changedThroughData(answer, reported, ruleID, qosDecs, tcDecs)
+			return rules[ruleID] != nil || !answered[ruleID] || changedThroughData(completedRules, reported, ruleID, qosDecs, tcDecs)
 		})
 	}
 
@@ -57,25 +66,30 @@ func ReportAnswer(answer *models.SmPolicyDecision, reported *PolicyUpdate, answe
 		return &left
 	}
 
-	decided := reported.decided
+	completedQos := completeAnswerEntries(answer.GetQosDecs(), committed.SmCtxtQosData.QosData, decided.qosData,
+		(*models.QosData).GetQosId)
+	completedTc := completeAnswerEntries(answer.GetTraffContDecs(), committed.SmCtxtTCData.TrafficControlData,
+		decided.tcData, (*models.TrafficControlData).GetTcId)
 	repeatedQos := func(name string) bool {
-		data, ok := qosDecs[name]
+		data, ok := completedQos[name]
 		return !ok || (data != nil && !GetQosDataChanges(data, decided.qosData[name]))
 	}
 	repeatedTc := func(name string) bool {
-		data, ok := tcDecs[name]
+		data, ok := completedTc[name]
 		return !ok || (data != nil && !GetTCDataChanges(data, decided.tcData[name]))
 	}
 	everyRef := func(refs []string, repeated func(string) bool) bool {
 		return !slices.ContainsFunc(refs, func(name string) bool { return !repeated(name) })
 	}
-	maps.DeleteFunc(rules, func(name string, rule *models.PccRule) bool {
+	maps.DeleteFunc(rules, func(name string, _ *models.PccRule) bool {
+		rule := completedRules[name]
 		return rule != nil && !GetPccRuleChanges(rule, decided.pccRules[name]) &&
 			everyRef(rule.GetRefQosData(), repeatedQos) && everyRef(rule.GetRefTcData(), repeatedTc)
 	})
 
 	usedQos, usedTc := make(map[string]bool), make(map[string]bool)
-	for _, rule := range rules {
+	for name := range rules {
+		rule := completedRules[name]
 		for _, name := range rule.GetRefQosData() {
 			usedQos[name] = true
 		}
@@ -83,7 +97,6 @@ func ReportAnswer(answer *models.SmPolicyDecision, reported *PolicyUpdate, answe
 			usedTc[name] = true
 		}
 	}
-	// Decided before anything is deleted: repeatedQos and repeatedTc read the maps.
 	dropQos, dropTc := make(map[string]bool), make(map[string]bool)
 	for name := range qosDecs {
 		dropQos[name] = !usedQos[name] && repeatedQos(name)
@@ -94,8 +107,11 @@ func ReportAnswer(answer *models.SmPolicyDecision, reported *PolicyUpdate, answe
 	maps.DeleteFunc(qosDecs, func(name string, _ *models.QosData) bool { return dropQos[name] })
 	maps.DeleteFunc(tcDecs, func(name string, _ *models.TrafficControlData) bool { return dropTc[name] })
 
+	completedSessRules := completeAnswerEntries(answer.GetSessRules(), committed.SmCtxtSessionRules.SessionRules,
+		decided.sessRules, (*models.SessionRule).GetSessRuleId)
 	sessRules := maps.Clone(answer.GetSessRules())
-	maps.DeleteFunc(sessRules, func(name string, rule *models.SessionRule) bool {
+	maps.DeleteFunc(sessRules, func(name string, _ *models.SessionRule) bool {
+		rule := completedSessRules[name]
 		return rule != nil && !sessionRuleChanged(rule, decided.sessRules[name])
 	})
 	lastReq := requested()
@@ -110,13 +126,13 @@ func ReportAnswer(answer *models.SmPolicyDecision, reported *PolicyUpdate, answe
 	return &left
 }
 
-// changedThroughData reports whether the PCC rule, as answer has it or else as reported left it, refers to
-// QoS data or traffic control data that qosDecs or tcDecs, what is left of answer to carry out, change. A
-// rule answer removes is not changed.
-func changedThroughData(answer *models.SmPolicyDecision, reported *PolicyUpdate, ruleID string,
+// changedThroughData reports whether the PCC rule, as the answer's rules (completed: completeAnswerEntries)
+// have it or else as reported left it, refers to QoS data or traffic control data that qosDecs or tcDecs,
+// what is left of the answer to carry out, change. A rule the answer removes is not changed.
+func changedThroughData(rules map[string]*models.PccRule, reported *PolicyUpdate, ruleID string,
 	qosDecs map[string]*models.QosData, tcDecs map[string]*models.TrafficControlData,
 ) bool {
-	rule, named := answer.GetPccRules()[ruleID]
+	rule, named := rules[ruleID]
 	if named && rule == nil {
 		return false
 	}
@@ -192,17 +208,58 @@ func WithoutAbsentRemovals(committed *SmCtxtPolicyData, decision *models.SmPolic
 // the traffic control data its rules refer to, that it leaves out, and that the session does not have.
 // The PCF provided them with the reported update and can refer to them again without repeating them (TS
 // 29.512 clause 4.2.6.1), but the session dropped them when the update failed. What the session does have
-// is left to it: it can be newer. The decision is not modified.
+// is left to it: it can be newer.
+//
+// For the same reason each entry of the decision that modifies one the session does not have is completed
+// by the one the reported update provided (answerBase), as ReportAnswer read it; the others are completed
+// by the session's own when the update is built (BuildSmPolicyUpdate). The decision is not modified.
 func WithOmittedData(committed *SmCtxtPolicyData, decision *models.SmPolicyDecision, reported *PolicyUpdate) *models.SmPolicyDecision {
 	left := *decision
-	qosDecs, tcDecs := cloneOrNew(decision.GetQosDecs()), cloneOrNew(decision.GetTraffContDecs())
-	for _, rule := range decision.GetPccRules() {
-		addOmitted(qosDecs, rule.GetRefQosData(), committed.SmCtxtQosData.QosData, reported.decided.qosData)
-		addOmitted(tcDecs, rule.GetRefTcData(), committed.SmCtxtTCData.TrafficControlData, reported.decided.tcData)
+	provided := reported.decided
+	rules := completeAnswerEntries(decision.GetPccRules(), committed.SmCtxtPccRules.PccRules, provided.pccRules,
+		(*models.PccRule).GetPccRuleId)
+	qosDecs := cloneOrNew(completeAnswerEntries(decision.GetQosDecs(), committed.SmCtxtQosData.QosData,
+		provided.qosData, (*models.QosData).GetQosId))
+	tcDecs := cloneOrNew(completeAnswerEntries(decision.GetTraffContDecs(), committed.SmCtxtTCData.TrafficControlData,
+		provided.tcData, (*models.TrafficControlData).GetTcId))
+	for _, rule := range rules {
+		addOmitted(qosDecs, rule.GetRefQosData(), committed.SmCtxtQosData.QosData, provided.qosData)
+		addOmitted(tcDecs, rule.GetRefTcData(), committed.SmCtxtTCData.TrafficControlData, provided.tcData)
 	}
-	setEntries(&left, decision.GetPccRules(), qosDecs, tcDecs)
+	setEntries(&left, rules, qosDecs, tcDecs)
+	if decision.HasSessRules() {
+		left.SetSessRules(completeAnswerEntries(decision.GetSessRules(), committed.SmCtxtSessionRules.SessionRules,
+			provided.sessRules, (*models.SessionRule).GetSessRuleId))
+	}
 
 	return &left
+}
+
+// answerBase is the entry that the entry called name of an answer to a report modifies. It is the
+// session's: a modification that failed leaves the entry as it was, and "If the modification of a
+// currently active PCC rule fails, the SMF shall retain the existing PCC rule as active without any
+// modification" (TS 29.512 clause 4.2.4.15). For an entry the session does not have, it is the one
+// provided, by the reported update, which the session dropped when the update failed.
+func answerBase[T any](committed, provided map[string]*T, name string) *T {
+	if entry := committed[name]; entry != nil {
+		return entry
+	}
+
+	return provided[name]
+}
+
+// completeAnswerEntries is entries, those of an answer to a report, each completed by its answerBase
+// (completeEntry), or nil when entries is.
+func completeAnswerEntries[T any](entries, committed, provided map[string]*T, id func(*T) string) map[string]*T {
+	if entries == nil {
+		return nil
+	}
+	completed := make(map[string]*T, len(entries))
+	for name, entry := range entries {
+		completed[name] = completeEntry(entry, answerBase(committed, provided, name), id)
+	}
+
+	return completed
 }
 
 // addOmitted adds to decided the entries called names that neither it nor committed has, from provided.

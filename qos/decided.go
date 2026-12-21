@@ -6,8 +6,10 @@ package qos
 import "github.com/omec-project/openapi/v2/models"
 
 // A decision is a change to the policy in force, not all of it (TS 29.512 subclause 4.2.6.1): an
-// entry it carries replaces the committed one, an empty entry deletes it, and an entry it leaves out
-// stays as committed. The functions below read one entry as the session will have it once the
+// entry it carries modifies the committed one with the attributes it supplies, an empty entry
+// deletes it, and an entry it leaves out stays as committed. The decision of an update holds its
+// entries completed (completeDecision), so the entry it carries is the whole entry the session
+// will have. The functions below read one entry as the session will have it once the
 // decision is applied, which is what programming the user plane for a rule needs: a rule the
 // decision does not repeat still refers to QoS data the decision changes, and a rule it does repeat
 // can refer to traffic control data it leaves out. Nil means there is no such entry.
