@@ -369,6 +369,16 @@ func abortReleaseIfCurrent(smContext *smfContext.SMContext, timer *smfContext.Ti
 		smContext.SubPduSessLog.Infof("T3592 ran out for a release that is no longer this session's to end (replaced %v, completed elsewhere %v); dropping it",
 			superseded, elsewhere)
 		smContext.LocalPurged.Store(true)
+		// Lawful Interception IRI-POI: a replaced session ends here as ReleaseRestoredSession ends
+		// one, and owes the same record and withdrawal; one its replacement has reported reports
+		// nothing more. A release completed elsewhere was reported by the instance that completed
+		// it, but the triggers this instance registered for the session, a restored one's included,
+		// are withdrawn here: left registered, they keep this instance's keepalives to the POI going.
+		if superseded {
+			reportAndUntask(smContext)
+		} else {
+			liUntriggerCC(smContext)
+		}
 		smfContext.RemoveSMContextLocked(smContext)
 		// The replaced session's user plane is deleted, as ReleaseRestoredSession deletes it; the one
 		// completed elsewhere has had it deleted there.

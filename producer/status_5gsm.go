@@ -133,6 +133,14 @@ func releaseLocallyLocked(smContext *context.SMContext, response *models.UpdateS
 // there was a user plane to release, so that a caller with a response to fill can ask the radio to
 // release its resources too. The caller holds SMLock and removes the context afterwards.
 func releaseSessionLocallyLocked(smContext *context.SMContext) (hadUserPlane bool) {
+	// Lawful Interception IRI-POI: the session ends here, and owes the release record and the
+	// withdrawal of its triggers, ahead of the user plane as on every other release path. A release
+	// that reported both when it began reports nothing more; the ones that reach here with neither
+	// done are a 5GSM STATUS saying the UE has no such session, T3592's last expiry, and the Release
+	// Complete of a Command that answered a modification the SMF could not carry out. Silent no-op
+	// unless LI is configured.
+	reportAndUntask(smContext)
+
 	smContext.StopT3591()
 	smContext.StopT3592()
 

@@ -15,6 +15,7 @@ import (
 	"github.com/omec-project/smf/consumer"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
+	"github.com/omec-project/smf/lawfulintercept"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/pfcp/ies"
@@ -49,6 +50,18 @@ func FindFTEID(createdPDRIEs []*ie.IE) (*ie.FTEIDFields, error) {
 	}
 	return nil, fmt.Errorf("FTEID not found in CreatedPDR")
 }
+
+// POIRestarted is the Lawful Interception notification this package raises when a UPF reports
+// no established association: what that point of interception holds is no longer knowable, so
+// the tasking this element believes it holds there is discarded.
+//
+// A detected restart does not raise it. Those paths call smf_context.OnRestart, which the LI
+// wiring wraps so the same discard is settled before any session is restored; see
+// lawfulintercept.GateRestoration.
+//
+// Reached through a package variable so a test can substitute it; in production it is
+// lawfulintercept.POIRestarted itself.
+var POIRestarted = lawfulintercept.POIRestarted
 
 func HandlePfcpHeartbeatRequest(msg *udp.Message) {
 	_, ok := msg.PfcpMessage.(*message.HeartbeatRequest)
@@ -150,8 +163,30 @@ func SetUpfInactive(nodeID smf_context.NodeID, msgTypeName string) {
 
 	upf.UpfLock.Lock()
 	defer upf.UpfLock.Unlock()
+	// Every establishment in flight when the association went is answered this way, and only
+	// the first answer is the loss. A UPF not associated already was declared so by a path that
+	// has already told Lawful Interception, or will before any session is restored there: the
+	// heartbeat loss, this function, or a detected restart (smf_context.OnRestart).
+	lost := upf.UPFStatus == smf_context.AssociatedSetUpSuccess
 	upf.UPFStatus = smf_context.NotAssociated
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
+
+	// Lawful Interception: this UPF has stopped answering, so what it holds is no longer
+	// knowable and the claims this element keeps for it are worse than useless — they make the
+	// planning path skip every triple as already claimed, and they keep this element telling a
+	// POI it may not be reaching that its triggering function is present, which is what
+	// disables that POI's own fail-safe.
+	//
+	// The adapter's twin of this function raises it too. Without it here, on the native path a
+	// UPF reporting no established association would be discovered only by the next probe
+	// cycle. Only one of the two runs in a deployment, so a remedy present in one of them alone
+	// would depend on enableUPFAdapter.
+	//
+	// Once per loss, as the heartbeat path tells it: each telling discards what the keepalive
+	// round has re-installed at the POI since, and starts its reconciliation over.
+	if lost {
+		POIRestarted(upf.NodeID)
+	}
 }
 
 func HandlePfcpPfdManagementRequest(msg *udp.Message) {
@@ -671,6 +706,22 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 			SetUpfInactive(*rspNodeID, msg.PfcpMessage.MessageTypeName())
 		}
 	} else {
+		// Lawful Interception IRI-POI: the session now exists on the UPF, so its
+		// F-SEID (the X2 correlation identifier) and F-TEID are known — both were
+		// set above from this response. Emitting here rather than when the SBI
+		// create returns is what makes the record joinable to the session's
+		// content. At most once per session; silent no-op unless LI
+		// is configured. SMLock is held for the whole handler.
+		//
+		// Only on the anchor's response, unlike the CC trigger below: every UPF of
+		// the session answers through this handler, and the record's correlation
+		// identifier is the *default path's* F-SEID, so emitting it on some other
+		// UPF's response would produce the one record describing the session with
+		// nothing to join it to. Before the verdict is signalled, so the record
+		// precedes anything the SBI side does once the session is up.
+		if ANUPF.UPF.NodeID.ResolveNodeIdToIp().Equal(nodeID.ResolveNodeIdToIp()) {
+			lawfulintercept.ReportEstablishment(smContext)
+		}
 		smContext.SubPfcpLog.Infoln("PFCP Session Establishment accepted")
 	}
 
@@ -690,6 +741,22 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 				smContext.SubPfcpLog.Warnf("an establishment verdict is already waiting; not queueing %v", verdict)
 			}
 		}
+	}
+
+	// Lawful Interception CC-TF: task the CC-POI of the UPF that has just created
+	// this session. The trigger's packet detection criterion is the F-SEID that
+	// response assigns, so this is the earliest point it can be sent. The CC-POI
+	// duplicates the session's traffic on that trigger (TS 33.128 clause 6.2.3.3);
+	// nothing about interception rides on N4 (TS 29.244 clause 5.7.3).
+	//
+	// It is not gated on the anchor, as the record above is, because a session can
+	// be served by more than one UPF, and each must be triggered to intercept what it
+	// forwards: an additional PSA (a ULCL branch, or a second node of a preconfigured
+	// path whose response lands after the anchor's). Triggering is idempotent per
+	// (warrant, session, UPF), so the repeated calls cost a lookup. The X1 exchange
+	// runs off this goroutine.
+	if accepted {
+		lawfulintercept.TriggerCC(smContext)
 	}
 
 	if smf_context.SMF_Self().ULCLSupport && smContext.BPManager != nil {

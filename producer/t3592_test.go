@@ -996,7 +996,7 @@ func TestTheSweepLeavesAPendingReleaseToItself(t *testing.T) {
 	smContext := releasingSession(t)
 	smContext.NwReleasePending = true
 
-	if _, err := markReleasedAndBuild(smContext); !errors.Is(err, errSessionGone) || !errors.Is(err, errSessionReleasing) {
+	if _, err := markReleasedAndBuild(smContext, nil); !errors.Is(err, errSessionGone) || !errors.Is(err, errSessionReleasing) {
 		t.Errorf("markReleasedAndBuild = %v, want the session left to its own release", err)
 	}
 	if smf_context.GetSMContext(smContext.Ref) == nil {
@@ -1207,7 +1207,7 @@ func TestTheSweepReleasesAPendingReleaseT3592DoesNotSupervise(t *testing.T) {
 	smContext := releasingSession(t)
 	smContext.NwReleasePending = true
 
-	if _, err := markReleasedAndBuild(smContext); errors.Is(err, errSessionReleasing) {
+	if _, err := markReleasedAndBuild(smContext, nil); errors.Is(err, errSessionReleasing) {
 		t.Error("the sweep left a release with no timer to end it")
 	}
 }
