@@ -18,8 +18,18 @@ type PFCPState struct {
 	port    uint16
 }
 
-// SendPFCPRules send all datapaths to UPFs
-func SendPFCPRules(smContext *context.SMContext) {
+// The sends SendPFCPRules makes, replaceable so a test can have a request go out, or not, to a given
+// user plane without a PFCP server.
+var (
+	sendEstablishmentRequest  = message.SendPfcpSessionEstablishmentRequest
+	sendUnawaitedModification = message.SendPfcpSessionModificationRequest
+)
+
+// SendPFCPRules send all datapaths to UPFs, and returns the user planes it handed a request to. A
+// user plane missing from them was sent nothing: its request could not be built, or the UDP layer, or
+// on the adapter path the adapter, refused it. A request handed to the UDP layer is written on the
+// transaction's own goroutine, so one whose first datagram then fails to be written is among them.
+func SendPFCPRules(smContext *context.SMContext) (sentTo []context.NodeID) {
 	pfcpPool := make(map[string]*PFCPState)
 
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
@@ -96,17 +106,21 @@ func SendPFCPRules(smContext *context.SMContext) {
 			// ip is the exact key this UPF was registered under in PendingUPF above, handed to the send
 			// so a missing-context synchronous failure drains its own batch entry rather than waking
 			// the create FSM while the rest of the batch is still in flight.
-			err := message.SendPfcpSessionEstablishmentRequest(
+			err := sendEstablishmentRequest(
 				pfcp.nodeID, smContext, ip, pfcp.pdrList, pfcp.farList, nil, pfcp.qerList, pfcp.port)
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session establishment request failed: %v for UPF[%v, %v]: ", err, pfcp.nodeID, pfcp.nodeID.ResolveNodeIdToIp())
+				continue
 			}
 		} else {
-			err := message.SendPfcpSessionModificationRequest(
+			err := sendUnawaitedModification(
 				pfcp.nodeID, smContext, pfcp.pdrList, pfcp.farList, nil, pfcp.qerList, nil, nil, nil, pfcp.port)
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session modification request failed: %v for UPF[%v, %v]: ", err, pfcp.nodeID, pfcp.nodeID.ResolveNodeIdToIp())
+				continue
 			}
 		}
+		sentTo = append(sentTo, pfcp.nodeID)
 	}
+	return sentTo
 }

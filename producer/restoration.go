@@ -549,16 +549,21 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	// of any already-buffered stale value, taken under SMLock so local state changes can't race it.
 	// Sessions still being established (RemoteSEID==0 and not ClearedByRestoration) are excluded from
 	// enumeration, so we should not steal a response that a first-time establishment is awaiting.
-	select {
-	case <-smContext.SBIPFCPCommunicationChan:
-		smContext.SubPfcpLog.Debugf("discarded an unconsumed PFCP response from an earlier restoration")
-	default:
+	//
+	// Nor while a modification or a revert is awaited. A verdict is queued only for the request a
+	// session waits on, so what the channel holds then is that request's answer, queued before its
+	// waiter has read it: taken here, the waiter waits for good.
+	if smContext.CurrentState() != context.SmStatePfcpModify && !smContext.RevertOwed.Load() {
+		select {
+		case <-smContext.SBIPFCPCommunicationChan:
+			smContext.SubPfcpLog.Debugf("discarded an unconsumed PFCP response from an earlier restoration")
+		default:
+		}
 	}
 
 	pfcpContext.RemoteSEID = 0
 	pfcpContext.ClearedByRestoration = true
 	markRulesUncreated(smContext, nodeIP)
-	countRulesSentAgain(smContext)
 	nameTheUeAddressInUse(smContext, nodeIP)
 	pinUplinkTunnelsToTheirExistingTeids(smContext, nodeIP)
 
@@ -571,35 +576,33 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	// recorded as a follow-up rather than fixed here: it needs the rules snapshotting so the send
 	// can happen outside the lock, and it cannot be reached in a deployment that has the adapter
 	// disabled.
-	SendPFCPRules(smContext)
+	//
+	// Counted once sent, still under the lock: a modification out meanwhile compares the counts only
+	// once it holds it again.
+	countRulesSentAgain(smContext, SendPFCPRules(smContext))
 	return true
 }
 
-// countRulesSentAgain counts a restoration on every node SendPFCPRules is about to build a request
-// for from the session's rules: every node of an activated data path. The restored node is sent an
-// establishment carrying all its rules; every other node a modification carrying the rules not yet
-// sent to it, which include those a policy update has built while its own request is not yet built.
-// A modification or revert out meanwhile reads the counts (reissuedSince), and leaves on those nodes
-// the rules as they stand. The count moves whether or not the modification carried the request's
-// rules: built after the request, it carries none of them, and a refusal then leaves them in that
-// node's tunnels although its user plane does not hold them. That is the lesser error: taking them
-// back when it does would free identifiers it holds. Each node's context is found by the NodeID it was created with
+// countRulesSentAgain counts a restoration on every node SendPFCPRules handed a request built from
+// the session's rules: the restored node an establishment carrying all its rules, every other node of
+// an activated data path a modification carrying the rules not yet sent to it, which include those a
+// policy update has built while its own request is not yet built. A modification or revert out
+// meanwhile reads the counts (reissuedSince), and leaves on those nodes the rules as they stand.
+//
+// A node whose request could not be built, or was refused by the UDP layer, was sent nothing, and is
+// not counted. One whose first datagram then fails to be written, on the transaction's goroutine, is.
+// The count also moves whether or not a modification carried the request's rules: built after the
+// request, it carries none of them. Either way a refusal then leaves the rules in that node's tunnels
+// although its user plane does not hold them. That is the lesser error: taking them back when it does
+// would free identifiers it holds. Each node's context is found by the NodeID it was created with
 // (PFCPContextKeyForNode), so no name is resolved under the lock. The caller holds SMLock.
-func countRulesSentAgain(smContext *context.SMContext) {
+func countRulesSentAgain(smContext *context.SMContext, sentTo []context.NodeID) {
 	counted := map[*context.PFCPSessionContext]bool{}
-	for _, dataPath := range smContext.Tunnel.DataPathPool {
-		if dataPath == nil || !dataPath.Activated {
-			continue
-		}
-		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil {
-				continue
-			}
-			key, found := smContext.PFCPContextKeyForNode(node.UPF.NodeID)
-			if pfcpContext := smContext.PFCPContext[key]; found && pfcpContext != nil && !counted[pfcpContext] {
-				counted[pfcpContext] = true
-				pfcpContext.Reissued++
-			}
+	for _, nodeID := range sentTo {
+		key, found := smContext.PFCPContextKeyForNode(nodeID)
+		if pfcpContext := smContext.PFCPContext[key]; found && pfcpContext != nil && !counted[pfcpContext] {
+			counted[pfcpContext] = true
+			pfcpContext.Reissued++
 		}
 	}
 }

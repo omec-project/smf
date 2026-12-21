@@ -14,7 +14,6 @@ import (
 	"github.com/omec-project/openapi/v2/models"
 	smf_context "github.com/omec-project/smf/context"
 	pfcp_message "github.com/omec-project/smf/pfcp/message"
-	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/qos"
 	"github.com/wmnsk/go-pfcp/ie"
 	"go.uber.org/zap"
@@ -183,33 +182,46 @@ func TestAModificationARestorationOvertookIsNotTakenBack(t *testing.T) {
 
 // The ordering itself, with a real restoration: the anchor is restored while the modification adding
 // a rule is out, its establishment carries the added rule, and the modification is then refused. The
-// rule stays in the tunnels.
+// rule stays in the tunnels. A restoration whose establishment could not be sent carried nothing, and
+// the rule is taken back.
 func TestARealRestorationInTheSendWindowKeepsTheRulesItSent(t *testing.T) {
-	originalPfcp := sendPfcpSessionModifyReq
-	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+	for _, tc := range []struct {
+		name string
+		sent bool
+	}{
+		{"establishment sent", true},
+		{"establishment not sent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalPfcp := sendPfcpSessionModifyReq
+			t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
 
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	s.sm.SubPfcpLog = zap.NewNop().Sugar()
-	// Registered last, so it runs first: the requests the restoration sends end before the session
-	// they look up goes.
-	t.Cleanup(udp.WaitForAllTransactions)
-	restored := false
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		restored = reissue(sm, upfNodeIP)
-		return modificationFailures[0].failure
-	}
+			s := newTwoRuleSession(t, false)
+			s.withPfcpContext()
+			s.sm.SubPfcpLog = zap.NewNop().Sugar()
+			if tc.sent {
+				restorationSends(t)
+			} else {
+				restorationSends(t, upfNodeIP)
+			}
+			restored := false
+			sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
+				restored = reissue(sm, upfNodeIP)
+				return modificationFailures[0].failure
+			}
 
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
-		t.Fatal("a failed modification was reported as applied")
-	}
-	if !restored {
-		t.Fatal("the restoration did not run")
-	}
-	for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
-		if _, kept := tunnel.PDR[addedRuleID]; !kept {
-			t.Error("the added rule's PDR left the tunnel, though the restoration's establishment carried it")
-		}
+			if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
+				t.Fatal("a failed modification was reported as applied")
+			}
+			if !restored {
+				t.Fatal("the restoration did not run")
+			}
+			for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+				if _, kept := tunnel.PDR[addedRuleID]; kept != tc.sent {
+					t.Errorf("the added rule's PDR is in the tunnel: %v, want %v", kept, tc.sent)
+				}
+			}
+		})
 	}
 }
 

@@ -4,14 +4,15 @@
 package producer
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/omec-project/smf/context"
-	"github.com/omec-project/smf/pfcp/udp"
 )
 
 const (
@@ -57,16 +58,65 @@ func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 	}
 }
 
+// restorationSends has every request SendPFCPRules makes go out, except to the user planes in
+// unsent, whose sends return an error, as one the UDP layer refuses does.
+func restorationSends(t *testing.T, unsent ...string) {
+	t.Helper()
+	originalEstablish, originalModify := sendEstablishmentRequest, sendUnawaitedModification
+	t.Cleanup(func() { sendEstablishmentRequest, sendUnawaitedModification = originalEstablish, originalModify })
+	outcome := func(nodeID context.NodeID) error {
+		if slices.Contains(unsent, nodeID.ResolveNodeIdToIp().String()) {
+			return errors.New("the UDP layer refused the request")
+		}
+		return nil
+	}
+	sendEstablishmentRequest = func(nodeID context.NodeID, _ *context.SMContext, _ string, _ []*context.PDR,
+		_ []*context.FAR, _ []*context.BAR, _ []*context.QER, _ uint16,
+	) error {
+		return outcome(nodeID)
+	}
+	sendUnawaitedModification = func(nodeID context.NodeID, _ *context.SMContext, _ []*context.PDR, _ []*context.FAR,
+		_ []*context.BAR, _ []*context.QER, _ []*context.PDR, _ []*context.FAR, _ []*context.QER, _ uint16,
+	) error {
+		return outcome(nodeID)
+	}
+}
+
 // A restoration sends the restored node an establishment and every other node of an activated data
 // path a modification carrying all its rules, so a modification out meanwhile must leave those rules
 // on every such node; each node's count is how it learns of one. A node on no activated path is sent
 // nothing, and its count stays.
 func TestReissueCountsEveryNodeItSendsRulesTo(t *testing.T) {
-	const idle = "10.30.0.3"
-	smContext := sessionOn(t, "imsi-208930000000108", 8, restarted, untouched, idle)
-	// Registered after sessionOn's, so it runs first: the requests the reissue sends end, and their
-	// handlers run, before the session they look up is removed.
-	t.Cleanup(udp.WaitForAllTransactions)
+	counts := countsAfterReissue(t, "imsi-208930000000108", 8)
+	for ip, want := range map[string]uint64{restarted: 1, untouched: 1, reissueIdle: 0} {
+		if got := counts[ip]; got != want {
+			t.Errorf("node %s's count is %d after the reissue, want %d", ip, got, want)
+		}
+	}
+}
+
+// A node whose send returned an error was sent nothing, so a modification out
+// meanwhile still takes its rules back there.
+func TestReissueCountsOnlyTheNodesItSent(t *testing.T) {
+	counts := countsAfterReissue(t, "imsi-208930000000109", 9, untouched)
+	for ip, want := range map[string]uint64{restarted: 1, untouched: 0} {
+		if got := counts[ip]; got != want {
+			t.Errorf("node %s's count is %d after the reissue, want %d", ip, got, want)
+		}
+	}
+}
+
+// reissueIdle is a node of a session's data path that is not activated, which a restoration sends
+// nothing.
+const reissueIdle = "10.30.0.3"
+
+// countsAfterReissue restores node restarted of a session with an activated path over restarted and
+// untouched, and a path not activated over reissueIdle, with the requests to the nodes in unsent
+// failing, and returns each node's count.
+func countsAfterReissue(t *testing.T, supi string, psi int32, unsent ...string) map[string]uint64 {
+	t.Helper()
+	smContext := sessionOn(t, supi, psi, restarted, untouched, reissueIdle)
+	restorationSends(t, unsent...)
 	nodeOn := func(ip string) *context.DataPathNode {
 		return &context.DataPathNode{
 			UPF:            &context.UPF{NodeID: *context.NewNodeID(ip)},
@@ -83,18 +133,18 @@ func TestReissueCountsEveryNodeItSendsRulesTo(t *testing.T) {
 	}
 	smContext.Tunnel.DataPathPool = context.DataPathPool{
 		1: &context.DataPath{Activated: true, IsDefaultPath: true, FirstDPNode: anchor},
-		2: &context.DataPath{FirstDPNode: nodeOn(idle)},
+		2: &context.DataPath{FirstDPNode: nodeOn(reissueIdle)},
 	}
 	smContext.SMLock.Unlock()
 
 	if !reissue(smContext, restarted) {
 		t.Fatalf("expected the session to be re-issued")
 	}
-	for ip, want := range map[string]uint64{restarted: 1, untouched: 1, idle: 0} {
-		if got := smContext.PFCPContext[ip].Reissued; got != want {
-			t.Errorf("node %s's count is %d after the reissue, want %d", ip, got, want)
-		}
+	counts := map[string]uint64{}
+	for ip, pfcpContext := range smContext.PFCPContext {
+		counts[ip] = pfcpContext.Reissued
 	}
+	return counts
 }
 
 // The snapshot bounds which sessions are candidates; this decides whether each still should be.
@@ -728,6 +778,39 @@ func TestReissueLeavesRoomForTheResponseItWillCause(t *testing.T) {
 	default:
 		t.Errorf("no room for the response this establishment will cause; the handler sends while " +
 			"holding SMLock, so it would block there forever and the session could never be restored again")
+	}
+}
+
+// A modification's or a revert's verdict is not drained: the session waits on it. Verdicts are queued
+// only for the request a session waits on, so one in the channel while it waits is that request's
+// answer, queued before its waiter read it. Drained, the waiter waited for good.
+func TestReissueLeavesTheVerdictOfAnAwaitedModification(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		await func(*context.SMContext)
+	}{
+		{"modification", func(sm *context.SMContext) { sm.SMContextState = context.SmStatePfcpModify }},
+		{"revert", func(sm *context.SMContext) { sm.RevertOwed.Store(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeIP := "10.30.0.61"
+			smContext := sessionOn(t, "imsi-208930000000091", 2, nodeIP)
+			smContext.SMLock.Lock()
+			tc.await(smContext)
+			smContext.SMLock.Unlock()
+			smContext.SBIPFCPCommunicationChan <- context.SessionUpdateFailed
+
+			reissue(smContext, nodeIP)
+
+			select {
+			case verdict := <-smContext.SBIPFCPCommunicationChan:
+				if verdict != context.SessionUpdateFailed {
+					t.Errorf("the waiter reads %v, want its own SessionUpdateFailed", verdict)
+				}
+			default:
+				t.Error("the restoration drained the awaited verdict, and its waiter would wait for good")
+			}
+		})
 	}
 }
 
