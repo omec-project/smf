@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/omec-project/smf/context"
+	"github.com/omec-project/smf/pfcp/message"
 )
 
 const (
@@ -59,26 +60,33 @@ func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 }
 
 // restorationSends has every request SendPFCPRules makes go out, except to the user planes in
-// unsent, whose sends return an error, as one the UDP layer refuses does.
+// unsent, whose sends return the error of a request that never left the SMF.
 func restorationSends(t *testing.T, unsent ...string) {
+	t.Helper()
+	restorationSendsFail(t, message.ErrEstablishmentNotSent, message.ErrModificationNotSent, unsent...)
+}
+
+// restorationSendsFail has the requests SendPFCPRules makes to the user planes in failing return
+// establishErr or modifyErr, and every other go out.
+func restorationSendsFail(t *testing.T, establishErr, modifyErr error, failing ...string) {
 	t.Helper()
 	originalEstablish, originalModify := sendEstablishmentRequest, sendUnawaitedModification
 	t.Cleanup(func() { sendEstablishmentRequest, sendUnawaitedModification = originalEstablish, originalModify })
-	outcome := func(nodeID context.NodeID) error {
-		if slices.Contains(unsent, nodeID.ResolveNodeIdToIp().String()) {
-			return errors.New("the UDP layer refused the request")
+	outcome := func(nodeID context.NodeID, err error) error {
+		if slices.Contains(failing, nodeID.ResolveNodeIdToIp().String()) {
+			return fmt.Errorf("sending to %s: %w", nodeID.ResolveNodeIdToIp(), err)
 		}
 		return nil
 	}
 	sendEstablishmentRequest = func(nodeID context.NodeID, _ *context.SMContext, _ string, _ []*context.PDR,
 		_ []*context.FAR, _ []*context.BAR, _ []*context.QER, _ uint16,
 	) error {
-		return outcome(nodeID)
+		return outcome(nodeID, establishErr)
 	}
 	sendUnawaitedModification = func(nodeID context.NodeID, _ *context.SMContext, _ []*context.PDR, _ []*context.FAR,
 		_ []*context.BAR, _ []*context.QER, _ []*context.PDR, _ []*context.FAR, _ []*context.QER, _ uint16,
 	) error {
-		return outcome(nodeID)
+		return outcome(nodeID, modifyErr)
 	}
 }
 
@@ -87,6 +95,7 @@ func restorationSends(t *testing.T, unsent ...string) {
 // on every such node; each node's count is how it learns of one. A node on no activated path is sent
 // nothing, and its count stays.
 func TestReissueCountsEveryNodeItSendsRulesTo(t *testing.T) {
+	restorationSends(t)
 	counts := countsAfterReissue(t, "imsi-208930000000108", 8)
 	for ip, want := range map[string]uint64{restarted: 1, untouched: 1, reissueIdle: 0} {
 		if got := counts[ip]; got != want {
@@ -95,13 +104,28 @@ func TestReissueCountsEveryNodeItSendsRulesTo(t *testing.T) {
 	}
 }
 
-// A node whose send returned an error was sent nothing, so a modification out
-// meanwhile still takes its rules back there.
+// A node whose request never left the SMF was sent nothing, so a modification out meanwhile still
+// takes its rules back there.
 func TestReissueCountsOnlyTheNodesItSent(t *testing.T) {
-	counts := countsAfterReissue(t, "imsi-208930000000109", 9, untouched)
+	restorationSends(t, untouched)
+	counts := countsAfterReissue(t, "imsi-208930000000109", 9)
 	for ip, want := range map[string]uint64{restarted: 1, untouched: 0} {
 		if got := counts[ip]; got != want {
 			t.Errorf("node %s's count is %d after the reissue, want %d", ip, got, want)
+		}
+	}
+}
+
+// A node whose send failed without saying the request never left the SMF may hold its rules, as when the
+// adapter delivers a request and its reply is then lost. It is counted, whether it was sent an
+// establishment or a modification.
+func TestReissueCountsANodeTheRequestMayHaveReached(t *testing.T) {
+	replyLost := errors.New("reading the adapter's reply: unexpected EOF")
+	restorationSendsFail(t, replyLost, replyLost, restarted, untouched)
+	counts := countsAfterReissue(t, "imsi-208930000000110", 10)
+	for _, ip := range []string{restarted, untouched} {
+		if got := counts[ip]; got != 1 {
+			t.Errorf("node %s's count is %d after a reissue whose reply was lost, want 1", ip, got)
 		}
 	}
 }
@@ -111,12 +135,11 @@ func TestReissueCountsOnlyTheNodesItSent(t *testing.T) {
 const reissueIdle = "10.30.0.3"
 
 // countsAfterReissue restores node restarted of a session with an activated path over restarted and
-// untouched, and a path not activated over reissueIdle, with the requests to the nodes in unsent
-// failing, and returns each node's count.
-func countsAfterReissue(t *testing.T, supi string, psi int32, unsent ...string) map[string]uint64 {
+// untouched, and a path not activated over reissueIdle, and returns each node's count. The test sets
+// what comes of the requests (restorationSends).
+func countsAfterReissue(t *testing.T, supi string, psi int32) map[string]uint64 {
 	t.Helper()
 	smContext := sessionOn(t, supi, psi, restarted, untouched, reissueIdle)
-	restorationSends(t, unsent...)
 	nodeOn := func(ip string) *context.DataPathNode {
 		return &context.DataPathNode{
 			UPF:            &context.UPF{NodeID: *context.NewNodeID(ip)},

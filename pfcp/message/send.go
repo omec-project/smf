@@ -41,6 +41,11 @@ import (
 // request that went unanswered, which it may have applied.
 var ErrModificationNotSent = errors.New("the pfcp session modification request was not sent")
 
+// ErrEstablishmentNotSent is a Session Establishment Request that never left the SMF: its user plane
+// had no PFCP context, or the request could not be built or handed to the UDP layer. An error without
+// it, as every one from the adapter's exchange is, may follow a request the user plane received.
+var ErrEstablishmentNotSent = errors.New("the pfcp session establishment request was not sent")
+
 var seq atomic.Uint32
 
 // maxSeqNumber is the largest sequence number the 3-octet PFCP header holds.
@@ -341,7 +346,7 @@ func SendPfcpSessionEstablishmentRequest(
 
 	pfcpContext, ok := ctx.PFCPContext[ip]
 	if !ok {
-		return fmt.Errorf("PFCP Context not found for NodeID[%v]", upNodeID)
+		return fmt.Errorf("%w: PFCP Context not found for NodeID[%v]", ErrEstablishmentNotSent, upNodeID)
 	}
 	localSEID = pfcpContext.LocalSEID
 	haveLocalSEID = true
@@ -358,7 +363,7 @@ func SendPfcpSessionEstablishmentRequest(
 		qerList,
 	)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrEstablishmentNotSent, err)
 	}
 	logger.PfcpLog.Debugf("in SendPfcpSessionEstablishmentRequest pfcpMsg.CPFSEID.Seid %v\n", pfcpMsg.SEID())
 	// The caller's already-resolved address, not a fresh ResolveNodeIdToIp() here: a second,
@@ -431,9 +436,9 @@ func SendPfcpSessionEstablishmentRequest(
 					return fmt.Errorf("handling the adapter's response: %w", err)
 				}
 			} else {
-				// The adapter refused the request, so it never reached the user plane. Reported as
-				// a failure rather than returning nil: this said the establishment had been sent,
-				// and the session then waited for a response to a request that does not exist.
+				// The adapter answered with an error, which can follow the request's delivery to the
+				// user plane. Reported as a failure rather than returning nil: no response will be
+				// dispatched, and the session would wait for one.
 				sendErr := fmt.Errorf("send error to upf-adapter [%v]", rsp.StatusCode)
 				reportSendFailure(pfcpMsg, sendErr)
 
@@ -452,7 +457,7 @@ func SendPfcpSessionEstablishmentRequest(
 			// The entry is consumed by the response, and a request that never went out has none.
 			FetchPfcpTxn(pfcpMsg.Sequence())
 
-			return err
+			return fmt.Errorf("%w: %w", ErrEstablishmentNotSent, err)
 		}
 	}
 	ctx.SubPfcpLog.Infof("sent PFCP Session Establish Request to NodeID[%s]", upIP.String())
@@ -549,8 +554,8 @@ func sendPfcpSessionModificationRequest(
 	if factory.SmfConfig.Configuration.EnableUpfAdapter {
 		if rsp, err := SendPfcpMsgToAdapter(upNodeID, pfcpMsg, upaddr, nil, UPFAdapterURL); err != nil {
 			logger.PfcpLog.Errorf("send pfcp session modify msg to upf-adapter error [%v]", err.Error())
-			// Counted here as on the native branch: the adapter POST failed, so the request never
-			// reached the user plane and no transaction goroutine will report it.
+			// Counted here as on the native branch: no transaction goroutine will report it. The POST
+			// can fail after the adapter has delivered the request, so it is not said not to be sent.
 			reportSendFailure(pfcpMsg, err)
 			return err
 		} else {

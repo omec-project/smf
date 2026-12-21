@@ -583,14 +583,23 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	return true
 }
 
-// countRulesSentAgain counts a restoration on every node SendPFCPRules handed a request built from
-// the session's rules: the restored node an establishment carrying all its rules, every other node of
-// an activated data path a modification carrying the rules not yet sent to it, which include those a
-// policy update has built while its own request is not yet built. A modification or revert out
-// meanwhile reads the counts (reissuedSince), and leaves on those nodes the rules as they stand.
+// countRulesSentAgain counts a restoration on every node that may have received a request
+// SendPFCPRules built from the session's rules: the restored node an establishment carrying all its
+// rules, every other node of an activated data path a modification carrying the rules not yet sent to
+// it, which include those a policy update has built while its own request is not yet built. A
+// modification or revert out meanwhile reads the counts (reissuedSince), and leaves on those nodes the
+// rules as they stand.
 //
 // A node whose request could not be built, or was refused by the UDP layer, was sent nothing, and is
-// not counted. One whose first datagram then fails to be written, on the transaction's goroutine, is.
+// not counted. One whose first datagram then fails to be written, on the transaction's goroutine, is,
+// and so is one whose exchange with the adapter failed, which the user plane may have received.
+//
+// The count is not lowered when a node refuses the restoration's request. A restored node that refuses
+// its establishment holds no session, and on the native datapath the run then releases this one
+// (resolveUnrestorable) unless it finds it busy. Another node whose restoration modification is refused
+// keeps the rules in its tunnels if the policy update's modification, which goes to the default path's
+// first node only, is then not applied either.
+//
 // The count also moves whether or not a modification carried the request's rules: built after the
 // request, it carries none of them. Either way a refusal then leaves the rules in that node's tunnels
 // although its user plane does not hold them. That is the lesser error: taking them back when it does
