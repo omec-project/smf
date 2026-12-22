@@ -767,32 +767,6 @@ func TestAModificationWithNoPFCPContextIsNotSent(t *testing.T) {
 	}
 }
 
-// An establishment for a user plane the session has no PFCP context with, or that the UDP layer
-// refuses, is not sent, and says so.
-func TestAnEstablishmentThatNeverLeftTheSMFIsNotSent(t *testing.T) {
-	initTestSmfConfig()
-	setTestServer(t, nil)
-
-	const upNodeIDStr = "127.0.0.1"
-	upNodeID := *context.NewNodeID(upNodeIDStr)
-	for name, contexts := range map[string]map[string]*context.PFCPSessionContext{
-		"no PFCP context": {},
-		"no PFCP server":  {upNodeIDStr: {NodeID: upNodeID}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			smContext := &context.SMContext{
-				PFCPContext:   contexts,
-				SubPduSessLog: zap.NewNop().Sugar(),
-				SubPfcpLog:    zap.NewNop().Sugar(),
-			}
-			err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeIDStr, nil, nil, nil, nil, 8806)
-			if !errors.Is(err, message.ErrEstablishmentNotSent) {
-				t.Errorf("the establishment failed with %v, want one saying it was not sent", err)
-			}
-		})
-	}
-}
-
 // roundTrip answers the adapter's requests in place of the network.
 type roundTrip func(*http.Request) (*http.Response, error)
 
@@ -833,16 +807,12 @@ func TestAFailedAdapterExchangeIsNotOneNeverSent(t *testing.T) {
 				SubPduSessLog: zap.NewNop().Sugar(),
 				SubPfcpLog:    zap.NewNop().Sugar(),
 			}
-			err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeIDStr, nil, nil, nil, nil, 8806)
-			if err == nil || errors.Is(err, message.ErrEstablishmentNotSent) {
-				t.Errorf("the establishment returned %v, want a failure that does not say it was not sent", err)
-			}
-			err = message.SendPfcpSessionModificationRequest(upNodeID, smContext, nil, nil, nil, nil, nil, nil, nil, 8806)
+			err := message.SendPfcpSessionModificationRequest(upNodeID, smContext, nil, nil, nil, nil, nil, nil, nil, 8806)
 			if err == nil || errors.Is(err, message.ErrModificationNotSent) {
 				t.Errorf("the modification returned %v, want a failure that does not say it was not sent", err)
 			}
-			if posts != 2 {
-				t.Errorf("%d requests were posted to the adapter, want the establishment and the modification", posts)
+			if posts != 1 {
+				t.Errorf("%d requests were posted to the adapter, want the modification", posts)
 			}
 		})
 	}

@@ -6,7 +6,6 @@ package producer
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"slices"
 	"testing"
@@ -100,8 +99,6 @@ func TestAModificationTheUserPlaneDoesNotHoldIsTakenBack(t *testing.T) {
 
 			s := newTwoRuleSession(t, false)
 			s.withPfcpContext()
-			// Restored before, and not since: the count is compared with its value at the build.
-			s.sm.PFCPContext[upfNodeIP].Reissued = 3
 			var sent []*pfcpParam
 			sendPfcpSessionModifyReq = func(_ *smf_context.SMContext, param *pfcpParam) error {
 				sent = append(sent, param)
@@ -144,212 +141,6 @@ func TestAModificationTheUserPlaneDoesNotHoldIsTakenBack(t *testing.T) {
 	}
 }
 
-// Restoration does not wait for a modification that is out: while the lock is released for the
-// exchange, it re-establishes the session with every rule in its tunnels, the one just built among
-// them. The modification's refusal, or its failure to be sent, then says nothing of the rules the
-// user plane holds, and the added rule is left in the tunnels rather than forgotten with its
-// identifiers freed.
-func TestAModificationARestorationOvertookIsNotTakenBack(t *testing.T) {
-	for _, tc := range modificationFailures {
-		if !tc.notHeld {
-			continue
-		}
-		t.Run(tc.name, func(t *testing.T) {
-			originalPfcp := sendPfcpSessionModifyReq
-			t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
-
-			s := newTwoRuleSession(t, false)
-			s.withPfcpContext()
-			sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-				// reissue, as far as this concerns it: the rules are sent again under the lock.
-				sm.SMLock.Lock()
-				sm.PFCPContext[upfNodeIP].Reissued++
-				sm.SMLock.Unlock()
-				return tc.failure
-			}
-
-			if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
-				t.Fatal("a failed modification was reported as applied")
-			}
-			for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
-				if _, kept := tunnel.PDR[addedRuleID]; !kept {
-					t.Error("the added rule's PDR left the tunnel, though a restoration sent it to the user plane")
-				}
-			}
-		})
-	}
-}
-
-// The ordering itself, with a real restoration: the anchor is restored while the modification adding
-// a rule is out, its establishment carries the added rule, and the modification is then refused. The
-// rule stays in the tunnels. A restoration whose establishment could not be sent carried nothing, and
-// the rule is taken back.
-func TestARealRestorationInTheSendWindowKeepsTheRulesItSent(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sent bool
-	}{
-		{"establishment sent", true},
-		{"establishment not sent", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			originalPfcp := sendPfcpSessionModifyReq
-			t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
-
-			s := newTwoRuleSession(t, false)
-			s.withPfcpContext()
-			s.sm.SubPfcpLog = zap.NewNop().Sugar()
-			if tc.sent {
-				restorationSends(t)
-			} else {
-				restorationSends(t, upfNodeIP)
-			}
-			restored := false
-			sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-				restored = reissue(sm, upfNodeIP)
-				return modificationFailures[0].failure
-			}
-
-			if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
-				t.Fatal("a failed modification was reported as applied")
-			}
-			if !restored {
-				t.Fatal("the restoration did not run")
-			}
-			for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
-				if _, kept := tunnel.PDR[addedRuleID]; kept != tc.sent {
-					t.Errorf("the added rule's PDR is in the tunnel: %v, want %v", kept, tc.sent)
-				}
-			}
-		})
-	}
-}
-
-// Only the nodes a restoration sent rules to keep them. Here another node's count moves and the
-// anchor's does not, as when a restoration reached that node alone: the anchor's refusal still takes
-// the added rule back there.
-func TestANodeNoRestorationReachedIsStillTakenBack(t *testing.T) {
-	originalPfcp := sendPfcpSessionModifyReq
-	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
-
-	const otherNodeIP = "10.0.0.8"
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{}
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		sm.SMLock.Lock()
-		sm.PFCPContext[otherNodeIP].Reissued++
-		sm.SMLock.Unlock()
-		return modificationFailures[0].failure
-	}
-
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
-		t.Fatal("a failed modification was reported as applied")
-	}
-	for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
-		if _, kept := tunnel.PDR[addedRuleID]; kept {
-			t.Error("the added rule's PDR stayed on the anchor, which refused it; no restoration sent the anchor anything")
-		}
-	}
-}
-
-// Nor are the anchor's changed PDRs left changed: the anchor refused the change, and no restoration
-// sent it anything.
-func TestANodeNoRestorationReachedStillHasItsChangePutBack(t *testing.T) {
-	originalPfcp := sendPfcpSessionModifyReq
-	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
-
-	const otherNodeIP = "10.0.0.8"
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{}
-	var qersSent map[uint32]bool
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		sm.SMLock.Lock()
-		qersSent = qerIDs(s.cirUL)
-		sm.PFCPContext[otherNodeIP].Reissued++
-		sm.SMLock.Unlock()
-		return modificationFailures[0].failure
-	}
-
-	before := qerIDs(s.cirUL)
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())); err == nil {
-		t.Fatal("a failed modification was reported as applied")
-	}
-	if maps.Equal(qersSent, before) {
-		t.Fatalf("the rate change left the dedicated rule's PDR on QERs %v; it changes nothing to put back", before)
-	}
-	if got := qerIDs(s.cirUL); !maps.Equal(got, before) {
-		t.Errorf("the anchor's PDR is on QERs %v, want %v as before the change it refused", got, before)
-	}
-}
-
-// A node's restorations are found through the NodeID its PFCP context was created with, not by
-// resolving its address again: an FQDN UPF's address can move while the session is held, and its
-// context stays under the address resolved when the session was allocated.
-func TestARestorationOfANodeWhoseAddressMovedIsStillFound(t *testing.T) {
-	originalPfcp := sendPfcpSessionModifyReq
-	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
-
-	const allocatedAt = "10.99.0.1"
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	recorded := s.sm.PFCPContext[upfNodeIP]
-	recorded.NodeID = s.anchor().UPF.NodeID
-	s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{allocatedAt: recorded}
-	var qersSent map[uint32]bool
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		sm.SMLock.Lock()
-		qersSent = qerIDs(s.cirUL)
-		sm.PFCPContext[allocatedAt].Reissued++
-		sm.SMLock.Unlock()
-		return modificationFailures[0].failure
-	}
-
-	before := qerIDs(s.cirUL)
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())); err == nil {
-		t.Fatal("a failed modification was reported as applied")
-	}
-	if maps.Equal(qersSent, before) {
-		t.Fatalf("the rate change left the dedicated rule's PDR on QERs %v; it changes nothing to put back", before)
-	}
-	if got := qerIDs(s.cirUL); !maps.Equal(got, qersSent) {
-		t.Errorf("the PDR is on QERs %v; the restoration of the node it is on sent QERs %v", got, qersSent)
-	}
-}
-
-// An established PDR the modification changed in place is not put back either: the restoration sent
-// it as changed, and the SMF's copy stays what the user plane holds.
-func TestAChangeARestorationOvertookIsNotPutBack(t *testing.T) {
-	originalPfcp := sendPfcpSessionModifyReq
-	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
-
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	var qersSent map[uint32]bool
-	var precedenceSent uint32
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		sm.SMLock.Lock()
-		// What the restoration's establishment carries: the PDR as it stands in the tunnel.
-		qersSent, precedenceSent = qerIDs(s.cirUL), s.cirUL.Precedence
-		sm.PFCPContext[upfNodeIP].Reissued++
-		sm.SMLock.Unlock()
-		return modificationFailures[0].failure
-	}
-
-	before := qerIDs(s.cirUL)
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())); err == nil {
-		t.Fatal("a failed modification was reported as applied")
-	}
-	if maps.Equal(qersSent, before) {
-		t.Fatalf("the rate change left the dedicated rule's PDR on QERs %v; it changes nothing to put back", before)
-	}
-	if got := qerIDs(s.cirUL); !maps.Equal(got, qersSent) || s.cirUL.Precedence != precedenceSent {
-		t.Errorf("the PDR is on QERs %v, precedence %d; the restoration sent QERs %v, precedence %d",
-			got, s.cirUL.Precedence, qersSent, precedenceSent)
-	}
-}
-
 // A revert that brings back a removed rule builds its PDRs afresh. Refused or never sent, it takes
 // them back: they leave the tunnels, where they were rules the user plane does not hold. One that
 // went unanswered keeps them, as the user plane may have created them.
@@ -368,7 +159,6 @@ func TestAFailedRevertOfARemovalTakesBackTheRuleItBroughtBack(t *testing.T) {
 			s.cirRule.SetFlowInfos([]models.FlowInformation{*flow})
 			committedRule := s.cirRule
 			s.sm.SmPolicyData.SmCtxtPccRules.PccRules[cirRuleID] = &committedRule
-			s.sm.PFCPContext[upfNodeIP].Reissued = 3 // restored before, and not since
 
 			sends := 0
 			sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
@@ -392,88 +182,6 @@ func TestAFailedRevertOfARemovalTakesBackTheRuleItBroughtBack(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// A revert a restoration overtook keeps the rule it brought back, as a modification does.
-func TestAFailedRevertARestorationOvertookKeepsTheRuleItBroughtBack(t *testing.T) {
-	originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
-	t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
-
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	s.withConnection(true)
-	flow := models.NewFlowInformation()
-	flow.SetFlowDescription("permit out ip from 192.168.250.1/32 to assigned")
-	flow.SetPackFiltId("5")
-	s.cirRule.SetFlowInfos([]models.FlowInformation{*flow})
-	committedRule := s.cirRule
-	s.sm.SmPolicyData.SmCtxtPccRules.PccRules[cirRuleID] = &committedRule
-
-	sends := 0
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		sends++
-		if sends == 1 {
-			return nil // the removal
-		}
-		sm.SMLock.Lock()
-		sm.PFCPContext[upfNodeIP].Reissued++
-		sm.SMLock.Unlock()
-		return modificationFailures[0].failure // its revert, refused
-	}
-	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return errors.New("amf unreachable") }
-
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.deleteDedicatedRule())); err == nil {
-		t.Fatal("the undeliverable modification was reported as delivered")
-	}
-	if sends != 2 {
-		t.Fatalf("sent %d requests, want the removal and its revert", sends)
-	}
-	for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
-		if _, kept := tunnel.PDR[cirRuleID]; !kept {
-			t.Error("a PDR of the rule the revert brought back left the tunnel, though a restoration sent it to the user plane")
-		}
-	}
-}
-
-// A revert that changes an established PDR back, overtaken by a restoration, leaves the PDR as the
-// restoration sent it, as a modification does.
-func TestAChangeARevertsRestorationOvertookIsNotPutBack(t *testing.T) {
-	originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
-	t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
-
-	s := newTwoRuleSession(t, false)
-	s.withPfcpContext()
-	s.withConnection(true)
-	var changed, qersSent map[uint32]bool
-	var precedenceSent uint32
-	sends := 0
-	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
-		sends++
-		if sends == 1 {
-			changed = qerIDs(s.cirUL)
-			return nil // the rate change
-		}
-		sm.SMLock.Lock()
-		qersSent, precedenceSent = qerIDs(s.cirUL), s.cirUL.Precedence
-		sm.PFCPContext[upfNodeIP].Reissued++
-		sm.SMLock.Unlock()
-		return modificationFailures[0].failure // its revert, refused
-	}
-	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return errors.New("amf unreachable") }
-
-	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())); err == nil {
-		t.Fatal("the undeliverable modification was reported as delivered")
-	}
-	if sends != 2 {
-		t.Fatalf("sent %d requests, want the rate change and its revert", sends)
-	}
-	if maps.Equal(qersSent, changed) {
-		t.Fatalf("the revert left the dedicated rule's PDR on QERs %v; it changes nothing to put back", changed)
-	}
-	if got := qerIDs(s.cirUL); !maps.Equal(got, qersSent) || s.cirUL.Precedence != precedenceSent {
-		t.Errorf("the PDR is on QERs %v, precedence %d; the restoration sent QERs %v, precedence %d",
-			got, s.cirUL.Precedence, qersSent, precedenceSent)
 	}
 }
 
@@ -514,5 +222,85 @@ func TestAnUnbuiltRevertOfARemovalTakesBackTheRuleItBroughtBack(t *testing.T) {
 		if pdr, kept := tunnel.PDR[cirRuleID]; kept {
 			t.Errorf("PDR %d of the rule the unbuilt revert brought back is in the tunnel", pdr.PDRID)
 		}
+	}
+}
+
+// A restoration leaves the session alone while a policy update's request, or its revert's, is out: the
+// request's rules are in the tunnels already, and an establishment carrying them would have the user
+// plane enforce rules the answer then takes back. Whatever the answer, the session can be restored once
+// it is acted on, and the tunnels then hold no rule the policy does not.
+func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
+	refused := modificationFailures[0].failure
+	for _, tc := range []struct {
+		name      string
+		decision  func(*twoRuleSession) *models.SmPolicyDecision
+		answers   []error // to the modification, then to its revert
+		delivered bool    // whether the UE's Command could be sent
+		added     bool    // whether the added rule is the session's afterwards
+	}{
+		{"modification accepted", (*twoRuleSession).withAddedRule, []error{nil}, true, true},
+		{"modification refused", (*twoRuleSession).withAddedRule, []error{refused}, true, false},
+		{"revert accepted", (*twoRuleSession).withAddedRule, []error{nil, nil}, false, false},
+		{"revert refused", (*twoRuleSession).rateChange, []error{nil, refused}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
+			t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
+
+			const otherNodeIP = "10.0.0.8"
+			s := newTwoRuleSession(t, false)
+			s.withPfcpContext()
+			s.withConnection(true)
+			s.sm.SubPfcpLog = zap.NewNop().Sugar()
+			// A delivered Command arms T3591, which would fire during a later test.
+			t.Cleanup(func() {
+				s.sm.SMLock.Lock()
+				defer s.sm.SMLock.Unlock()
+				s.sm.StopT3591()
+			})
+			s.sm.PFCPContext[upfNodeIP].RemoteSEID = 7
+			s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{RemoteSEID: 8}
+
+			sends := 0
+			sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
+				// The restart may be of either node: restoring one sends the other a modification.
+				for nodeIP, seid := range map[string]uint64{upfNodeIP: 7, otherNodeIP: 8} {
+					if got := reissue(sm, nodeIP); got != reissueDeferred {
+						t.Errorf("restoring %s while request %d is out gave outcome %d, want it deferred", nodeIP, sends+1, got)
+					}
+					if got := sm.PFCPContext[nodeIP].RemoteSEID; got != seid {
+						t.Errorf("the deferred restoration of %s left its remote SEID %d, want %d", nodeIP, got, seid)
+					}
+				}
+				answer := tc.answers[sends]
+				sends++
+				return answer
+			}
+			sendQosN1N2TransferMsg = func(*smf_context.SMContext) error {
+				if tc.delivered {
+					return nil
+				}
+				return errors.New("amf unreachable")
+			}
+
+			err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, tc.decision(s)))
+			if applied := tc.delivered && tc.answers[0] == nil; (err == nil) != applied {
+				t.Fatalf("the modification returned %v, want applied: %v", err, applied)
+			}
+			if sends != len(tc.answers) {
+				t.Fatalf("sent %d requests, want %d", sends, len(tc.answers))
+			}
+			for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+				if _, held := tunnel.PDR[addedRuleID]; held != tc.added {
+					t.Errorf("the added rule's PDR is in the tunnel a restoration installs from: %v, want %v", held, tc.added)
+				}
+			}
+			// Whether the session is restored is what is asked here; with no activated path, nothing is
+			// posted to the network.
+			s.sm.Tunnel.DataPathPool[1].Activated = false
+			if got := reissue(s.sm, upfNodeIP); got != reissueSent {
+				t.Errorf("restoring the anchor after the exchange gave outcome %d, want it sent", got)
+			}
+		})
 	}
 }

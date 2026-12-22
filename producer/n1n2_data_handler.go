@@ -58,7 +58,6 @@ type pfcpParam struct {
 
 // requalifiedPDR is an established PDR the build changed, with what it carried before.
 type requalifiedPDR struct {
-	node       *context.DataPathNode
 	pdr        *context.PDR
 	qer        []*context.QER
 	precedence uint32

@@ -5,8 +5,6 @@
 package producer
 
 import (
-	"errors"
-
 	"github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/pfcp/message"
@@ -20,19 +18,8 @@ type PFCPState struct {
 	port    uint16
 }
 
-// The sends SendPFCPRules makes, replaceable so a test can have a request go out, or not, to a given
-// user plane without a PFCP server.
-var (
-	sendEstablishmentRequest  = message.SendPfcpSessionEstablishmentRequest
-	sendUnawaitedModification = message.SendPfcpSessionModificationRequest
-)
-
-// SendPFCPRules send all datapaths to UPFs, and returns the user planes that may have received a
-// request. A user plane missing from them was sent nothing: its request could not be built, or the UDP
-// layer refused it. A request handed to the UDP layer is written on the transaction's own goroutine, so
-// one whose first datagram then fails to be written is among them. So is every one posted to the
-// adapter, whatever came of the post: a timeout or an unreadable reply can follow its delivery.
-func SendPFCPRules(smContext *context.SMContext) (sentTo []context.NodeID) {
+// SendPFCPRules send all datapaths to UPFs
+func SendPFCPRules(smContext *context.SMContext) {
 	pfcpPool := make(map[string]*PFCPState)
 
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
@@ -109,25 +96,17 @@ func SendPFCPRules(smContext *context.SMContext) (sentTo []context.NodeID) {
 			// ip is the exact key this UPF was registered under in PendingUPF above, handed to the send
 			// so a missing-context synchronous failure drains its own batch entry rather than waking
 			// the create FSM while the rest of the batch is still in flight.
-			err := sendEstablishmentRequest(
+			err := message.SendPfcpSessionEstablishmentRequest(
 				pfcp.nodeID, smContext, ip, pfcp.pdrList, pfcp.farList, nil, pfcp.qerList, pfcp.port)
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session establishment request failed: %v for UPF[%v, %v]: ", err, pfcp.nodeID, pfcp.nodeID.ResolveNodeIdToIp())
-				if errors.Is(err, message.ErrEstablishmentNotSent) {
-					continue
-				}
 			}
 		} else {
-			err := sendUnawaitedModification(
+			err := message.SendPfcpSessionModificationRequest(
 				pfcp.nodeID, smContext, pfcp.pdrList, pfcp.farList, nil, pfcp.qerList, nil, nil, nil, pfcp.port)
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session modification request failed: %v for UPF[%v, %v]: ", err, pfcp.nodeID, pfcp.nodeID.ResolveNodeIdToIp())
-				if errors.Is(err, message.ErrModificationNotSent) {
-					continue
-				}
 			}
 		}
-		sentTo = append(sentTo, pfcp.nodeID)
 	}
-	return sentTo
 }
