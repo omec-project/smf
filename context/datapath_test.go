@@ -117,6 +117,46 @@ func TestEveryUplinkPdrOfATunnelAsksForOneFTEID(t *testing.T) {
 	}
 }
 
+// Under PCC rules the node facing the access network has a downlink PDR per rule and none named
+// "default": each must forward to the access network through its own FAR.
+func TestActivateDlLinkPdrForwardsEveryRuleToTheAccessNetwork(t *testing.T) {
+	smContext := &context.SMContext{
+		PDUAddress: &context.UeIpAddr{Ip: net.IP{192, 168, 1, 1}},
+		Dnn:        testDnn,
+		Tunnel: &context.UPTunnel{
+			ANInformation: struct {
+				IPAddress net.IP
+				TEID      uint32
+			}{IPAddress: net.IP{10, 0, 0, 1}, TEID: 12345},
+		},
+	}
+	dpNode := &context.DataPathNode{
+		UPF: &context.UPF{},
+		DownLinkTunnel: &context.GTPTunnel{PDR: map[string]*context.PDR{
+			"pcc-rule-1": {FAR: &context.FAR{}},
+			"pcc-rule-2": {FAR: &context.FAR{}},
+		}},
+	}
+
+	if err := dpNode.ActivateDlLinkPdr(smContext, &context.QER{}, 10); err != nil {
+		t.Fatalf("ActivateDlLinkPdr: %v", err)
+	}
+
+	for name, pdr := range dpNode.DownLinkTunnel.PDR {
+		fp := pdr.FAR.ForwardingParameters
+		if fp == nil || fp.OuterHeaderCreation == nil {
+			t.Errorf("PDR %s: expected its FAR to forward to the access network", name)
+			continue
+		}
+		if fp.DestinationInterface.InterfaceValue != context.DestinationInterfaceAccess {
+			t.Errorf("PDR %s: expected destination interface Access, got %v", name, fp.DestinationInterface.InterfaceValue)
+		}
+		if ohc := fp.OuterHeaderCreation; ohc.Teid != 12345 || !ohc.Ipv4Address.Equal(net.IP{10, 0, 0, 1}) {
+			t.Errorf("PDR %s: expected the access network's tunnel 10.0.0.1/12345, got %v/%d", name, ohc.Ipv4Address, ohc.Teid)
+		}
+	}
+}
+
 func TestActivateDlLinkPdr(t *testing.T) {
 	smContext := &context.SMContext{
 		PDUAddress: &context.UeIpAddr{
@@ -148,11 +188,7 @@ func TestActivateDlLinkPdr(t *testing.T) {
 		},
 	}
 
-	dataPath := &context.DataPath{
-		FirstDPNode: dpNode,
-	}
-
-	err := dpNode.ActivateDlLinkPdr(smContext, defQER, 10, dataPath)
+	err := dpNode.ActivateDlLinkPdr(smContext, defQER, 10)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -361,8 +397,7 @@ func TestStaticUeIpIsNamedInTheRuleWhenTheUpfAllocates(t *testing.T) {
 		smContext := session(t, staticSupi)
 		dpNode := downlinkNode(ueipUpf())
 
-		dataPath := &context.DataPath{FirstDPNode: dpNode}
-		if err := dpNode.ActivateDlLinkPdr(smContext, &context.QER{}, 10, dataPath); err != nil {
+		if err := dpNode.ActivateDlLinkPdr(smContext, &context.QER{}, 10); err != nil {
 			t.Fatalf("ActivateDlLinkPdr: %v", err)
 		}
 

@@ -427,9 +427,14 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 		},
 	}
 
-	if smfSelf.ULCLSupport && smfSelf.UeRoutingManager != nil && smfSelf.UeRoutingManager.HasPath(createData.GetSupi()) {
+	// One lookup rather than HasPath then GetPath: the paths are rebuilt whenever the user plane
+	// configuration changes, and a rebuild between two lookups could drop the SUPI's paths.
+	var uePreConfigPaths *smf_context.UEPreConfigPaths
+	if smfSelf.ULCLSupport && smfSelf.UeRoutingManager != nil {
+		uePreConfigPaths = smfSelf.UeRoutingManager.GetPath(createData.GetSupi())
+	}
+	if uePreConfigPaths != nil {
 		smContext.SubPduSessLog.Debugf("PDUSessionSMContextCreate: SUPI[%s] has pre-configured route", createData.GetSupi())
-		uePreConfigPaths := smfSelf.UeRoutingManager.GetPath(createData.GetSupi())
 		smContext.Tunnel.DataPathPool = uePreConfigPaths.DataPathPool
 		smContext.Tunnel.PathIDGenerator = uePreConfigPaths.PathIDGenerator
 		defaultPath = smContext.Tunnel.DataPathPool.GetDefaultPath()
@@ -454,7 +459,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 
 			return fmt.Errorf("DataPathError")
 		}
-		smContext.BPManager = smf_context.NewBPManager(createData.GetSupi())
+		smContext.BPManager = newBPManagerIfBranching(uePreConfigPaths, createData.GetSupi())
 	} else {
 		// UE has no pre-config path.
 		// Use default route

@@ -145,6 +145,13 @@ func HandleStatePfcpCreatePendingEventPfcpSessCreate(event SmEvent, eventData *S
 	switch smCtxt.FinishCreate(<-smCtxt.SBIPFCPCommunicationChan) {
 	case smf_context.SessionEstablishSuccess:
 		smCtxt.SubFsmLog.Debug("pfcp session establish response success")
+		// The UPFs of a path crossing more than one have only now told the session the F-TEIDs
+		// their neighbours forward to. A failure here is the establishment's: the rollback the
+		// failure path begins releases every UPF that accepted.
+		if err := producer.UpdateN9FARs(smCtxt); err != nil {
+			smCtxt.SubFsmLog.Errorf("pfcp session establish failure: %v", err)
+			return smf_context.SmStatePfcpCreatePending, fmt.Errorf("pfcp establishment failure: %w", err)
+		}
 		return smf_context.SmStateN1N2TransferPending, nil
 	case smf_context.SessionEstablishFailed:
 		fallthrough

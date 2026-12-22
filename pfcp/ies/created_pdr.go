@@ -46,6 +46,21 @@ func CheckOneFTEID(createdPDRs []*ie.IE) error {
 		len(assigned), strings.Join(assigned, ", "))
 }
 
+// UplinkCreatedPDRs returns the Created PDR IEs of a response from the UPF identified by nodeID,
+// leaving out those of the session's downlink PDRs. A UPF that receives the session's downlink over
+// N9 assigns its downlink tunnel an F-TEID of its own (see context.DataPath.RefreshN9FARs), which is
+// not a second uplink F-TEID.
+func UplinkCreatedPDRs(pool context.DataPathPool, nodeID context.NodeID, createdPDRs []*ie.IE) []*ie.IE {
+	out := make([]*ie.IE, 0, len(createdPDRs))
+	for _, createdPDR := range createdPDRs {
+		if pdrID, err := createdPDR.PDRID(); err == nil && pool.FindDownlinkNode(nodeID, pdrID) != nil {
+			continue
+		}
+		out = append(out, createdPDR)
+	}
+	return out
+}
+
 // CreatedFTEID is the F-TEID of one Created PDR, with the ID of the PDR that carries it.
 type CreatedFTEID struct {
 	PDRID     uint16
@@ -68,8 +83,12 @@ func CreatedFTEIDs(createdPDRs []*ie.IE) []CreatedFTEID {
 	return out
 }
 
-// ApplyCreatedFTEIDs stores the F-TEIDs of one establishment response on the uplink tunnels of the
-// UPF identified by nodeID, and returns the F-TEID whose address is to be advertised for that UPF.
+// ApplyCreatedFTEIDs stores the F-TEIDs of one establishment response on the tunnels of the UPF
+// identified by nodeID, and returns the F-TEID whose address is to be advertised for that UPF.
+//
+// The F-TEID of a downlink PDR goes to the downlink tunnel that owns it: a UPF receiving the
+// session's downlink over N9 assigns one (see context.DataPath.RefreshN9FARs). What follows is
+// about the uplink F-TEIDs, which are all the others.
 //
 // A tunnel takes the F-TEID of its own PDR. Every uplink PDR the SMF sends a UPF shares one CHOOSE ID
 // (uplinkTunnelChooseId), so the UPF may return the group's F-TEID on a single member PDR (TS 29.244
@@ -80,6 +99,20 @@ func CreatedFTEIDs(createdPDRs []*ie.IE) []CreatedFTEID {
 //
 // An error is returned when the F-TEID cannot be placed on any of the session's data paths.
 func ApplyCreatedFTEIDs(pool context.DataPathPool, nodeID context.NodeID, created []CreatedFTEID) (*ie.FTEIDFields, error) {
+	if len(created) == 0 {
+		return nil, nil
+	}
+	uplink := make([]CreatedFTEID, 0, len(created))
+	for _, c := range created {
+		if c.HavePDRID {
+			if node := pool.FindDownlinkNode(nodeID, c.PDRID); node != nil {
+				setTunnelFTEID(node.DownLinkTunnel, c.FTEID)
+				continue
+			}
+		}
+		uplink = append(uplink, c)
+	}
+	created = uplink
 	if len(created) == 0 {
 		return nil, nil
 	}
@@ -95,7 +128,7 @@ func ApplyCreatedFTEIDs(pool context.DataPathPool, nodeID context.NodeID, create
 			return nil, fmt.Errorf("UPF[%s] answered establishment but is not on any of this session's data paths",
 				nodeID.ResolveNodeIdToIp().String())
 		}
-		node.UpLinkTunnel.TEID = c.FTEID.TEID
+		setTunnelFTEID(node.UpLinkTunnel, c.FTEID)
 		applied[node] = c.FTEID
 	}
 
@@ -108,7 +141,7 @@ func ApplyCreatedFTEIDs(pool context.DataPathPool, nodeID context.NodeID, create
 				node.UpLinkTunnel == nil || len(node.UpLinkTunnel.PDR) == 0 {
 				continue
 			}
-			node.UpLinkTunnel.TEID = created[0].FTEID.TEID
+			setTunnelFTEID(node.UpLinkTunnel, created[0].FTEID)
 			applied[node] = created[0].FTEID
 		}
 	}
@@ -119,4 +152,32 @@ func ApplyCreatedFTEIDs(pool context.DataPathPool, nodeID context.NodeID, create
 		}
 	}
 	return created[0].FTEID, nil
+}
+
+// ApplyModifiedFTEIDs stores the F-TEIDs of one modification response on the tunnels that own their
+// PDRs: the uplink or downlink tunnel of a node whose UPF is identified by nodeID. A modification
+// creates PDRs on a session that already has tunnels on the UPF, so unlike ApplyCreatedFTEIDs it
+// places no F-TEID by fallback: one without a PDR that a tunnel owns would overwrite a tunnel whose
+// F-TEID is in use. It returns how many it stored.
+func ApplyModifiedFTEIDs(pool context.DataPathPool, nodeID context.NodeID, created []CreatedFTEID) int {
+	stored := 0
+	for _, c := range created {
+		if !c.HavePDRID {
+			continue
+		}
+		if node := pool.FindDownlinkNode(nodeID, c.PDRID); node != nil {
+			setTunnelFTEID(node.DownLinkTunnel, c.FTEID)
+			stored++
+		} else if node := pool.FindUplinkNode(nodeID, c.PDRID); node != nil {
+			setTunnelFTEID(node.UpLinkTunnel, c.FTEID)
+			stored++
+		}
+	}
+	return stored
+}
+
+// setTunnelFTEID gives tunnel the F-TEID its UPF assigned.
+func setTunnelFTEID(tunnel *context.GTPTunnel, fteid *ie.FTEIDFields) {
+	tunnel.TEID = fteid.TEID
+	tunnel.IPv4Address = fteid.IPv4Address
 }

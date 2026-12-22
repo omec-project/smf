@@ -7,7 +7,11 @@
 package context
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
+	"net"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,6 +29,11 @@ type GTPTunnel struct {
 
 	PDR  map[string]*PDR
 	TEID uint32
+	// IPv4Address is the address of the F-TEID the UPF assigned to this tunnel, with TEID, or nil
+	// while none has been assigned. A UPF chooses it (TS 29.244 clause 5.5.3) and it can differ from
+	// the address the SMF reaches the UPF's PFCP endpoint at, so the FAR of the UPF before it on the
+	// path sends there rather than to an address configured for the UPF.
+	IPv4Address net.IP
 }
 
 type DataPathNode struct {
@@ -418,15 +427,149 @@ func (dataPath *DataPath) FindNode(nodeID NodeID) *DataPathNode {
 
 // OwnsUplinkPDR reports whether pdrID is one of the PDRs of this node's uplink tunnel.
 func (node *DataPathNode) OwnsUplinkPDR(pdrID uint16) bool {
-	if node == nil || node.UpLinkTunnel == nil {
+	return node != nil && node.UpLinkTunnel.ownsPDR(pdrID)
+}
+
+// OwnsDownlinkPDR reports whether pdrID is one of the PDRs of this node's downlink tunnel.
+func (node *DataPathNode) OwnsDownlinkPDR(pdrID uint16) bool {
+	return node != nil && node.DownLinkTunnel.ownsPDR(pdrID)
+}
+
+func (tunnel *GTPTunnel) ownsPDR(pdrID uint16) bool {
+	if tunnel == nil {
 		return false
 	}
-	for _, pdr := range node.UpLinkTunnel.PDR {
+	for _, pdr := range tunnel.PDR {
 		if pdr != nil && pdr.PDRID == pdrID {
 			return true
 		}
 	}
 	return false
+}
+
+// configuredN9IP is the address of upf's N9 interface for the session's DNN in the configuration.
+// A UPF configured without one is an error, not a nil interface whose address is then read.
+func configuredN9IP(upf *UPF, smContext *SMContext) (net.IP, error) {
+	iface := upf.GetInterface(models.UPINTERFACETYPE_N9, smContext.Dnn)
+	if iface == nil {
+		return nil, fmt.Errorf("UPF[%s] has no N9 interface for DNN %q", upf.NodeID.ResolveNodeIdToIp(), smContext.Dnn)
+	}
+	return iface.IP(smContext.SelectedPDUSessionType)
+}
+
+// n9Address is where a FAR sends to reach tunnel: the address of the F-TEID its UPF assigned, once
+// it has, and otherwise configured, the address configured for that UPF's N9 interface.
+func n9Address(tunnel *GTPTunnel, configured net.IP) net.IP {
+	if ip := tunnel.IPv4Address.To4(); ip != nil {
+		return ip
+	}
+	return configured
+}
+
+// RefreshN9FARs points every FAR that forwards from one UPF of the path to the next over N9 at the
+// F-TEID the receiving UPF assigned to its end of the tunnel: the uplink FARs of a UPF at the uplink
+// tunnel of the UPF after it, and the downlink FARs at the downlink tunnel of the UPF before it.
+//
+// The UPFs choose those F-TEIDs (TS 29.244 clause 5.5.3) and return them only in their responses, so
+// a FAR built when the path was activated names a TEID of 0. A FAR whose tunnel has no F-TEID yet is
+// left alone. A downlink FAR given one starts forwarding: it was built buffering, as the session's
+// downlink must not go to TEID 0, and buffering for an idle UE is for the UPF that terminates N3,
+// not for one forwarding over N9.
+//
+// A FAR not yet installed is changed in place and goes out with its creation. The installed ones it
+// changes are marked for update and returned by node, for an update to that node's UPF.
+func (dataPath *DataPath) RefreshN9FARs() map[*DataPathNode][]*FAR {
+	changed := make(map[*DataPathNode][]*FAR)
+	for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+		if next := node.Next(); next != nil && node.UpLinkTunnel != nil {
+			for _, pdr := range sortedPDRs(node.UpLinkTunnel.PDR) {
+				if refreshN9FAR(pdr.FAR, next.UpLinkTunnel) {
+					changed[node] = append(changed[node], pdr.FAR)
+				}
+			}
+		}
+		if prev := node.Prev(); prev != nil && node.DownLinkTunnel != nil {
+			for _, pdr := range sortedPDRs(node.DownLinkTunnel.PDR) {
+				if refreshN9FAR(pdr.FAR, prev.DownLinkTunnel) {
+					changed[node] = append(changed[node], pdr.FAR)
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// refreshN9FAR points far at to's F-TEID, and reports whether it changed an installed FAR.
+func refreshN9FAR(far *FAR, to *GTPTunnel) bool {
+	if far == nil || far.ForwardingParameters == nil || far.ForwardingParameters.OuterHeaderCreation == nil ||
+		to == nil || to.TEID == 0 {
+		return false
+	}
+	ohc := far.ForwardingParameters.OuterHeaderCreation
+	ip := n9Address(to, ohc.Ipv4Address)
+	// Only a FAR buffering for want of this F-TEID starts forwarding. Any other action, such as a
+	// gate a PCC rule has closed, is the action the FAR is meant to have.
+	action := far.ApplyAction
+	if action.Buff {
+		action = ApplyAction{Forw: true}
+	}
+	if ohc.Teid == to.TEID && ohc.Ipv4Address.Equal(ip) && far.ApplyAction == action {
+		return false
+	}
+	ohc.Teid = to.TEID
+	ohc.Ipv4Address = ip
+	far.ApplyAction = action
+	if far.State != RULE_CREATE {
+		return false
+	}
+	far.State = RULE_UPDATE
+	return true
+}
+
+// sortedPDRs returns pdrs ordered by PDR ID, so what is built from them does not follow map order.
+func sortedPDRs(pdrs map[string]*PDR) []*PDR {
+	out := make([]*PDR, 0, len(pdrs))
+	for _, pdr := range pdrs {
+		if pdr != nil {
+			out = append(out, pdr)
+		}
+	}
+	slices.SortFunc(out, func(a, b *PDR) int { return cmp.Compare(a.PDRID, b.PDRID) })
+	return out
+}
+
+// FindDownlinkNode returns the node, across every path in the pool, whose UPF is configured with
+// nodeID and whose downlink tunnel owns pdrID, or nil if none does.
+func (dataPathPool DataPathPool) FindDownlinkNode(nodeID NodeID, pdrID uint16) *DataPathNode {
+	for _, key := range slices.Sorted(maps.Keys(dataPathPool)) {
+		path := dataPathPool[key]
+		if path == nil {
+			continue
+		}
+		for node := path.FirstDPNode; node != nil; node = node.Next() {
+			if node.UPF != nil && node.UPF.NodeID.Equal(nodeID) && node.OwnsDownlinkPDR(pdrID) {
+				return node
+			}
+		}
+	}
+	return nil
+}
+
+// FindUplinkNode returns the node, across every path in the pool, whose UPF is configured with
+// nodeID and whose uplink tunnel owns pdrID, or nil if none does.
+func (dataPathPool DataPathPool) FindUplinkNode(nodeID NodeID, pdrID uint16) *DataPathNode {
+	for _, key := range slices.Sorted(maps.Keys(dataPathPool)) {
+		path := dataPathPool[key]
+		if path == nil {
+			continue
+		}
+		for node := path.FirstDPNode; node != nil; node = node.Next() {
+			if node.UPF != nil && node.UPF.NodeID.Equal(nodeID) && node.OwnsUplinkPDR(pdrID) {
+				return node
+			}
+		}
+	}
+	return nil
 }
 
 // FindNode returns the node, across every path in the pool, that the establishment response from
@@ -779,15 +922,13 @@ func (dpNode *DataPathNode) ActivateUpLinkPdr(smContext *SMContext, defQER *QER,
 
 		if nextULDest := dpNode.Next(); nextULDest != nil {
 			nextULTunnel := nextULDest.UpLinkTunnel
-			iface := nextULTunnel.DestEndPoint.UPF.GetInterface(models.UPINTERFACETYPE_N9, smContext.Dnn)
-
-			if upIP, err := iface.IP(smContext.SelectedPDUSessionType); err != nil {
+			if upIP, err := configuredN9IP(nextULTunnel.DestEndPoint.UPF, smContext); err != nil {
 				logger.CtxLog.Errorf("activate UpLink PDR[%v] failed %v", name, err)
 				return err
 			} else {
 				ULFAR.ForwardingParameters.OuterHeaderCreation = &OuterHeaderCreation{
 					OuterHeaderCreationDescription: OuterHeaderCreationGtpUUdpIpv4,
-					Ipv4Address:                    upIP,
+					Ipv4Address:                    n9Address(nextULTunnel, upIP),
 					Teid:                           nextULTunnel.TEID,
 				}
 			}
@@ -797,8 +938,7 @@ func (dpNode *DataPathNode) ActivateUpLinkPdr(smContext *SMContext, defQER *QER,
 	return nil
 }
 
-func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER, defPrecedence uint32, dataPath *DataPath) error {
-	var iface *UPFInterfaceInfo
+func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER, defPrecedence uint32) error {
 	curDLTunnel := dpNode.DownLinkTunnel
 
 	ueIpAddr := ueIpAddressIE(smContext, dpNode.UPF)
@@ -819,6 +959,17 @@ func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER,
 
 		DLPDR.PDI.SourceInterface = SourceInterface{InterfaceValue: SourceInterfaceCore}
 		DLPDR.PDI.UEIPAddress = &ueIpAddr
+		// A UPF with one after it on the path receives the downlink from that UPF over N9, in a
+		// GTP-U tunnel the UPF after it can send to only once this one has assigned its F-TEID
+		// (TS 29.244 clause 5.5.3). See DataPath.RefreshN9FARs.
+		if !dpNode.IsAnchorUPF() {
+			DLPDR.PDI.LocalFTeid = &FTEID{
+				V4:       true,
+				Ch:       true,
+				Chid:     true,
+				ChooseId: downlinkTunnelChooseId,
+			}
+		}
 
 		DLFAR := DLPDR.FAR
 
@@ -841,9 +992,7 @@ func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER,
 				return fmt.Errorf("nextDLDest.UPF is nil")
 			}
 
-			iface = nextDLDest.UPF.GetInterface(models.UPINTERFACETYPE_N9, smContext.Dnn)
-
-			if upIP, err := iface.IP(smContext.SelectedPDUSessionType); err != nil {
+			if upIP, err := configuredN9IP(nextDLDest.UPF, smContext); err != nil {
 				logger.CtxLog.Errorf("activate Downlink PDR[%v] failed %v", name, err)
 				return err
 			} else {
@@ -851,16 +1000,16 @@ func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER,
 					DestinationInterface: DestinationInterface{InterfaceValue: DestinationInterfaceAccess},
 					OuterHeaderCreation: &OuterHeaderCreation{
 						OuterHeaderCreationDescription: OuterHeaderCreationGtpUUdpIpv4,
-						Ipv4Address:                    upIP,
+						Ipv4Address:                    n9Address(nextDLTunnel, upIP),
 						Teid:                           nextDLTunnel.TEID,
 					},
 				}
 			}
 		} else {
+			// The node with no previous one is the one facing the access network, and each of its
+			// downlink PDRs forwards there through its own FAR. Reading the PDR named "default"
+			// instead found none on a path activated under PCC rules, which name a PDR per rule.
 			if anIP := smContext.Tunnel.ANInformation.IPAddress; anIP != nil {
-				ANUPF := dataPath.FirstDPNode
-				DefaultDLPDR := ANUPF.DownLinkTunnel.PDR["default"] // TODO: Iterate over all PDRs
-				DLFAR := DefaultDLPDR.FAR
 				DLFAR.ForwardingParameters = new(ForwardingParameters)
 				DLFAR.ForwardingParameters.DestinationInterface.InterfaceValue = DestinationInterfaceAccess
 				DLFAR.ForwardingParameters.NetworkInstance = []byte(smContext.Dnn)
@@ -929,7 +1078,7 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(smContext *SMContext, precedence 
 
 		// Setup DownLink PDR
 		if curDataPathNode.DownLinkTunnel != nil {
-			if err := curDataPathNode.ActivateDlLinkPdr(smContext, defQER, precedence, dataPath); err != nil {
+			if err := curDataPathNode.ActivateDlLinkPdr(smContext, defQER, precedence); err != nil {
 				logger.CtxLog.Errorf("activate DlLink PDR error %v", err.Error())
 			}
 		}

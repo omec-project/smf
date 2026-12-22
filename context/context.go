@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -67,9 +68,15 @@ type SMFContext struct {
 	// Now only "IPv4" supported
 	// TODO: support "IPv6", "IPv4v6", "Ethernet"
 	SupportedPDUSessionType string
-	UeRoutingManager        *UERoutingManager
-	DrsmCtxts               DrsmCtxts
-	EnterpriseList          *map[string]string // map to contain slice-name:enterprise-name
+	// UeRoutingManager holds the pre-configured paths of the UE routing configuration, built
+	// against the current user plane topology. It is set once, by InitSMFUERouting, and its
+	// paths are rebuilt whenever the topology changes. They are templates: each PDU session is
+	// given a copy of its own by GetPath.
+	UeRoutingManager *UERoutingManager
+	// ueRoutingConfig is the UE routing configuration the paths are rebuilt from.
+	ueRoutingConfig *factory.RoutingConfig
+	DrsmCtxts       DrsmCtxts
+	EnterpriseList  *map[string]string // map to contain slice-name:enterprise-name
 
 	NfStatusSubscriptions sync.Map // map[NfInstanceID]models.NrfSubscriptionData.SubscriptionId
 	PodIp                 string
@@ -306,22 +313,75 @@ func InitSMFUERouting(routingConfig *factory.RoutingConfig) {
 		return
 	}
 
-	logger.CtxLog.Infof("ue routing config Info: Version[%s] Description[%s]",
-		routingConfig.Info.Version, routingConfig.Info.Description)
+	if info := routingConfig.Info; info != nil {
+		logger.CtxLog.Infof("ue routing config Info: Version[%s] Description[%s]", info.Version, info.Description)
+	}
 
-	routingManager := NewUERoutingManager()
+	smfContext.Lock()
+	defer smfContext.Unlock()
+	smfContext.ueRoutingConfig = routingConfig
+	smfContext.UeRoutingManager = NewUERoutingManager()
+	// The topology normally arrives later, from the configuration service, and UpdateSmfContext
+	// builds the paths then. Building here covers a topology that is already present.
+	smfContext.rebuildUERoutingLocked()
+}
 
-	for _, routingInfo := range routingConfig.UERoutingInfo {
+// rebuildUERoutingLocked builds the pre-configured paths of the UE routing configuration against
+// the current user plane topology and replaces those the routing manager holds. The topology is
+// supplied, and can change, at runtime, so paths built against an earlier one may name a UPF
+// that has since gone, or miss one that has since come. A session already established keeps the
+// paths it was given; a new one gets the rebuilt paths. The caller holds the context write lock.
+func (smfCtxt *SMFContext) rebuildUERoutingLocked() {
+	if !smfCtxt.ULCLSupport || smfCtxt.ueRoutingConfig == nil || smfCtxt.UeRoutingManager == nil {
+		return
+	}
+	routingInfos := smfCtxt.ueRoutingConfig.UERoutingInfo
+	upi := smfCtxt.UserPlaneInformation
+	pathPool := make(map[string]*UEPreConfigPaths)
+	defer func() { smfCtxt.UeRoutingManager.replace(pathPool) }()
+
+	if len(routingInfos) == 0 {
+		logger.CtxLog.Warnln("ULCL is enabled but the UE routing configuration lists no subscriber: the uplink classifier is inactive")
+		return
+	}
+	var configuredUPFs []string
+	if upi != nil {
+		for name, node := range upi.UPNodes {
+			if node != nil && node.Type == UPNODE_UPF {
+				configuredUPFs = append(configuredUPFs, name)
+			}
+		}
+		slices.Sort(configuredUPFs)
+	}
+	if len(configuredUPFs) == 0 {
+		logger.CtxLog.Infof("ULCL is enabled: the pre-configured paths of %d subscriber(s) are built once the user plane is configured", len(routingInfos))
+		return
+	}
+
+	for _, routingInfo := range routingInfos {
+		if routingInfo == nil {
+			continue
+		}
 		supi := routingInfo.SUPI
-		uePreConfigPaths, err := NewUEPreConfigPaths(supi, routingInfo.PathList)
+		uePreConfigPaths, err := NewUEPreConfigPaths(upi, supi, routingInfo.PathList)
 		if err != nil {
 			logger.CtxLog.Warnf("failed to initialize pre-config paths for SUPI %s: %v", supi, err)
 			continue
 		}
-		routingManager.AddPath(supi, uePreConfigPaths)
+		pathPool[supi] = uePreConfigPaths
 	}
 
-	smfContext.UeRoutingManager = routingManager
+	switch built := len(pathPool); {
+	case built == 0:
+		logger.CtxLog.Errorf("ULCL is enabled but the pre-configured paths of none of the %d subscriber(s) "+
+			"could be built against the configured UPFs %v: the uplink classifier is inactive",
+			len(routingInfos), configuredUPFs)
+	case built < len(routingInfos):
+		logger.CtxLog.Warnf("ULCL is enabled: built the pre-configured paths of %d of %d subscriber(s); "+
+			"the others are served without the uplink classifier", built, len(routingInfos))
+	default:
+		logger.CtxLog.Infof("ULCL is enabled: built the pre-configured paths of %d subscriber(s)", built)
+	}
 }
 
 func SMF_Self() *SMFContext {
@@ -349,6 +409,7 @@ func (smfCtxt *SMFContext) clearLocked() {
 		smfCtxt.UserPlaneInformation = &UserPlaneInformation{}
 	}
 	smfCtxt.UserPlaneInformation.Reset()
+	smfCtxt.rebuildUERoutingLocked()
 }
 
 func buildSnssaiSmfInfo(sm *nfConfigApi.SessionManagement, staticIpInfo []factory.StaticIpInfo) SnssaiSmfInfo {
@@ -419,6 +480,7 @@ func UpdateSmfContext(smContext *SMFContext, newConfig []nfConfigApi.SessionMana
 		return fmt.Errorf("failed to build updated UserPlaneInformation from session management config")
 	}
 	smContext.UserPlaneInformation = updatedUserPlaneInfo
+	smContext.rebuildUERoutingLocked()
 
 	var snssaiInfos []SnssaiSmfInfo
 	for _, sm := range newConfig {

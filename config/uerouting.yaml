@@ -2,6 +2,10 @@
 # Copyright 2019 free5GC.org
 #
 # SPDX-License-Identifier: Apache-2.0
+#
+# Used only when `ulcl` is set in the SMF configuration. The first path of a SUPI is its session's
+# default path. An uplink classifier is inserted to add a further path only for a session whose
+# user plane rules are the default ones: a session under PCC rules keeps its default path.
 info:
   version: 1.0.0
   description: Routing information for UE
@@ -11,13 +15,13 @@ ueRoutingInfo: # the list of UE routing information
     PathList: # the pre-config paths for this SUPI
       - DestinationIP: 60.60.0.101 # the destination IP address on Data Network (DN)
         # the order of UPF nodes in this path. We use the UPF's name to represent each UPF node.
-        # The UPF's name should be consistent with smfcfg.yaml
+        # The UPF's name is its hostname as configured in the WebConsole session management config
         UPF: !!seq
           - BranchingUPF
           - AnchorUPF1
       - DestinationIP: 60.60.0.103 # the destination IP address on Data Network (DN)
         # the order of UPF nodes in this path. We use the UPF's name to represent each UPF node.
-        # The UPF's name should be consistent with smfcfg.yaml
+        # The UPF's name is its hostname as configured in the WebConsole session management config
         UPF: !!seq
           - BranchingUPF
           - AnchorUPF2
@@ -26,13 +30,13 @@ ueRoutingInfo: # the list of UE routing information
     PathList: # the pre-config paths for this SUPI
       - DestinationIP: 10.0.0.10 # the destination IP address on Data Network (DN)
         # the order of UPF nodes in this path. We use the UPF's name to represent each UPF node.
-        # The UPF's name should be consistent with smfcfg.yaml
+        # The UPF's name is its hostname as configured in the WebConsole session management config
         UPF: !!seq
           - BranchingUPF
           - AnchorUPF1
       - DestinationIP: 10.0.0.11 # the destination IP address on Data Network (DN)
         # the order of UPF nodes in this path. We use the UPF's name to represent each UPF node.
-        # The UPF's name should be consistent with smfcfg.yaml
+        # The UPF's name is its hostname as configured in the WebConsole session management config
         UPF: !!seq
           - BranchingUPF
           - AnchorUPF2

@@ -69,6 +69,12 @@ type FTEID struct {
 // value serves every tunnel.
 const uplinkTunnelChooseId uint8 = 1
 
+// downlinkTunnelChooseId is the CHOOSE ID the downlink PDRs of a tunnel carry on a UPF that receives
+// the session's downlink over N9, from the UPF after it on the path, so that the UPF assigns them one
+// F-TEID of their own, apart from the uplink tunnel's, for the UPF after it to send to. The UPF at
+// the end of a path receives its downlink on N6 and the PDRs there request no F-TEID.
+const downlinkTunnelChooseId uint8 = 2
+
 type UEIPAddress struct {
 	Ipv4Address              net.IP
 	Ipv6Address              net.IP

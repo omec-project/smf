@@ -223,6 +223,13 @@ type SMContext struct {
 	// the answer arriving then is the revert's.
 	RevertOwed atomic.Bool `json:"-" yaml:"-" bson:"-"`
 
+	// N9UpdateOwed is whether the create waits on SBIPFCPCommunicationChan for the answer to an
+	// update of the FARs between the UPFs of its paths, which it sends once their establishment
+	// responses have told it the F-TEIDs those FARs forward to (see DataPath.RefreshN9FARs). The
+	// session is still create-pending meanwhile, a state in which the modification response handlers
+	// otherwise answer nothing. Set and cleared by the create, which sends nothing else meanwhile.
+	N9UpdateOwed atomic.Bool `json:"-" yaml:"-" bson:"-"`
+
 	// RevertFailed is set, for good, when a revert could not put the user plane back: the session
 	// enforces parameters its UE was never told about, and no modification is started on it again.
 	// The failure also marks the session SmStatePfcpRelease, but that mark cannot be relied on: a
@@ -731,6 +738,14 @@ func (smContext *SMContext) WaitForOwedRevert() {
 		}
 		<-owed
 	}
+}
+
+// AwaitsModificationAnswer reports whether an exchange waits on SBIPFCPCommunicationChan for the
+// answer to a modification: a policy or N2 update in SmStatePfcpModify, an owed revert, or the
+// create's update of the FARs between its UPFs. The modification response handlers deliver their
+// answer, and an awaited request's send failure its timeout, only while one does.
+func (smContext *SMContext) AwaitsModificationAnswer() bool {
+	return smContext.CurrentState() == SmStatePfcpModify || smContext.RevertOwed.Load() || smContext.N9UpdateOwed.Load()
 }
 
 // CurrentState returns the session's state. It is safe without SMLock; see stateLock.
