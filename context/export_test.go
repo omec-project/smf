@@ -86,12 +86,6 @@ func SetStoredCheckInterval(d time.Duration) (restore func()) {
 	return func() { storedCheckInterval = prev }
 }
 
-// HoldsQER reports whether the QER with this identifier is still allocated from the UPF's pool.
-func (upf *UPF) HoldsQER(qerID uint32) bool {
-	_, ok := upf.qerPool.Load(qerID)
-	return ok
-}
-
 // HoldsBAR reports whether the BAR with this identifier is still allocated from the UPF's pool.
 func (upf *UPF) HoldsBAR(barID uint8) bool {
 	_, ok := upf.barPool.Load(barID)

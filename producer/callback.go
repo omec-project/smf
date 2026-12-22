@@ -1809,13 +1809,9 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 					if !freeIDs {
 						continue
 					}
-					if err := node.UPF.RemovePDR(pdr); err != nil {
-						smContext.SubPduSessLog.Warnf("returning PDR %d to the pool: %v", pdr.PDRID, err)
-					}
+					node.UPF.RemovePDR(pdr)
 					if pdr.FAR != nil && removedFAR[pdr.FAR] {
-						if err := node.UPF.RemoveFAR(pdr.FAR); err != nil {
-							smContext.SubPduSessLog.Warnf("returning FAR %d to the pool: %v", pdr.FAR.FARID, err)
-						}
+						node.UPF.RemoveFAR(pdr.FAR)
 					}
 				}
 			}
@@ -1838,7 +1834,7 @@ func takeBackUnapplied(smContext *smfContext.SMContext, err error) {
 	discardBuiltRules(smContext, addedPccRules(smContext))
 }
 
-// discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR and FAR identifiers, of
+// discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR, FAR and QER identifiers, of
 // added, the rules an update adds, for a modification or revert the user plane does not hold.
 // BuildPfcpParam makes them in the tunnels before anything is sent, and a rule the user plane never
 // received would otherwise stay in the maps restoration re-installs from. The caller holds SMLock.
@@ -1848,9 +1844,18 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 	}
 
 	discarded := &pfcpParam{}
+	// By UPF and identifier, since both directions' PDRs carry the session QER.
+	discardedQERs := map[*smfContext.UPF]map[uint32]*smfContext.QER{}
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		// The build makes the added rule's PDRs on every node of the path, not only the first.
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			if node.UPF == nil {
+				continue
+			}
+			if discardedQERs[node.UPF] == nil {
+				discardedQERs[node.UPF] = map[uint32]*smfContext.QER{}
+			}
+
 			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
 				if tunnel == nil {
 					continue
@@ -1866,6 +1871,11 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 					if pdr.FAR != nil {
 						discarded.removeFAR = append(discarded.removeFAR, pdr.FAR)
 					}
+					for _, qer := range pdr.QER {
+						if qer != nil {
+							discardedQERs[node.UPF][qer.QERID] = qer
+						}
+					}
 				}
 			}
 		}
@@ -1873,4 +1883,39 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 
 	// Built for this modification, so this start allocated them, whatever the session's origin.
 	forgetRemovedRules(smContext, discarded, true)
+	freeUncarriedQERs(smContext, discardedQERs)
+}
+
+// freeUncarriedQERs returns to each UPF's pool the identifiers of those of its qers that no PDR left in
+// the session's tunnels carries. Unlike a withdrawn rule's, whose flow QERs forgetRemovedRules leaves
+// allocated, a discarded rule's are on no user plane, and with its PDRs gone the session's release no
+// longer finds them. The session QER stays, on the PDRs of the rules that remain, unless it was built
+// for the discarded ones alone. Matched by identifier, as in sessionQERs. The caller holds SMLock.
+func freeUncarriedQERs(smContext *smfContext.SMContext, qers map[*smfContext.UPF]map[uint32]*smfContext.QER) {
+	for _, dataPath := range smContext.Tunnel.DataPathPool {
+		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+				if tunnel == nil {
+					continue
+				}
+
+				for _, pdr := range tunnel.PDR {
+					if pdr == nil {
+						continue
+					}
+					for _, qer := range pdr.QER {
+						if qer != nil {
+							delete(qers[node.UPF], qer.QERID)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for upf, uncarried := range qers {
+		for _, qer := range uncarried {
+			upf.RemoveQER(qer)
+		}
+	}
 }

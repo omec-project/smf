@@ -59,9 +59,9 @@ var associationWaitTimeout = 60 * time.Second
 var enumerationWindow = 30 * time.Second
 
 // ruleExchangeWaitTimeout bounds how long a run comes back to a session whose policy update has a
-// PFCP request out, from when it first found it so. The native transport ends such an exchange within
-// its retries, about ten seconds, so there the bound is met only by an exchange that is stuck. The
-// adapter's POST has a 30 s timeout of its own, so there a hung POST can meet it.
+// PFCP request out, or a revert owed, from when it first found it so. The native transport ends such an
+// exchange within its retries, about ten seconds, so there the bound is met only by an exchange that is
+// stuck. The adapter's POST has a 30 s timeout of its own, so there a hung POST can meet it.
 var ruleExchangeWaitTimeout = 30 * time.Second
 
 // lockAcquireTimeout bounds how long restoration waits for one session's lock. Long enough to ride
@@ -370,7 +370,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 				// noticed once. One found busy when the run comes back is still waited for: an accepted
 				// update goes on to hold the lock while its Command is handed to the AMF.
 				if !waited {
-					smContext.SubPfcpLog.Infof("a policy update's PFCP exchange is out; restoring the session once it is over")
+					smContext.SubPfcpLog.Infof("a policy update's PFCP exchange is out or its revert is owed; restoring the session once it is over")
 					waitUntil[smContext] = time.Now().Add(ruleExchangeWaitTimeout)
 				}
 				if time.Now().Before(waitUntil[smContext]) {
@@ -518,7 +518,7 @@ const (
 	reissueSkipped  reissueOutcome = iota // not to be restored
 	reissueBusy                           // its lock was not to be had; only a deferred session is tried again
 	reissueSent                           // its establishment was sent
-	reissueDeferred                       // a policy update's PFCP exchange is out; to be tried again after it
+	reissueDeferred                       // a policy update's PFCP exchange is out, or its revert owed; to be tried again after it
 )
 
 // reissue clears the remote session identifier for this node and re-runs the ordinary activation.
@@ -580,7 +580,12 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	// establishment, or the modification SendPFCPRules sends the session's other user planes, could
 	// install rules that the answer then takes back: the user plane would enforce them with the SMF
 	// holding no record to withdraw them by. The run tries the session again once the exchange is over.
-	if smContext.RuleExchangeOut {
+	//
+	// Nor while a revert is owed, which it is from the abandonment, before the revert is built. The
+	// abandoned rules are still in the tunnels, so the establishment would install them again, and it
+	// clears the remote SEID: a revert built before the node answered would carry SEID 0, be refused as
+	// naming no session (TS 29.244 clause 6.3.3.3), and leave the session marked RevertFailed for good.
+	if smContext.RuleExchangeOut || smContext.RevertOwed.Load() {
 		return reissueDeferred
 	}
 
@@ -601,10 +606,10 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	// Sessions still being established (RemoteSEID==0 and not ClearedByRestoration) are excluded from
 	// enumeration, so we should not steal a response that a first-time establishment is awaiting.
 	//
-	// Nor while a modification or a revert is awaited. A verdict is queued only for the request a
-	// session waits on, so what the channel holds then is that request's answer, queued before its
-	// waiter has read it: taken here, the waiter waits for good.
-	if smContext.CurrentState() != context.SmStatePfcpModify && !smContext.RevertOwed.Load() {
+	// Nor while a modification is awaited. A verdict is queued only for the request a session waits on,
+	// so what the channel holds then is that request's answer, queued before its waiter has read it:
+	// taken here, the waiter waits for good. A session awaiting a revert was deferred above.
+	if smContext.CurrentState() != context.SmStatePfcpModify {
 		select {
 		case <-smContext.SBIPFCPCommunicationChan:
 			smContext.SubPfcpLog.Debugf("discarded an unconsumed PFCP response from an earlier restoration")

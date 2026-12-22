@@ -220,7 +220,8 @@ type SMContext struct {
 	// revert leaves the state alone: a NAS or NGAP handler that started it from inside a transaction
 	// has its state machine set a state after it returns, possibly while the exchange is out or
 	// after it has finished. Nothing else for the session is in flight while a revert is owed, so
-	// the answer arriving then is the revert's.
+	// the answer arriving then is the revert's. A restoration leaves the session alone while one is
+	// owed, as it does while RuleExchangeOut is set.
 	RevertOwed atomic.Bool `json:"-" yaml:"-" bson:"-"`
 
 	// RuleExchangeOut is true while the PFCP exchange of a network-requested modification, or of the

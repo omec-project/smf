@@ -304,3 +304,159 @@ func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
 		})
 	}
 }
+
+// The identifiers of a rule taken back are returned whether or not the UPF is associated. A restarted UPF
+// refuses the modification while it is yet to re-associate, and the rule's PDRs leave the tunnels then
+// like at any other time: nothing would return their identifiers later.
+func TestARuleTakenBackFromAnUnassociatedUPFReturnsItsIdentifiers(t *testing.T) {
+	originalPfcp := sendPfcpSessionModifyReq
+	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+
+	s := newTwoRuleSession(t, false)
+	s.withPfcpContext()
+	upf := s.anchor().UPF
+	var added []*smf_context.PDR
+	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+		for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+			if pdr := tunnel.PDR[addedRuleID]; pdr != nil {
+				added = append(added, pdr)
+			}
+		}
+		upf.UPFStatus = smf_context.NotAssociated // its restart is noticed while the request is out
+		return modificationFailures[0].failure
+	}
+
+	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
+		t.Fatal("a refused modification was reported as applied")
+	}
+	if len(added) != 2 {
+		t.Fatalf("the modification built %d PDRs for the added rule, want its uplink and downlink PDRs", len(added))
+	}
+	for _, pdr := range added {
+		if upf.HoldsPDR(pdr.PDRID) {
+			t.Errorf("PDR %d of the rule taken back was not returned to the pool", pdr.PDRID)
+		}
+		if upf.HoldsFAR(pdr.FAR.FARID) {
+			t.Errorf("FAR %d of the rule taken back was not returned to the pool", pdr.FAR.FARID)
+		}
+	}
+}
+
+// A restoration leaves the session alone from the abandonment of a modification, not only from when its
+// revert is sent. In between, the abandoned rules are still in the tunnels, and an establishment sent
+// then would install them and leave the revert no remote SEID to address.
+func TestARestorationWaitsForARevertThatIsOwed(t *testing.T) {
+	originalPfcp, originalN1N2, originalRestore := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg, restoreUserPlaneAsync
+	t.Cleanup(func() {
+		sendPfcpSessionModifyReq, sendQosN1N2TransferMsg, restoreUserPlaneAsync = originalPfcp, originalN1N2, originalRestore
+	})
+
+	s := newTwoRuleSession(t, false)
+	s.withPfcpContext()
+	s.withConnection(true)
+	s.sm.SubPfcpLog = zap.NewNop().Sugar()
+	const remoteSEID = 7
+	s.sm.PFCPContext[upfNodeIP].RemoteSEID = remoteSEID
+
+	var seids []uint64
+	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
+		seids = append(seids, sm.PFCPContext[upfNodeIP].RemoteSEID)
+		return nil
+	}
+	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return nil }
+	// The revert is held back, as its goroutine is until it is scheduled and has the lock.
+	var revert func()
+	restoreUserPlaneAsync = func(sm *smf_context.SMContext, abandoned *qos.PolicyUpdate) {
+		revert = func() { restoreUserPlane(sm, abandoned) }
+	}
+
+	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err != nil {
+		t.Fatalf("ApplyModification: %v", err)
+	}
+	s.sm.SMLock.Lock()
+	abandonModificationUnderLock(s.sm, "n1_reject", "ue_refused")
+	s.sm.SMLock.Unlock()
+	if revert == nil {
+		t.Fatal("the abandoned modification started no revert")
+	}
+
+	if got := reissue(s.sm, upfNodeIP); got != reissueDeferred {
+		t.Errorf("restoring the session while its revert is owed gave outcome %d, want it deferred", got)
+	}
+	revert()
+	if len(seids) != 2 || seids[1] != remoteSEID {
+		t.Errorf("the modification and its revert were addressed to SEIDs %v, want both to %d", seids, remoteSEID)
+	}
+	for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+		if _, held := tunnel.PDR[addedRuleID]; held {
+			t.Error("the abandoned rule's PDR is in the tunnel a restoration installs from")
+		}
+	}
+
+	// With no activated path, nothing is posted to the network.
+	s.sm.Tunnel.DataPathPool[1].Activated = false
+	if got := reissue(s.sm, upfNodeIP); got != reissueSent {
+		t.Errorf("restoring the session after the revert gave outcome %d, want it sent", got)
+	}
+}
+
+// A rule taken back returns the identifiers of the QERs only it carried: its PDRs are gone from the
+// tunnels, so the session's release no longer finds them. The session QER, which the rules that remain
+// carry, and those rules' own flow QERs stay allocated -- also in a session read back from the datastore,
+// where each PDR holds its own copy of them. A session QER built for the rule alone goes with it. A
+// modification that went unanswered keeps them all, as the user plane may hold them.
+func TestARuleTakenBackReturnsTheQERsOnlyItCarried(t *testing.T) {
+	for _, session := range []struct {
+		name              string
+		restored, emptied bool
+		built             int // the QERs built for the added rule
+	}{
+		{"established rules remain", false, false, 2},
+		{"restored from the datastore", true, false, 2},
+		{"no other rule on the node", false, true, 3},
+	} {
+		for _, tc := range modificationFailures {
+			t.Run(session.name+", "+tc.name, func(t *testing.T) {
+				originalPfcp := sendPfcpSessionModifyReq
+				t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+
+				s := newTwoRuleSession(t, session.restored)
+				s.withPfcpContext()
+				if session.emptied {
+					s.emptyNode()
+				}
+				established := []*smf_context.QER{s.sessQER, s.allowULQER, s.allowDLQER, s.cirULQER, s.cirDLQER}
+				built := map[uint32]bool{}
+				sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+					for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+						for _, qer := range tunnel.PDR[addedRuleID].QER {
+							built[qer.QERID] = true
+						}
+					}
+					for _, qer := range established {
+						delete(built, qer.QERID)
+					}
+					return tc.failure
+				}
+
+				if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
+					t.Fatal("a failed modification was reported as applied")
+				}
+				if len(built) != session.built {
+					t.Fatalf("the modification built QERs %v for the added rule, want %d", built, session.built)
+				}
+				upf := s.anchor().UPF
+				for id := range built {
+					if held := upf.HoldsQER(id); held == tc.notHeld {
+						t.Errorf("QER %d built for the added rule is allocated: %v, want %v", id, held, !tc.notHeld)
+					}
+				}
+				for _, qer := range established {
+					if !upf.HoldsQER(qer.QERID) {
+						t.Errorf("QER %d of the established rules was returned to the pool", qer.QERID)
+					}
+				}
+			})
+		}
+	}
+}

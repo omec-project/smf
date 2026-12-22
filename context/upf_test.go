@@ -56,3 +56,43 @@ func TestAPccRuleWithANegativePrecedenceBuildsAPDRWithNone(t *testing.T) {
 		}
 	}
 }
+
+// A rule's identifiers go back to the UPF's pools whether or not the UPF is associated: a session can be
+// released, or a rule taken back, after the UPF's restart is noticed and before it re-associates, and
+// nothing returns them later.
+func TestAnUnassociatedUPFTakesItsIdentifiersBack(t *testing.T) {
+	upf := NewUPF(NewNodeID("10.40.0.1"), nil)
+	t.Cleanup(func() { RemoveUPFNodeByNodeID(upf.NodeID) })
+	upf.UPFStatus = AssociatedSetUpSuccess
+	pdr, err := upf.AddPDR()
+	if err != nil {
+		t.Fatalf("AddPDR: %v", err)
+	}
+	bar, err := upf.AddBAR()
+	if err != nil {
+		t.Fatalf("AddBAR: %v", err)
+	}
+	qer, err := upf.AddQER()
+	if err != nil {
+		t.Fatalf("AddQER: %v", err)
+	}
+
+	upf.UPFStatus = NotAssociated
+	upf.RemovePDR(pdr)
+	upf.RemoveFAR(pdr.FAR)
+	upf.RemoveBAR(bar)
+	upf.RemoveQER(qer)
+
+	if upf.HoldsPDR(pdr.PDRID) {
+		t.Errorf("PDR %d is still allocated", pdr.PDRID)
+	}
+	if upf.HoldsFAR(pdr.FAR.FARID) {
+		t.Errorf("FAR %d is still allocated", pdr.FAR.FARID)
+	}
+	if upf.HoldsBAR(bar.BARID) {
+		t.Errorf("BAR %d is still allocated", bar.BARID)
+	}
+	if upf.HoldsQER(qer.QERID) {
+		t.Errorf("QER %d is still allocated", qer.QERID)
+	}
+}
