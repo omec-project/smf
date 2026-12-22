@@ -56,6 +56,7 @@ type decidedPolicy struct {
 	pccRules  map[string]*models.PccRule
 	qosData   map[string]*models.QosData
 	tcData    map[string]*models.TrafficControlData
+	chgData   map[string]*models.ChargingData
 	sessRules map[string]*models.SessionRule
 }
 
@@ -66,6 +67,7 @@ func policyDecidedBy(decision *models.SmPolicyDecision, committed *SmCtxtPolicyD
 		pccRules:  withDecided(committed.SmCtxtPccRules.PccRules, decision.GetPccRules(), (*models.PccRule).GetPccRuleId),
 		qosData:   withDecided(committed.SmCtxtQosData.QosData, decision.GetQosDecs(), (*models.QosData).GetQosId),
 		tcData:    withDecided(committed.SmCtxtTCData.TrafficControlData, decision.GetTraffContDecs(), (*models.TrafficControlData).GetTcId),
+		chgData:   withDecided(committed.SmCtxtChargingData.ChargingData, decision.GetChgDecs(), (*models.ChargingData).GetChgId),
 		sessRules: withDecided(committed.SmCtxtSessionRules.SessionRules, decision.GetSessRules(), (*models.SessionRule).GetSessRuleId),
 	}
 }
@@ -83,4 +85,16 @@ func withDecided[T any](committed, decided map[string]*T, id func(*T) string) ma
 	}
 
 	return entries
+}
+
+// DecidedChargingData is the charging data called name once decision is applied to committed.
+func DecidedChargingData(decision *models.SmPolicyDecision, committed *SmCtxtPolicyData, name string) *models.ChargingData {
+	if chgData, ok := decision.GetChgDecs()[name]; ok {
+		if chgData.GetChgId() == "" {
+			return nil
+		}
+		return chgData
+	}
+
+	return committed.SmCtxtChargingData.ChargingData[name]
 }

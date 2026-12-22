@@ -15,6 +15,7 @@ type PolicyUpdate struct {
 	PccRuleUpdate  *PccRulesUpdate
 	QosFlowUpdate  *QosFlowsUpdate
 	TCUpdate       *TrafficControlUpdate
+	ChgDataUpdate  *ChargingDataUpdate
 	CondDataUpdate *CondDataUpdate
 
 	// OrphanedFlows are the QoS flows left without a PCC rule by a decision that deletes their rules or
@@ -138,8 +139,8 @@ func (obj *SmCtxtPolicyData) Initialize() {
 
 // ChangesNothing reports whether the update, computed against the committed policy, leaves
 // everything the UE, the radio and the user plane carry as it is: no PCC rule, QoS flow, traffic
-// control or condition data added, modified or deleted, no session rule added or deleted, and no
-// change to the session rule in force.
+// control, charging or condition data added, modified or deleted, no session rule added or deleted,
+// and no change to the session rule in force.
 //
 // A PCF can repeat what the session already has. The IMS AF does it on every re-authorization of a
 // call, re-sending the voice PCC rule and its QoS data unchanged. Before an acknowledged
@@ -174,7 +175,28 @@ func (u *PolicyUpdate) ChangesNothing() bool {
 		return false
 	}
 
+	if u.ChgDataUpdate.changes() {
+		return false
+	}
+
 	return true
+}
+
+// ChangesOnlyCharging reports whether the update changes the charging data in force, or the
+// charging data established rules refer to, and nothing else. The UE and the radio carry no charging
+// data; the user plane's URRs follow it only when a rule's rating group changes.
+func (u *PolicyUpdate) ChangesOnlyCharging() bool {
+	if u == nil {
+		return false
+	}
+	rules, references := u.PccRuleUpdate.withoutChargingOnly()
+	if !u.ChgDataUpdate.changes() && !references {
+		return false
+	}
+	withoutCharging := *u
+	withoutCharging.ChgDataUpdate = nil
+	withoutCharging.PccRuleUpdate = rules
+	return withoutCharging.ChangesNothing()
 }
 
 // BuildSmPolicyUpdate is the update a decision of the PCF makes to the committed policy. An entry
@@ -211,6 +233,9 @@ func buildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *mode
 
 	// Traffic Control Data update
 	update.TCUpdate = GetTrafficControlUpdate(smPolicyDecision.GetTraffContDecs(), smCtxtPolData.SmCtxtTCData.TrafficControlData)
+
+	// Charging Data update
+	update.ChgDataUpdate = GetChargingDataUpdate(smPolicyDecision.GetChgDecs(), smCtxtPolData.SmCtxtChargingData.ChargingData)
 
 	// Condition Data update
 	update.CondDataUpdate = GetConditionDataUpdate(smPolicyDecision.GetConds(), smCtxtPolData.SmCtxtCondData.CondData)
@@ -271,6 +296,11 @@ func CommitSmPolicyDecision(smCtxtPolData *SmCtxtPolicyData, smPolicyUpdate *Pol
 	// Update Traffic Control data
 	if smPolicyUpdate.TCUpdate != nil {
 		CommitTrafficControlUpdate(smCtxtPolData, smPolicyUpdate.TCUpdate)
+	}
+
+	// Update Charging Data
+	if smPolicyUpdate.ChgDataUpdate != nil {
+		CommitChargingDataUpdate(smCtxtPolData, smPolicyUpdate.ChgDataUpdate)
 	}
 
 	// Update Condition Data

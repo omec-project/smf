@@ -290,7 +290,7 @@ func TestSendPfcpSessionModificationRequest(t *testing.T) {
 		Conn: conn,
 	})
 
-	err = message.SendPfcpSessionModificationRequest(upNodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, 8806)
+	err = message.SendPfcpSessionModificationRequest(upNodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, nil, nil, 8806)
 	if err != nil {
 		t.Errorf("error sending PFCP Session Modification Request: %v", err)
 	}
@@ -601,7 +601,7 @@ func TestAModificationTheUserPlaneNeverAnswersAnswersItsWaiter(t *testing.T) {
 	upNodeID, smContext, port := unansweredUserPlane(t, context.SmStatePfcpModify)
 
 	if err := message.SendAwaitedPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
@@ -622,7 +622,7 @@ func TestAModificationThatCouldNotBeWrittenAnswersItsWaiterAsNotSent(t *testing.
 	_ = udp.GetServer().Conn.Close()
 
 	if err := message.SendAwaitedPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not handed to its transaction: %v", err)
 	}
 
@@ -661,7 +661,7 @@ func TestATimeoutNobodyIsWaitingForLeavesNothingBehind(t *testing.T) {
 	upNodeID, smContext, port := unansweredUserPlane(t, context.SmStateActive)
 
 	if err := message.SendAwaitedPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
@@ -680,7 +680,7 @@ func TestARevertTheUserPlaneNeverAnswersAnswersItsWaiterInAnyState(t *testing.T)
 	smContext.RevertOwed.Store(true)
 
 	if err := message.SendAwaitedPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
@@ -702,7 +702,7 @@ func TestAnUnawaitedModificationDoesNotAnswerAnotherExchange(t *testing.T) {
 	upNodeID, smContext, port := unansweredUserPlane(t, context.SmStatePfcpModify)
 
 	if err := message.SendPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
@@ -742,7 +742,7 @@ func TestSendPfcpSessionModificationRequestReportsASendThatDidNotHappen(t *testi
 	setTestServer(t, nil)
 
 	err = message.SendPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, 8806)
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, 8806)
 	if err == nil {
 		t.Fatal("a modification the UDP layer refused was reported as sent; the caller waits for an answer to it")
 	}
@@ -761,7 +761,7 @@ func TestAModificationWithNoPFCPContextIsNotSent(t *testing.T) {
 	smContext := &context.SMContext{PFCPContext: map[string]*context.PFCPSessionContext{}}
 
 	err := message.SendPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, 8806)
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, 8806)
 	if !errors.Is(err, message.ErrModificationNotSent) {
 		t.Errorf("a modification with no PFCP context failed with %v, want one saying it was not sent", err)
 	}
@@ -807,7 +807,7 @@ func TestAFailedAdapterExchangeIsNotOneNeverSent(t *testing.T) {
 				SubPduSessLog: zap.NewNop().Sugar(),
 				SubPfcpLog:    zap.NewNop().Sugar(),
 			}
-			err := message.SendPfcpSessionModificationRequest(upNodeID, smContext, nil, nil, nil, nil, nil, nil, nil, 8806)
+			err := message.SendPfcpSessionModificationRequest(upNodeID, smContext, nil, nil, nil, nil, nil, nil, nil, nil, nil, 8806)
 			if err == nil || errors.Is(err, message.ErrModificationNotSent) {
 				t.Errorf("the modification returned %v, want a failure that does not say it was not sent", err)
 			}
@@ -857,7 +857,7 @@ func TestAModificationThatNeverWentOutLeavesItsRulesAsTheyWere(t *testing.T) {
 	qer := &context.QER{QERID: 1, State: context.RULE_UPDATE}
 
 	err = message.SendPfcpSessionModificationRequest(upNodeID, smContext,
-		[]*context.PDR{pdr}, []*context.FAR{far}, nil, []*context.QER{qer}, nil, nil, nil, 8806)
+		[]*context.PDR{pdr}, []*context.FAR{far}, nil, []*context.QER{qer}, nil, nil, nil, nil, nil, 8806)
 	if err == nil {
 		t.Fatal("a modification the socket refused was reported as sent")
 	}

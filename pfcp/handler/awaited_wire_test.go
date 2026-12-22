@@ -124,7 +124,7 @@ func TestOnlyTheAwaitedRequestsRefusalReachesTheWaiter(t *testing.T) {
 	}
 
 	if err := pfcp_message.SendPfcpSessionModificationRequest(*nodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, upfPort); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, upfPort); err != nil {
 		t.Fatalf("sending the unawaited request: %v", err)
 	}
 	refuseNextModification(t, upf, pfcpContext.LocalSEID)
@@ -133,7 +133,7 @@ func TestOnlyTheAwaitedRequestsRefusalReachesTheWaiter(t *testing.T) {
 	}
 
 	if err := pfcp_message.SendAwaitedPfcpSessionModificationRequest(*nodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, upfPort); err != nil {
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, upfPort); err != nil {
 		t.Fatalf("sending the awaited request: %v", err)
 	}
 	refuseNextModification(t, upf, pfcpContext.LocalSEID)

@@ -377,6 +377,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 			// Update with one received from UPF
 			smContext.PDUAddress.Ip = ueIPAddress
 			smContext.PDUAddress.UpfProvided = true
+			smContext.AdoptUEAddress(ueIPAddress)
 		}
 
 		// Store F-TEID created by UPF

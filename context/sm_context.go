@@ -25,6 +25,7 @@ import (
 	"github.com/omec-project/openapi/v2/Npcf_SMPolicyControl"
 	"github.com/omec-project/openapi/v2/models"
 	nrfCache "github.com/omec-project/openapi/v2/nrfcache"
+	"github.com/omec-project/smf/charging"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
@@ -384,6 +385,14 @@ type SMContext struct {
 	// methods below rather than the field directly - a lock only some accessors take does not
 	// prevent the concurrent map access the others still cause.
 	PendingUPFLock sync.Mutex `json:"-" yaml:"-" bson:"-"` // ignore
+	// ChargingSession is the session's converged charging, nil with charging off. Atomic: the PFCP
+	// handlers hand it usage without SMLock.
+	ChargingSession atomic.Pointer[charging.Session] `json:"-" yaml:"-" bson:"-"`
+	// trackedURRs accounts for the usage reports of the session's URRs (see TrackURRs). usageLock
+	// guards it, not SMLock: the modification and deletion response handlers capture usage while the
+	// exchange that sent the request holds SMLock waiting for their answer.
+	trackedURRs map[urrKey]*trackedURR
+	usageLock   sync.Mutex
 	// EstablishmentFailed latches a rejection seen from any UPF while PendingUPF is drained, so the
 	// verdict queued once it empties reflects every response gathered, not only the last one.
 	EstablishmentFailed bool `json:"-" yaml:"-" bson:"-"` // ignore
@@ -1085,6 +1094,7 @@ func RemoveSMContextLocked(smContext *SMContext) {
 	// So does a release awaiting the UE's answer: whatever removed the context, the Command has
 	// nothing left to repeat.
 	smContext.StopT3592()
+	smContext.releaseCharging()
 
 	for _, pfcpSessionContext := range smContext.PFCPContext {
 		// Only this session's own entries: the index is keyed by the SEID alone, so an entry may be
@@ -1704,6 +1714,17 @@ func (smContext *SMContext) CommitSmPolicyDecisionLocked(status bool) error {
 		if err != nil {
 			logger.CtxLog.Errorf("failed to commit SM Policy Decision, %v", err)
 		}
+		// Re-derived from every decision committed, not frozen at the create: a policy update can
+		// move a rating group between online and offline.
+		if session := smContext.ChargingSession.Load(); session != nil {
+			session.SetMethods(smContext.chargingMethods(nil))
+		}
+	} else if session := smContext.ChargingSession.Load(); session != nil {
+		// A discarded decision leaves the methods as they were, not as the committed policy has them:
+		// the session's were taken from the establishment's decision while it was pending, and its
+		// rollback reports usage with them. A rating group whose last rule the decision removed has
+		// its rule back, and is asked units again.
+		session.ClearEnded()
 	}
 
 	// Release 0th index update
