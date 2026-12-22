@@ -795,6 +795,18 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 
 	logger.PfcpLog.Infoln("in HandlePfcpSessionModificationResponse")
 
+	// Only the answer to the request the session waits on is its verdict. Correlated through the
+	// request's own event data, which the response carries: the session's state says a modification
+	// is awaited, not which one, and restoration's requests to the same user plane can be out beside
+	// it. Their refusal, taken for the awaited one's, had its rules taken back while the user plane
+	// held them; their acceptance ended the wait before the awaited request was answered.
+	eventData, carried := msg.EventData.(udp.PfcpEventData)
+	if !carried {
+		smContext.SubPfcpLog.Warnf("PFCP Session Modification Response[%d] came without its request's event data; "+
+			"it is not taken for the awaited answer", SEID)
+	}
+	awaited := eventData.Awaited
+
 	if smf_context.SMF_Self().ULCLSupport && smContext.BPManager != nil {
 		if smContext.BPManager.BPStatus == smf_context.AddingPSA {
 			smContext.SubPfcpLog.Infoln("keep Adding PSAAndULCL")
@@ -817,7 +829,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
-		if smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()) {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
 			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
 			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
@@ -844,7 +856,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Success[%d]", SEID)
 	} else {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Failed[%d]", SEID)
-		if smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()) {
 			smContext.SBIPFCPCommunicationChan <- smf_context.SessionUpdateFailed
 		}
 	}

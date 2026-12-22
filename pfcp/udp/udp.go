@@ -28,6 +28,11 @@ type ConsumerTable struct {
 type PfcpEventData struct {
 	ErrHandler func(message.Message, error)
 	LSEID      uint64
+	// Awaited says that the request's sender waits on the session's PFCP channel for its answer. A
+	// response's handler queues a verdict on that channel only for such a request: a session can
+	// have others out beside it -- restoration reissues rules to every user plane of a session
+	// without waiting -- and their answers are not the awaited one's.
+	Awaited bool
 }
 
 type PfcpServer struct {

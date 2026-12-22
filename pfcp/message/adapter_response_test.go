@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	smf_context "github.com/omec-project/smf/context"
+	"github.com/omec-project/smf/factory"
+	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/wmnsk/go-pfcp/ie"
 	pfcp_message "github.com/wmnsk/go-pfcp/message"
 )
@@ -38,7 +41,7 @@ func TestAnAdapterThatRefusesTheModificationIsReported(t *testing.T) {
 		t.Fatalf("writing the body: %v", err)
 	}
 
-	if err := handleAdapterModificationResponse(recorder.Result(), 1); err == nil {
+	if err := handleAdapterModificationResponse(recorder.Result(), udp.PfcpEventData{LSEID: 1, Awaited: true}); err == nil {
 		t.Error("a refusal from the adapter was reported as a delivered modification")
 	}
 }
@@ -52,7 +55,7 @@ func TestAnAdapterAnswerThatCannotBeParsedIsReported(t *testing.T) {
 		t.Fatalf("writing the body: %v", err)
 	}
 
-	if err := handleAdapterModificationResponse(recorder.Result(), 1); err == nil {
+	if err := handleAdapterModificationResponse(recorder.Result(), udp.PfcpEventData{LSEID: 1, Awaited: true}); err == nil {
 		t.Error("a reply that is not a PFCP message was reported as a delivered modification")
 	}
 }
@@ -75,7 +78,7 @@ func TestAnAdapterAnswerTheHandlerCannotUseIsReported(t *testing.T) {
 		t.Fatalf("writing the body: %v", err)
 	}
 
-	if err := handleAdapterModificationResponse(recorder.Result(), 1); err == nil {
+	if err := handleAdapterModificationResponse(recorder.Result(), udp.PfcpEventData{LSEID: 1, Awaited: true}); err == nil {
 		t.Error("a modification response with no Cause was reported as delivered")
 	}
 }
@@ -129,5 +132,58 @@ func TestAHeartbeatTheAdapterDeliveredIsRead(t *testing.T) {
 
 	if msg.MessageType() != pfcp_message.MsgTypeHeartbeatResponse {
 		t.Errorf("read a %s, want a heartbeat response", msg.MessageTypeName())
+	}
+}
+
+// In adapter mode the user plane's answer is dispatched in the sending goroutine, with the request's
+// own event data, so whether it is the awaited answer goes with it: the refusal of a request nobody
+// waits on is not queued as the verdict of the one the session waits on.
+func TestAnAdapterAnswerIsAVerdictOnlyForAnAwaitedRequest(t *testing.T) {
+	if factory.SmfConfig.Configuration == nil {
+		off := false
+		factory.SmfConfig = factory.Config{Configuration: &factory.Configuration{KafkaInfo: factory.KafkaInfo{EnableKafka: &off}}}
+	}
+	const ip = "1.1.1.25"
+	smContext := smf_context.NewSMContext("imsi-100000000000125", 14)
+	t.Cleanup(func() { smf_context.RemoveSMContext(smContext.Ref) })
+	smContext.AllocateLocalSEIDForDataPath(&smf_context.DataPath{FirstDPNode: &smf_context.DataPathNode{
+		UPF: &smf_context.UPF{NodeID: *smf_context.NewNodeID(ip)},
+	}})
+	localSEID := smContext.PFCPContext[ip].LocalSEID
+	smContext.SMContextState = smf_context.SmStatePfcpModify
+
+	refusal := func() *httptest.ResponseRecorder {
+		answer := pfcp_message.NewSessionModificationResponse(0, 0, localSEID, 1, 0, ie.NewCause(ie.CauseRequestRejected))
+		body := make([]byte, answer.MarshalLen())
+		if err := answer.MarshalTo(body); err != nil {
+			t.Fatalf("marshalling the answer: %v", err)
+		}
+		recorder := httptest.NewRecorder()
+		recorder.WriteHeader(http.StatusOK)
+		if _, err := recorder.Write(body); err != nil {
+			t.Fatalf("writing the body: %v", err)
+		}
+		return recorder
+	}
+	verdict := func() (smf_context.PFCPSessionResponseStatus, bool) {
+		select {
+		case v := <-smContext.SBIPFCPCommunicationChan:
+			return v, true
+		default:
+			return 0, false
+		}
+	}
+
+	if err := handleAdapterModificationResponse(refusal().Result(), udp.PfcpEventData{LSEID: localSEID}); err != nil {
+		t.Fatalf("the unawaited answer was not dispatched: %v", err)
+	}
+	if v, queued := verdict(); queued {
+		t.Errorf("the refusal of a request nobody waits on was queued as the verdict %v", v)
+	}
+	if err := handleAdapterModificationResponse(refusal().Result(), udp.PfcpEventData{LSEID: localSEID, Awaited: true}); err != nil {
+		t.Fatalf("the awaited answer was not dispatched: %v", err)
+	}
+	if v, queued := verdict(); !queued || v != smf_context.SessionUpdateFailed {
+		t.Errorf("the awaited request's refusal gave the verdict %v (queued: %v), want SessionUpdateFailed", v, queued)
 	}
 }

@@ -223,6 +223,13 @@ type SMContext struct {
 	// the answer arriving then is the revert's.
 	RevertOwed atomic.Bool `json:"-" yaml:"-" bson:"-"`
 
+	// RuleExchangeOut is true while the PFCP exchange of a network-requested modification, or of the
+	// revert of one, is out: set in the hold of SMLock that builds the request's rules in the tunnels,
+	// and cleared in the hold that acts on the answer. SMLock is released in between, and a restoration
+	// leaves the session alone meanwhile, since it would install rules the answer may take back. Read
+	// and written under SMLock; not persisted.
+	RuleExchangeOut bool `json:"-" yaml:"-" bson:"-"`
+
 	// RevertFailed is set, for good, when a revert could not put the user plane back: the session
 	// enforces parameters its UE was never told about, and no modification is started on it again.
 	// The failure also marks the session SmStatePfcpRelease, but that mark cannot be relied on: a

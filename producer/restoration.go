@@ -58,6 +58,12 @@ var associationWaitTimeout = 60 * time.Second
 // no session being held back by the wait.
 var enumerationWindow = 30 * time.Second
 
+// ruleExchangeWaitTimeout bounds how long a run comes back to a session whose policy update has a
+// PFCP request out, from when it first found it so. The native transport ends such an exchange within
+// its retries, about ten seconds, so there the bound is met only by an exchange that is stuck. The
+// adapter's POST has a 30 s timeout of its own, so there a hung POST can meet it.
+var ruleExchangeWaitTimeout = 30 * time.Second
+
 // lockAcquireTimeout bounds how long restoration waits for one session's lock. Long enough to ride
 // out an ordinary in-memory critical section, far short of anything that makes a network call.
 var lockAcquireTimeout = 50 * time.Millisecond
@@ -328,10 +334,14 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 	restored, skipped, unknown, gone := 0, 0, 0, 0
 	unrestored := make([]*context.SMContext, 0)
 	consecutiveFailedWaves := 0
-	for wave := 0; wave < len(anchored); wave += maxRestorationsInFlight {
+	population := len(anchored)
+	waitUntil := map[*context.SMContext]time.Time{}
+	// Moved on by what each wave took, not by its bound: a deferred session is added behind a wave that
+	// can be shorter.
+	for wave, end := 0, 0; wave < len(anchored); wave = end {
 		if run.isSuperseded() {
 			logger.PfcpLog.Warnf("UPF[%s] restoration abandoned after %d of %d session(s): superseded by a later restart",
-				nodeIP, restored, len(anchored))
+				nodeIP, restored, population)
 			// Deliberately without resolving the failures collected so far. They are still anchored
 			// on the node, so the run that superseded this one enumerates them again and may well
 			// restore them against the incarnation that is now current. Releasing them here would
@@ -342,17 +352,35 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 			return
 		}
 
-		end := min(wave+maxRestorationsInFlight, len(anchored))
+		end = min(wave+maxRestorationsInFlight, len(anchored))
 		batch := anchored[wave:end]
 
 		// Only what was actually sent is waited on. A session reissue skipped was never sent
 		// anything, so the node's silence about it is not evidence of a refusal, and letting it into
 		// the wave would put it on the list this run releases.
 		sent := make([]*context.SMContext, 0, len(batch))
+		deferred := 0
 		for _, smContext := range batch {
-			switch {
-			case reissue(smContext, nodeIP):
+			_, waited := waitUntil[smContext]
+			switch outcome := reissue(smContext, nodeIP); {
+			case outcome == reissueSent:
 				sent = append(sent, smContext)
+			case outcome == reissueDeferred, waited && outcome == reissueBusy:
+				// Tried again after the others: no later sweep comes for it, since the node's restart is
+				// noticed once. One found busy when the run comes back is still waited for: an accepted
+				// update goes on to hold the lock while its Command is handed to the AMF.
+				if !waited {
+					smContext.SubPfcpLog.Infof("a policy update's PFCP exchange is out; restoring the session once it is over")
+					waitUntil[smContext] = time.Now().Add(ruleExchangeWaitTimeout)
+				}
+				if time.Now().Before(waitUntil[smContext]) {
+					anchored = append(anchored, smContext)
+					deferred++
+					continue
+				}
+				smContext.SubPfcpLog.Errorf("a policy update kept the session from being restored for %s; it is "+
+					"left unrestored on UPF[%s]", ruleExchangeWaitTimeout, nodeIP)
+				unknown++
 			case unsupervisedRelease(smContext):
 				// Not restored, and with no T3592 to end it: released with the sessions this run
 				// could not restore, rather than left in the pool with no user plane.
@@ -360,6 +388,11 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 			default:
 				skipped++
 			}
+		}
+
+		if len(sent) == 0 && deferred > 0 {
+			time.Sleep(restorationPollInterval)
+			continue
 		}
 
 		settled := settleWave(sent, nodeIP)
@@ -478,6 +511,16 @@ func unsupervisedRelease(smContext *context.SMContext) bool {
 	return smContext.NwReleasePending && smContext.SMContextState != context.SmStateRelease && !smContext.LocalPurged.Load()
 }
 
+// reissueOutcome is what reissue did with a session.
+type reissueOutcome int
+
+const (
+	reissueSkipped  reissueOutcome = iota // not to be restored
+	reissueBusy                           // its lock was not to be had; only a deferred session is tried again
+	reissueSent                           // its establishment was sent
+	reissueDeferred                       // a policy update's PFCP exchange is out; to be tried again after it
+)
+
 // reissue clears the remote session identifier for this node and re-runs the ordinary activation.
 // Clearing it is what makes that path send an establishment rather than a modification, which is
 // the correct message for a node that holds no session.
@@ -485,14 +528,14 @@ func unsupervisedRelease(smContext *context.SMContext) bool {
 // The liveness re-check is deliberate: the snapshot bounds which sessions are candidates, and this
 // decides whether each one still should be. A session released between the two must not be
 // resurrected.
-func reissue(smContext *context.SMContext, nodeIP string) bool {
+func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	// Taken with a bounded attempt, not held for. Live subscriber signalling holds this lock too,
 	// and a repair that queues ahead of it delays the subscriber for no benefit -- the session can
 	// as easily be restored on the next sweep. This bounds how long restoration waits; sending
 	// outside the lock, below, bounds how long it holds.
 	if !tryLockFor(&smContext.SMLock, lockAcquireTimeout) {
-		smContext.SubPfcpLog.Infof("session is busy; leaving it for the next sweep")
-		return false
+		smContext.SubPfcpLog.Infof("session is busy; not restoring it now")
+		return reissueBusy
 	}
 	unlocked := false
 	release := func() {
@@ -505,10 +548,10 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 
 	pfcpContext, stillAnchored := smContext.PFCPContext[nodeIP]
 	if !stillAnchored {
-		return false
+		return reissueSkipped
 	}
 	if smContext.SMContextState == context.SmStateRelease {
-		return false
+		return reissueSkipped
 	}
 	// Nor a session whose release awaits the UE's answer. One that followed a failed modification
 	// keeps its tunnel and SmStateActive, but its rules are not to be installed again: T3592 ends it
@@ -516,21 +559,29 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	// disabled, the sweep releases it instead (unsupervisedRelease).
 	if smContext.NwReleasePending {
 		smContext.SubPfcpLog.Infof("session is being released; not restoring it")
-		return false
+		return reissueSkipped
 	}
 	// Set as the first act of replacing a session. The context is on its way out and the
 	// replacement is waiting for this very lock, so restoring it would repair something that is
 	// about to be discarded while delaying the session taking its place.
 	if smContext.LocalPurged.Load() {
 		smContext.SubPfcpLog.Infof("session has been purged and replaced; not restoring it")
-		return false
+		return reissueSkipped
 	}
 	// Restoration walks every session anchored on the node, including any caught part-way through
 	// establishment or teardown. The activation path dereferences the tunnel, so a session without
 	// one is skipped rather than allowed to panic a goroutine that is repairing an outage.
 	if smContext.Tunnel == nil {
 		smContext.SubPfcpLog.Warnf("session has no tunnel and cannot be restored")
-		return false
+		return reissueSkipped
+	}
+
+	// Nor while a policy update's request is out. Its rules are in the tunnels already, so this
+	// establishment, or the modification SendPFCPRules sends the session's other user planes, could
+	// install rules that the answer then takes back: the user plane would enforce them with the SMF
+	// holding no record to withdraw them by. The run tries the session again once the exchange is over.
+	if smContext.RuleExchangeOut {
+		return reissueDeferred
 	}
 
 	// Take back the response to the last establishment this restoration issued, in case one slipped
@@ -549,10 +600,16 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	// of any already-buffered stale value, taken under SMLock so local state changes can't race it.
 	// Sessions still being established (RemoteSEID==0 and not ClearedByRestoration) are excluded from
 	// enumeration, so we should not steal a response that a first-time establishment is awaiting.
-	select {
-	case <-smContext.SBIPFCPCommunicationChan:
-		smContext.SubPfcpLog.Debugf("discarded an unconsumed PFCP response from an earlier restoration")
-	default:
+	//
+	// Nor while a modification or a revert is awaited. A verdict is queued only for the request a
+	// session waits on, so what the channel holds then is that request's answer, queued before its
+	// waiter has read it: taken here, the waiter waits for good.
+	if smContext.CurrentState() != context.SmStatePfcpModify && !smContext.RevertOwed.Load() {
+		select {
+		case <-smContext.SBIPFCPCommunicationChan:
+			smContext.SubPfcpLog.Debugf("discarded an unconsumed PFCP response from an earlier restoration")
+		default:
+		}
 	}
 
 	pfcpContext.RemoteSEID = 0
@@ -571,7 +628,7 @@ func reissue(smContext *context.SMContext, nodeIP string) bool {
 	// can happen outside the lock, and it cannot be reached in a deployment that has the adapter
 	// disabled.
 	SendPFCPRules(smContext)
-	return true
+	return reissueSent
 }
 
 // tryLockFor acquires the lock if it can be had within d, and reports whether it did.

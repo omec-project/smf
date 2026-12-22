@@ -507,10 +507,17 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) error {
 	}
 	// The reference only: formatting the context ranges PFCPContext, which needs SMLock.
 	logger.PfcpLog.Infof("in HandlePfcpSessionModificationResponse smContext[%s] found by SEID %v", smContext.Ref, SEID)
+	// Only the answer to the request the session waits on is its verdict, as in the native handler.
+	eventData, carried := msg.EventData.(udp.PfcpEventData)
+	if !carried {
+		smContext.SubPfcpLog.Warnf("PFCP Session Modification Response[%d] came without its request's event data; "+
+			"it is not taken for the awaited answer", SEID)
+	}
+	awaited := eventData.Awaited
 
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
-		if smContext.CurrentState() == context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if awaited && (smContext.CurrentState() == context.SmStatePfcpModify || smContext.RevertOwed.Load()) {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
 			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
 			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
@@ -528,7 +535,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) error {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Success[%d]", SEID)
 	} else {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Failed[%d]", SEID)
-		if smContext.CurrentState() == context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if awaited && (smContext.CurrentState() == context.SmStatePfcpModify || smContext.RevertOwed.Load()) {
 			smContext.SBIPFCPCommunicationChan <- context.SessionUpdateFailed
 		}
 	}

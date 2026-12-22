@@ -6,14 +6,17 @@ package message_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/omec-project/smf/context"
@@ -612,6 +615,26 @@ func TestAModificationTheUserPlaneNeverAnswersAnswersItsWaiter(t *testing.T) {
 	}
 }
 
+// A modification whose first datagram could not be written never reached the user plane, and its
+// waiter is told so, apart from one that went unanswered: the user plane holds none of it.
+func TestAModificationThatCouldNotBeWrittenAnswersItsWaiterAsNotSent(t *testing.T) {
+	upNodeID, smContext, port := unansweredUserPlane(t, context.SmStatePfcpModify)
+	_ = udp.GetServer().Conn.Close()
+
+	if err := message.SendAwaitedPfcpSessionModificationRequest(upNodeID, smContext,
+		nil, nil, nil, nil, nil, nil, nil, port); err != nil {
+		t.Fatalf("the request was not handed to its transaction: %v", err)
+	}
+
+	verdict, arrived := awaitVerdict(smContext)
+	if !arrived {
+		t.Fatal("the write failed and nothing answered the exchange waiting for it")
+	}
+	if verdict != context.SessionUpdateNotSent {
+		t.Errorf("verdict = %v, want SessionUpdateNotSent", verdict)
+	}
+}
+
 // And a deletion likewise: a release the user plane never confirms still ends, as a refused one
 // does, or the session is never released.
 func TestADeletionTheUserPlaneNeverAnswersAnswersItsWaiter(t *testing.T) {
@@ -718,9 +741,80 @@ func TestSendPfcpSessionModificationRequestReportsASendThatDidNotHappen(t *testi
 	// No server, so udp.SendPfcp refuses before any transaction exists.
 	setTestServer(t, nil)
 
-	if err := message.SendPfcpSessionModificationRequest(upNodeID, smContext,
-		nil, nil, nil, nil, nil, nil, nil, 8806); err == nil {
-		t.Error("a modification the UDP layer refused was reported as sent; the caller waits for an answer to it")
+	err = message.SendPfcpSessionModificationRequest(upNodeID, smContext,
+		nil, nil, nil, nil, nil, nil, nil, 8806)
+	if err == nil {
+		t.Fatal("a modification the UDP layer refused was reported as sent; the caller waits for an answer to it")
+	}
+	// Told apart from one that went unanswered: the user plane holds none of it, and what was built
+	// for it is taken back.
+	if !errors.Is(err, message.ErrModificationNotSent) {
+		t.Errorf("the failure %q does not say the request was not sent", err)
+	}
+}
+
+// A modification for a user plane the session has no PFCP context with is not sent, and says so.
+func TestAModificationWithNoPFCPContextIsNotSent(t *testing.T) {
+	initTestSmfConfig()
+
+	upNodeID := context.NodeID{NodeIdType: context.NodeIdTypeIpv4Address, NodeIdValue: net.ParseIP("127.0.0.1").To4()}
+	smContext := &context.SMContext{PFCPContext: map[string]*context.PFCPSessionContext{}}
+
+	err := message.SendPfcpSessionModificationRequest(upNodeID, smContext,
+		nil, nil, nil, nil, nil, nil, nil, 8806)
+	if !errors.Is(err, message.ErrModificationNotSent) {
+		t.Errorf("a modification with no PFCP context failed with %v, want one saying it was not sent", err)
+	}
+}
+
+// roundTrip answers the adapter's requests in place of the network.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Once a request is posted to the adapter, no failure says it was not sent: the user plane may have
+// received it before the post timed out, or before the reply was cut short or refused.
+func TestAFailedAdapterExchangeIsNotOneNeverSent(t *testing.T) {
+	initTestSmfConfig()
+	factory.SmfConfig.Configuration.EnableUpfAdapter = true
+	originalTransport := http.DefaultTransport
+	t.Cleanup(func() {
+		factory.SmfConfig.Configuration.EnableUpfAdapter = false
+		http.DefaultTransport = originalTransport
+	})
+
+	const upNodeIDStr = "127.0.0.1"
+	upNodeID := *context.NewNodeID(upNodeIDStr)
+	reply := func(status int, body io.Reader) roundTrip {
+		return func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(body)}, nil
+		}
+	}
+	for name, exchange := range map[string]roundTrip{
+		"the post timed out":  func(*http.Request) (*http.Response, error) { return nil, os.ErrDeadlineExceeded },
+		"the reply cut short": reply(http.StatusOK, iotest.ErrReader(io.ErrUnexpectedEOF)),
+		"the reply unparsed":  reply(http.StatusOK, strings.NewReader("")),
+		"an error status":     reply(http.StatusGatewayTimeout, strings.NewReader("")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			posts := 0
+			http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				posts++
+				return exchange(r)
+			})
+			smContext := &context.SMContext{
+				PFCPContext:   map[string]*context.PFCPSessionContext{upNodeIDStr: {NodeID: upNodeID}},
+				SubPduSessLog: zap.NewNop().Sugar(),
+				SubPfcpLog:    zap.NewNop().Sugar(),
+			}
+			err := message.SendPfcpSessionModificationRequest(upNodeID, smContext, nil, nil, nil, nil, nil, nil, nil, 8806)
+			if err == nil || errors.Is(err, message.ErrModificationNotSent) {
+				t.Errorf("the modification returned %v, want a failure that does not say it was not sent", err)
+			}
+			if posts != 1 {
+				t.Errorf("%d requests were posted to the adapter, want the modification", posts)
+			}
+		})
 	}
 }
 

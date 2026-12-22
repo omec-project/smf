@@ -5,12 +5,17 @@ package producer
 
 import (
 	"fmt"
+	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/omec-project/smf/context"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -43,7 +48,7 @@ func sessionOn(t *testing.T, supi string, psi int32, nodeIPs ...string) *context
 func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000101", 1, restarted, untouched)
 
-	if !reissue(smContext, restarted) {
+	if reissue(smContext, restarted) != reissueSent {
 		t.Fatalf("expected the session to be re-issued")
 	}
 	if got := smContext.PFCPContext[restarted].RemoteSEID; got != 0 {
@@ -61,7 +66,7 @@ func TestReissueSkipsASessionReleasedSinceTheSnapshot(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000102", 2, restarted)
 	smContext.ChangeState(context.SmStateRelease)
 
-	if reissue(smContext, restarted) {
+	if reissue(smContext, restarted) == reissueSent {
 		t.Errorf("a session being released was re-issued; restoration must not resurrect it")
 	}
 }
@@ -69,7 +74,7 @@ func TestReissueSkipsASessionReleasedSinceTheSnapshot(t *testing.T) {
 func TestReissueSkipsASessionNoLongerOnThatNode(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000103", 3, untouched)
 
-	if reissue(smContext, restarted) {
+	if reissue(smContext, restarted) == reissueSent {
 		t.Errorf("a session that is not anchored on the restarted node was re-issued")
 	}
 }
@@ -84,7 +89,7 @@ func TestReissueSurvivesASessionWithNoTunnel(t *testing.T) {
 			t.Fatalf("restoration panicked on a session with no tunnel: %v", r)
 		}
 	}()
-	if reissue(smContext, restarted) {
+	if reissue(smContext, restarted) == reissueSent {
 		t.Errorf("a session with no tunnel was counted as re-issued")
 	}
 }
@@ -690,6 +695,39 @@ func TestReissueLeavesRoomForTheResponseItWillCause(t *testing.T) {
 	}
 }
 
+// A modification's or a revert's verdict is not drained: the session waits on it. Verdicts are queued
+// only for the request a session waits on, so one in the channel while it waits is that request's
+// answer, queued before its waiter read it. Drained, the waiter waited for good.
+func TestReissueLeavesTheVerdictOfAnAwaitedModification(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		await func(*context.SMContext)
+	}{
+		{"modification", func(sm *context.SMContext) { sm.SMContextState = context.SmStatePfcpModify }},
+		{"revert", func(sm *context.SMContext) { sm.RevertOwed.Store(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeIP := "10.30.0.61"
+			smContext := sessionOn(t, "imsi-208930000000091", 2, nodeIP)
+			smContext.SMLock.Lock()
+			tc.await(smContext)
+			smContext.SMLock.Unlock()
+			smContext.SBIPFCPCommunicationChan <- context.SessionUpdateFailed
+
+			reissue(smContext, nodeIP)
+
+			select {
+			case verdict := <-smContext.SBIPFCPCommunicationChan:
+				if verdict != context.SessionUpdateFailed {
+					t.Errorf("the waiter reads %v, want its own SessionUpdateFailed", verdict)
+				}
+			default:
+				t.Error("the restoration drained the awaited verdict, and its waiter would wait for good")
+			}
+		})
+	}
+}
+
 // A wave in which nothing could be examined must not read as a wave that succeeded. The check used
 // to skip sessions whose lock it could not take and then treat the empty result as "all answered",
 // so a batch that was entirely busy was counted as restored without anything having been looked at.
@@ -831,4 +869,200 @@ func TestASweepLeavesAloneASessionTheRestartedNodeAlreadyHolds(t *testing.T) {
 				"acknowledged; restoring it gives the live session a second SEID on the node", restart)
 		}
 	}
+}
+
+// A session whose policy update has a request out is restored by the same run once the exchange is
+// over: the node's restart is noticed once, so no later sweep would come for it.
+func TestARunComesBackToASessionWhosePolicyUpdateWasOut(t *testing.T) {
+	restoreQuickly(t)
+	nodeIP := "10.30.0.71"
+	associatedUpfAt(t, nodeIP)
+	busy := sessionOn(t, "imsi-208930000000171", 1, nodeIP)
+	idle := sessionOn(t, "imsi-208930000000172", 2, nodeIP)
+	busy.SMLock.Lock()
+	busy.RuleExchangeOut = true
+	busy.SMLock.Unlock()
+
+	// The node accepts an establishment as soon as it is sent; the exchange ends once the other session
+	// has been restored, which shows the run did not hold that one back.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			idle.SMLock.Lock()
+			restored := false
+			if c := idle.PFCPContext[nodeIP]; c.RemoteSEID == 0 {
+				c.RemoteSEID = 4242
+			} else {
+				restored = c.RemoteSEID == 4242
+			}
+			idle.SMLock.Unlock()
+			busy.SMLock.Lock()
+			if c := busy.PFCPContext[nodeIP]; c.RemoteSEID == 0 {
+				if busy.RuleExchangeOut {
+					t.Error("the session was re-established while its policy update's request was out")
+				}
+				c.RemoteSEID = 4242
+			} else if restored {
+				busy.RuleExchangeOut = false
+			}
+			busy.SMLock.Unlock()
+		}
+	}()
+
+	restoreSessions(*context.NewNodeID(nodeIP), nodeIP, &restorationRun{})
+
+	for _, smContext := range []*context.SMContext{idle, busy} {
+		smContext.SMLock.Lock()
+		if got := smContext.PFCPContext[nodeIP].RemoteSEID; got != 4242 {
+			t.Errorf("%s has remote SEID %d after the run, want the one its new establishment was given", smContext.Identifier, got)
+		}
+		smContext.SMLock.Unlock()
+	}
+}
+
+// An exchange that never ends does not hold the run for good, and its session is not released: nothing
+// was learned about it.
+func TestARunGivesUpOnAnExchangeThatDoesNotEnd(t *testing.T) {
+	restoreQuickly(t)
+	original := ruleExchangeWaitTimeout
+	t.Cleanup(func() { ruleExchangeWaitTimeout = original })
+	ruleExchangeWaitTimeout = 50 * time.Millisecond
+
+	nodeIP := "10.30.0.72"
+	associatedUpfAt(t, nodeIP)
+	stuck := sessionOn(t, "imsi-208930000000173", 1, nodeIP)
+	stuck.SMLock.Lock()
+	stuck.RuleExchangeOut = true
+	before := stuck.PFCPContext[nodeIP].RemoteSEID
+	stuck.SMLock.Unlock()
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		restoreSessions(*context.NewNodeID(nodeIP), nodeIP, &restorationRun{})
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run still waits for an exchange that does not end")
+	}
+
+	stuck.SMLock.Lock()
+	defer stuck.SMLock.Unlock()
+	if got := stuck.PFCPContext[nodeIP].RemoteSEID; got != before {
+		t.Errorf("the session's remote SEID is %d, want %d: it was not to be re-established", got, before)
+	}
+	if context.GetSMContext(stuck.Ref) == nil {
+		t.Error("the run released a session it had learned nothing about")
+	}
+	if got := unrestoredSessions(t, nodeIP); got != 1 {
+		t.Errorf("the unrestored gauge reads %v after the run, want 1: the session is without service", got)
+	}
+}
+
+// An accepted update goes on to hold the session's lock while its Command is handed to the AMF. A run
+// that comes back to the session then, and cannot have the lock, still comes back again.
+func TestARunComesBackToADeferredSessionItFindsBusy(t *testing.T) {
+	restoreQuickly(t)
+	nodeIP := "10.30.0.73"
+	associatedUpfAt(t, nodeIP)
+	smContext := sessionOn(t, "imsi-208930000000174", 1, nodeIP)
+	deferred := make(chan struct{})
+	var once sync.Once
+	smContext.SMLock.Lock()
+	smContext.RuleExchangeOut = true
+	smContext.SubPfcpLog = zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{}),
+		zapcore.AddSync(io.Discard), zapcore.InfoLevel), zap.Hooks(func(entry zapcore.Entry) error {
+		if strings.Contains(entry.Message, "PFCP exchange is out") {
+			once.Do(func() { close(deferred) })
+		}
+		return nil
+	})).Sugar()
+	smContext.SMLock.Unlock()
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-deferred:
+		case <-stop:
+			return
+		}
+		smContext.SMLock.Lock()
+		smContext.RuleExchangeOut = false
+		time.Sleep(3 * lockAcquireTimeout)
+		smContext.SMLock.Unlock()
+		// The node accepts the establishment once it is sent.
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			smContext.SMLock.Lock()
+			if c := smContext.PFCPContext[nodeIP]; c.RemoteSEID == 0 {
+				c.RemoteSEID = 4242
+			}
+			smContext.SMLock.Unlock()
+		}
+	}()
+	restoreSessions(*context.NewNodeID(nodeIP), nodeIP, &restorationRun{})
+	close(stop)
+	<-stopped
+
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+	if got := smContext.PFCPContext[nodeIP].RemoteSEID; got != 4242 {
+		t.Errorf("the session has remote SEID %d after the run, want the one its new establishment was given", got)
+	}
+}
+
+// A session that is not to be restored is not waited for, though its exchange never ended: one its
+// subscriber replaced while the request was out gets no answer.
+func TestASessionThatIsGoneIsNotDeferred(t *testing.T) {
+	for name, gone := range map[string]func(*context.SMContext){
+		"replaced":        func(sm *context.SMContext) { sm.LocalPurged.Store(true) },
+		"released":        func(sm *context.SMContext) { sm.SMContextState = context.SmStateRelease },
+		"release pending": func(sm *context.SMContext) { sm.NwReleasePending = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			smContext := sessionOn(t, "imsi-208930000000175", 1, restarted)
+			smContext.SMLock.Lock()
+			smContext.RuleExchangeOut = true
+			gone(smContext)
+			smContext.SMLock.Unlock()
+			if got := reissue(smContext, restarted); got != reissueSkipped {
+				t.Errorf("the restoration's outcome is %d, want the session skipped", got)
+			}
+		})
+	}
+}
+
+// unrestoredSessions is what the unrestored-sessions gauge reads for a node.
+func unrestoredSessions(t *testing.T, nodeIP string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gathering the metrics: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "smf_upf_unrestored_sessions" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetValue() == nodeIP {
+					return metric.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	t.Fatalf("no unrestored-sessions gauge for %s", nodeIP)
+	return 0
 }

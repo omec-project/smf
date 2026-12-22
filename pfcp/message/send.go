@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,12 @@ import (
 	mi "github.com/omec-project/util/metricinfo"
 	"github.com/wmnsk/go-pfcp/message"
 )
+
+// ErrModificationNotSent is a Session Modification Request that never left the SMF: its user plane
+// had no PFCP context, the request could not be built or handed to the UDP layer, or its first
+// datagram could not be written (SessionUpdateNotSent). The user plane received none of it, unlike a
+// request that went unanswered, which it may have applied.
+var ErrModificationNotSent = errors.New("the pfcp session modification request was not sent")
 
 var seq atomic.Uint32
 
@@ -474,10 +481,10 @@ func SendPfcpSessionModificationRequest(
 // session's PFCP channel, and on the native datapath binds the timeout that answers that wait.
 //
 // Which sends are awaited is the caller's to say, because the session's state cannot say it.
-// Restoration reissues rules to every user plane of a session without waiting, and it can do so
-// while a policy update holds the session in SmStatePfcpModify waiting for its own answer; a
-// handler that took that state to mean "this request is awaited" answered the policy update with
-// the timeout of restoration's request.
+// Restoration reissues rules to every user plane of a session without waiting, and a request it sent
+// before a policy update started can still be unanswered while the update holds the session in
+// SmStatePfcpModify waiting for its own answer; a handler that took that state to mean "this request
+// is awaited" answered the policy update with the timeout of restoration's request.
 func SendAwaitedPfcpSessionModificationRequest(
 	upNodeID smf_context.NodeID,
 	ctx *smf_context.SMContext,
@@ -511,7 +518,7 @@ func sendPfcpSessionModificationRequest(
 	upNodeIDStr := upNodeID.ResolveNodeIdToIp().String()
 	pfcpContext, ok := ctx.PFCPContext[upNodeIDStr]
 	if !ok {
-		return fmt.Errorf("PFCP Context not found for NodeID[%s]", upNodeIDStr)
+		return fmt.Errorf("%w: PFCP Context not found for NodeID[%s]", ErrModificationNotSent, upNodeIDStr)
 	}
 
 	// The builder marks every rule it is handed as applied while it builds, so a request that then
@@ -524,7 +531,7 @@ func sendPfcpSessionModificationRequest(
 	if err != nil {
 		restoreRuleStates()
 
-		return err
+		return fmt.Errorf("%w: %w", ErrModificationNotSent, err)
 	}
 	upaddr := &net.UDPAddr{
 		IP:   upNodeID.ResolveNodeIdToIp(),
@@ -535,12 +542,15 @@ func sendPfcpSessionModificationRequest(
 	// IP: for an FQDN UPF the periodic DNS refresh can move the address between resolutions, and
 	// PFCPContext keyed by the new address returns nil -- dereferencing it for LocalSEID would panic.
 	localSEID := pfcpContext.LocalSEID
+	// What the answer is handed with, on either datapath: whether it is the one the caller waits on
+	// goes with it.
+	eventData := udp.PfcpEventData{LSEID: localSEID, Awaited: awaited}
 
 	if factory.SmfConfig.Configuration.EnableUpfAdapter {
 		if rsp, err := SendPfcpMsgToAdapter(upNodeID, pfcpMsg, upaddr, nil, UPFAdapterURL); err != nil {
 			logger.PfcpLog.Errorf("send pfcp session modify msg to upf-adapter error [%v]", err.Error())
-			// Counted here as on the native branch: the adapter POST failed, so the request never
-			// reached the user plane and no transaction goroutine will report it.
+			// Counted here as on the native branch: no transaction goroutine will report it. The POST
+			// can fail after the adapter has delivered the request, so it is not said not to be sent.
 			reportSendFailure(pfcpMsg, err)
 			return err
 		} else {
@@ -551,7 +561,7 @@ func sendPfcpSessionModificationRequest(
 			}()
 			logger.PfcpLog.Debugf("send pfcp session modify response [%v]", rsp)
 
-			if err := handleAdapterModificationResponse(rsp, localSEID); err != nil {
+			if err := handleAdapterModificationResponse(rsp, eventData); err != nil {
 				// The adapter accepted the POST but rejected the status/body/message or could not
 				// dispatch the response, so this N4 exchange failed with no response coming. Counted
 				// here, as the heartbeat/association adapter paths count their reply failures.
@@ -561,7 +571,7 @@ func sendPfcpSessionModificationRequest(
 		}
 	} else {
 		InsertPfcpTxn(pfcpMsg.Sequence(), &upNodeID)
-		eventData := udp.PfcpEventData{LSEID: localSEID, ErrHandler: sessionSendErrorHandler(localSEID, awaited)}
+		eventData.ErrHandler = sessionSendErrorHandler(localSEID, awaited)
 		if err := udp.SendPfcp(pfcpMsg, upaddr, eventData); err != nil {
 			// Reported here, not just logged: a synchronous send failure never reaches
 			// startTxLifeCycle, so nothing else counts it as a failure or refreshes the DNS cache.
@@ -575,7 +585,7 @@ func sendPfcpSessionModificationRequest(
 			FetchPfcpTxn(pfcpMsg.Sequence())
 			restoreRuleStates()
 
-			return err
+			return fmt.Errorf("%w: %w", ErrModificationNotSent, err)
 		}
 	}
 	ctx.SubPfcpLog.Infof("sent PFCP Session Modify Request to NodeID[%s]", upNodeID.ResolveNodeIdToIp().String())
@@ -589,7 +599,7 @@ func sendPfcpSessionModificationRequest(
 // plane's response arrives in the body, so a status other than OK is not a slow answer -- it is
 // the only answer there will be. Returning nil there left the caller waiting on
 // SBIPFCPCommunicationChan for a response nothing would deliver.
-func handleAdapterModificationResponse(rsp *http.Response, localSEID uint64) error {
+func handleAdapterModificationResponse(rsp *http.Response, eventData udp.PfcpEventData) error {
 	if rsp.StatusCode != http.StatusOK {
 		return fmt.Errorf("upf adapter did not accept the session modification: %s", rsp.Status)
 	}
@@ -613,7 +623,7 @@ func handleAdapterModificationResponse(rsp *http.Response, localSEID uint64) err
 		return err
 	}
 
-	eventData := udp.PfcpEventData{LSEID: localSEID, ErrHandler: HandlePfcpSendError}
+	eventData.ErrHandler = HandlePfcpSendError
 	if err = adapter.HandleAdapterPfcpRsp(pfcpRspMsg, &eventData); err != nil {
 		// Returned, not just logged. Dispatching the response is what eventually puts the verdict
 		// on the session's PFCP channel, so a dispatch that failed leaves nothing to signal it --
@@ -1145,9 +1155,15 @@ func handleSendPfcpSessModReqError(msg message.Message, pfcpErr error, localSEID
 	// alone is shared by every modification in flight on the session, awaited or not. A revert waits
 	// whatever the state, which a transaction's trailing state change can move on while the revert is
 	// in flight; the response handlers deliver its answer by RevertOwed, and so does this.
+	// A request whose first datagram was never written is one the user plane never received; one that
+	// went out at least once may have been applied, whatever came of its retransmissions.
+	verdict := smf_context.SessionUpdateTimeout
+	if errors.Is(pfcpErr, udp.ErrRequestNotSent) {
+		verdict = smf_context.SessionUpdateNotSent
+	}
 	answerFailedRequest(smContext,
 		awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()),
-		smf_context.SessionUpdateTimeout)
+		verdict)
 }
 
 type adapterMessage struct {
