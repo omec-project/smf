@@ -13,6 +13,8 @@ import (
 
 type PccRulesUpdate struct {
 	add, mod, del map[string]*models.PccRule
+	// chargingOnly names the rules in mod whose only change is the charging data they refer to.
+	chargingOnly map[string]bool
 }
 
 func GetPccRulesUpdate(pcfPccRules map[string]*models.PccRule, ctxtPccRules map[string]*models.PccRule) *PccRulesUpdate {
@@ -21,9 +23,10 @@ func GetPccRulesUpdate(pcfPccRules map[string]*models.PccRule, ctxtPccRules map[
 	}
 
 	change := PccRulesUpdate{
-		add: make(map[string]*models.PccRule),
-		mod: make(map[string]*models.PccRule),
-		del: make(map[string]*models.PccRule),
+		add:          make(map[string]*models.PccRule),
+		mod:          make(map[string]*models.PccRule),
+		del:          make(map[string]*models.PccRule),
+		chargingOnly: make(map[string]bool),
 	}
 
 	// Compare against Ctxt rules to get added or modified rules
@@ -43,6 +46,9 @@ func GetPccRulesUpdate(pcfPccRules map[string]*models.PccRule, ctxtPccRules map[
 			change.add[name] = rule
 		} else if GetPccRuleChanges(rule, ctxtrule) {
 			change.mod[name] = rule
+			if changesOnlyChargingReference(rule, ctxtrule) {
+				change.chargingOnly[name] = true
+			}
 		}
 	}
 
@@ -110,6 +116,40 @@ func GetPccRuleChanges(s, d *models.PccRule) bool {
 	}
 
 	return false
+}
+
+// changesOnlyChargingReference reports whether s differs from d in the charging data it refers to
+// and in nothing else.
+func changesOnlyChargingReference(s, d *models.PccRule) bool {
+	sameReference := *s
+	sameReference.SetRefChgData(d.GetRefChgData())
+	return !GetPccRuleChanges(&sameReference, d)
+}
+
+// ChangesOnlyChargingOf reports whether the decision's only change to established rule name is the
+// charging data it refers to, which neither the UE nor the radio carries.
+func (upd *PccRulesUpdate) ChangesOnlyChargingOf(name string) bool {
+	if upd == nil {
+		return false
+	}
+	_, modified := upd.mod[name]
+	return modified && upd.chargingOnly[name]
+}
+
+// withoutChargingOnly is upd without the rules whose only change is the charging data they refer
+// to, and whether it left any out.
+func (upd *PccRulesUpdate) withoutChargingOnly() (*PccRulesUpdate, bool) {
+	if upd == nil {
+		return nil, false
+	}
+	rest := *upd
+	rest.mod = make(map[string]*models.PccRule, len(upd.mod))
+	for name, rule := range upd.mod {
+		if !upd.chargingOnly[name] {
+			rest.mod[name] = rule
+		}
+	}
+	return &rest, len(rest.mod) < len(upd.mod)
 }
 
 // Helper to compare two string slices (order matters)
