@@ -140,3 +140,116 @@ func TestUERoutingRejectsAPathThroughAGNB(t *testing.T) {
 		t.Error("expected no path for a path that names a gNB as a UPF")
 	}
 }
+
+// ulclTestUPI is a user plane of associated UPFs, one per address, for activating
+// pre-configured paths outside a configured SMF.
+func ulclTestUPI(addrs ...string) *UserPlaneInformation {
+	upi := &UserPlaneInformation{UPNodes: make(map[string]*UPNode)}
+	for _, addr := range addrs {
+		upf := NewUPF(NewNodeID(addr), nil)
+		upf.UPFStatus = AssociatedSetUpSuccess
+		upi.UPNodes[addr] = &UPNode{Type: UPNODE_UPF, NodeID: upf.NodeID, UPF: upf}
+	}
+	return upi
+}
+
+// ulclTestSMContext is a session holding a PFCP context on each UPF of upi, as a session reaching
+// activation has; supplied here so the fixture needs no SEID allocator.
+func ulclTestSMContext(upi *UserPlaneInformation) *SMContext {
+	smContext := NewSMContext(testULCLSupi, 5)
+	for _, node := range upi.UPNodes {
+		smContext.PFCPContext[node.UPF.NodeID.ResolveNodeIdToIp().String()] = &PFCPSessionContext{
+			PDRs:      make(map[uint16]*PDR),
+			NodeID:    node.UPF.NodeID,
+			LocalSEID: 1,
+		}
+	}
+	return smContext
+}
+
+// Activating a tunnel writes its PDRs into the tunnel's map: a pre-configured path node built
+// without one took the SMF down at the first ULCL session.
+func TestAPreConfiguredPathCanBeActivated(t *testing.T) {
+	upi := ulclTestUPI(testBranchUPF, testAnchorUPF1)
+	paths, err := NewUEPreConfigPaths(upi, testULCLSupi, []factory.Path{{UPF: []string{testBranchUPF, testAnchorUPF1}}})
+	if err != nil {
+		t.Fatalf("NewUEPreConfigPaths: %v", err)
+	}
+	dataPath := paths.DataPathPool.GetDefaultPath()
+
+	if err := dataPath.ActivateUlDlTunnel(ulclTestSMContext(upi)); err != nil {
+		t.Fatalf("ActivateUlDlTunnel: %v", err)
+	}
+	for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+		if len(node.UpLinkTunnel.PDR) == 0 || len(node.DownLinkTunnel.PDR) == 0 {
+			t.Errorf("expected PDRs on both tunnels of the node on %s", node.UPF.NodeID.ResolveNodeIdToIp())
+		}
+	}
+}
+
+// Two sessions of one SUPI each get paths of their own: what activating and releasing one writes
+// into its nodes and tunnels must not reach the other's, nor the paths later sessions are given.
+func TestUERoutingGivesEachSessionItsOwnPaths(t *testing.T) {
+	upi := ulclTestUPI(testBranchUPF, testAnchorUPF1, testAnchorUPF2)
+	template, err := NewUEPreConfigPaths(upi, testULCLSupi, []factory.Path{
+		{DestinationIP: "60.60.0.101", UPF: []string{testBranchUPF, testAnchorUPF1}},
+		{DestinationIP: "60.60.0.103", UPF: []string{testBranchUPF, testAnchorUPF2}},
+	})
+	if err != nil {
+		t.Fatalf("NewUEPreConfigPaths: %v", err)
+	}
+	mgr := NewUERoutingManager()
+	mgr.AddPath(testULCLSupi, template)
+
+	first, second := mgr.GetPath(testULCLSupi), mgr.GetPath(testULCLSupi)
+	if first == nil || second == nil {
+		t.Fatal("expected paths for the SUPI")
+	}
+	if first.PathIDGenerator == second.PathIDGenerator {
+		t.Error("expected each session to have its own path ID generator")
+	}
+	for id, path := range template.DataPathPool {
+		a, b := first.DataPathPool[id], second.DataPathPool[id]
+		if a == nil || b == nil {
+			t.Fatalf("expected path %d in both sessions' copies", id)
+		}
+		if a.Destination != path.Destination || a.IsDefaultPath != path.IsDefaultPath {
+			t.Errorf("expected path %d's copy to keep its destination and default flag", id)
+		}
+		for an, bn, tn := a.FirstDPNode, b.FirstDPNode, path.FirstDPNode; tn != nil; an, bn, tn = an.Next(), bn.Next(), tn.Next() {
+			if an == nil || bn == nil {
+				t.Fatalf("expected path %d's copies to have the template's length", id)
+			}
+			if an == bn || an == tn || an.UpLinkTunnel == bn.UpLinkTunnel || an.DownLinkTunnel == bn.DownLinkTunnel {
+				t.Errorf("expected path %d's copies to have nodes and tunnels of their own", id)
+			}
+			if an.UPF != tn.UPF || bn.UPF != tn.UPF {
+				t.Errorf("expected path %d's copies to share the template's UPF records", id)
+			}
+		}
+	}
+	// The copy's generator knows the copied IDs as taken: a branch the session adds gets a new one.
+	if next, err := first.PathIDGenerator.Allocate(); err != nil || first.DataPathPool[next] != nil {
+		t.Errorf("expected a path ID not in the session's pool, got %d (err %v)", next, err)
+	}
+
+	firstDefault := first.DataPathPool.GetDefaultPath()
+	smContext := ulclTestSMContext(upi)
+	if err := firstDefault.ActivateUlDlTunnel(smContext); err != nil {
+		t.Fatalf("ActivateUlDlTunnel: %v", err)
+	}
+	firstDefault.DeactivateTunnelAndPDR(smContext)
+
+	for name, paths := range map[string]*UEPreConfigPaths{"second": second, "later": mgr.GetPath(testULCLSupi)} {
+		def := paths.DataPathPool.GetDefaultPath()
+		if def.FirstDPNode.Next() == nil {
+			t.Errorf("expected the %s session's default path to keep its second node", name)
+		}
+		for node := def.FirstDPNode; node != nil; node = node.Next() {
+			if node.UpLinkTunnel.PDR == nil || len(node.UpLinkTunnel.PDR) != 0 ||
+				node.DownLinkTunnel.PDR == nil || len(node.DownLinkTunnel.PDR) != 0 {
+				t.Errorf("expected the %s session's tunnels to be empty and ready to activate", name)
+			}
+		}
+	}
+}

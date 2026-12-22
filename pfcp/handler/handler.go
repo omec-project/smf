@@ -568,6 +568,11 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 		logger.PfcpLog.Errorf("no pending pfcp response for sequence no: %v", seq)
 		return
 	}
+	// Every response from here on is one the uplink classifier procedure may wait for, and one it
+	// cannot use, whatever the reason, ends it: see producer.ULCLOnEstablishmentResponse. Set true
+	// only once the response has been applied.
+	ulclAccepted := false
+	defer func() { producer.ULCLOnEstablishmentResponse(smContext, *nodeID, ulclAccepted) }()
 
 	if rsp.Cause == nil {
 		logger.PfcpLog.Errorln("PFCP Session Establishment Response missing Cause")
@@ -649,7 +654,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 			return
 		}
 		logger.PfcpLog.Infof("created PDR FTEID: %+v", fteid)
-		if err = ies.CheckOneFTEID(rsp.CreatedPDR); err != nil {
+		if err = ies.CheckOneFTEID(ies.UplinkCreatedPDRs(smContext.Tunnel.DataPathPool, *nodeID, rsp.CreatedPDR)); err != nil {
 			smContext.SubPfcpLog.Errorf("UPF[%s]: %v; the RAN is told TEID %#x",
 				nodeID.ResolveNodeIdToIp().String(), err, fteid.TEID)
 		}
@@ -759,13 +764,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 		lawfulintercept.TriggerCC(smContext)
 	}
 
-	if smf_context.SMF_Self().ULCLSupport && smContext.BPManager != nil {
-		if smContext.BPManager.BPStatus == smf_context.AddingPSA {
-			smContext.SubPfcpLog.Infoln("keep Adding PSAndULCL")
-			producer.AddPDUSessionAnchorAndULCL(smContext, *rspNodeID)
-			smContext.BPManager.BPStatus = smf_context.AddingPSA
-		}
-	}
+	ulclAccepted = accepted
 }
 
 func HandlePfcpSessionModificationResponse(msg *udp.Message) {
@@ -795,29 +794,31 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 
 	logger.PfcpLog.Infoln("in HandlePfcpSessionModificationResponse")
 
-	if smf_context.SMF_Self().ULCLSupport && smContext.BPManager != nil {
-		if smContext.BPManager.BPStatus == smf_context.AddingPSA {
-			smContext.SubPfcpLog.Infoln("keep Adding PSAAndULCL")
-
-			upfNodeID := smContext.GetNodeIDByLocalSEID(SEID)
-			producer.AddPDUSessionAnchorAndULCL(smContext, upfNodeID)
-		}
-	}
+	// Read before the waiter is answered: once it is, the state moves on.
+	ulclStartable := smContext.CurrentState() == smf_context.SmStatePfcpModify
+	upfNodeID := smContext.GetNodeIDByLocalSEID(SEID)
 
 	if rsp.Cause == nil {
 		logger.PfcpLog.Errorln("PFCP Session Modification Response missing Cause")
+		producer.ULCLOnModificationResponse(smContext, upfNodeID, false, false, nil)
 		return
 	}
 
 	causeValue, err := rsp.Cause.Cause()
 	if err != nil {
 		logger.PfcpLog.Errorf("failed to parse Cause IE: %+v", err)
+		producer.ULCLOnModificationResponse(smContext, upfNodeID, false, false, nil)
 		return
 	}
 
-	if causeValue == ie.CauseRequestAccepted {
+	accepted := causeValue == ie.CauseRequestAccepted
+	// Whether this is the last answer to an update the session waited on, which may start the
+	// uplink classifier procedure.
+	completesUpdate := false
+
+	if accepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
-		if smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if smContext.AwaitsModificationAnswer() {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
 			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
 			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
@@ -828,26 +829,23 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 			smContext.SubPduSessLog.Debugf("delete pending pfcp response: UPF [%s]", upfKey)
 
 			if pendingEmpty {
+				completesUpdate = true
 				smContext.SBIPFCPCommunicationChan <- smf_context.SessionUpdateSuccess
-			}
-
-			if smf_context.SMF_Self().ULCLSupport && smContext.BPManager != nil {
-				if smContext.BPManager.BPStatus == smf_context.UnInitialized {
-					smContext.SubPfcpLog.Infoln("add PSAAndULCL")
-					upfNodeID := smContext.GetNodeIDByLocalSEID(SEID)
-					producer.AddPDUSessionAnchorAndULCL(smContext, upfNodeID)
-					smContext.BPManager.BPStatus = smf_context.AddingPSA
-				}
 			}
 		}
 
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Success[%d]", SEID)
 	} else {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Failed[%d]", SEID)
-		if smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if smContext.AwaitsModificationAnswer() {
 			smContext.SBIPFCPCommunicationChan <- smf_context.SessionUpdateFailed
 		}
 	}
+
+	// The uplink classifier procedure's step for this response, or its start on the update that
+	// completes the session's user plane. It runs on a goroutine of its own, under SMLock.
+	producer.ULCLOnModificationResponse(smContext, upfNodeID, accepted, completesUpdate && ulclStartable,
+		ies.CreatedFTEIDs(rsp.CreatedPDR))
 
 	// No debug dump of PFCPContext here: this handler does not hold SMLock, so iterating the map
 	// would race -- fatally -- a concurrent AllocateLocalSEIDForDataPath insert (e.g. a PSA/ULCL

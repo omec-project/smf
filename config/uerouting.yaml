@@ -2,6 +2,10 @@
 # Copyright 2019 free5GC.org
 #
 # SPDX-License-Identifier: Apache-2.0
+#
+# Used only when `ulcl` is set in the SMF configuration. The first path of a SUPI is its session's
+# default path. An uplink classifier is inserted to add a further path only for a session whose
+# user plane rules are the default ones: a session under PCC rules keeps its default path.
 info:
   version: 1.0.0
   description: Routing information for UE

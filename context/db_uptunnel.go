@@ -51,6 +51,7 @@ type TunnelInfo struct {
 	PDR                   map[string]*PDR
 	DataPathNodeUPFNodeID NodeIDInDB
 	TEID                  uint32
+	IPv4Address           net.IP
 }
 
 type NodeIDInDB struct {
@@ -97,8 +98,9 @@ func testEq(a, b []byte) bool {
 func RecoverTunnel(tunnelInfo *TunnelInfo) (tunnel *GTPTunnel) {
 	if tunnelInfo != nil {
 		tunnel = &GTPTunnel{
-			TEID: tunnelInfo.TEID,
-			PDR:  tunnelInfo.PDR,
+			TEID:        tunnelInfo.TEID,
+			IPv4Address: tunnelInfo.IPv4Address,
+			PDR:         tunnelInfo.PDR,
 		}
 		var nilValNode *DataPathNode = nil
 		empty_nodeID := &NodeIDInDB{}
@@ -239,6 +241,7 @@ func StoreDataPathNode(dataPathNode *DataPathNode) (dataPathNodeInDB *DataPathNo
 		if upLinkTunnel != nilValTunnel {
 			// store uLTunnelInfo
 			uLTunnelInfo.TEID = upLinkTunnel.TEID
+			uLTunnelInfo.IPv4Address = upLinkTunnel.IPv4Address
 			uLTunnelInfo.PDR = upLinkTunnel.PDR
 
 			// upLinkTunnelDEP := upLinkTunnel.DestEndPoint
@@ -251,6 +254,7 @@ func StoreDataPathNode(dataPathNode *DataPathNode) (dataPathNodeInDB *DataPathNo
 
 		if downLinkTunnel != nilValTunnel {
 			dLTunnelInfo.TEID = downLinkTunnel.TEID
+			dLTunnelInfo.IPv4Address = downLinkTunnel.IPv4Address
 			dLTunnelInfo.PDR = downLinkTunnel.PDR
 
 			dlLinkTunnelSEP := downLinkTunnel.SrcEndPoint

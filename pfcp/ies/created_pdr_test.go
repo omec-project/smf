@@ -15,6 +15,9 @@ import (
 
 const n3 = "10.0.0.1"
 
+// defaultPDR is the name the PDR of a tunnel without PCC rules has.
+const defaultPDR = "default"
+
 func createdPDR(pdrID uint16, teid uint32, addr string) *ie.IE {
 	return ie.NewCreatedPDR(
 		ie.NewPDRID(pdrID),
@@ -82,7 +85,7 @@ func TestApplyCreatedFTEIDsOnlyBranchPDRCarriesGroupFTEID(t *testing.T) {
 	nodeID := context.NewNodeID("1.1.1.60")
 	defaultNode := &context.DataPathNode{
 		UPF:          &context.UPF{NodeID: *nodeID},
-		UpLinkTunnel: &context.GTPTunnel{PDR: map[string]*context.PDR{"default": {PDRID: 1}}},
+		UpLinkTunnel: &context.GTPTunnel{PDR: map[string]*context.PDR{defaultPDR: {PDRID: 1}}},
 	}
 	branchNode := &context.DataPathNode{
 		UPF:          &context.UPF{NodeID: *nodeID},
@@ -105,5 +108,64 @@ func TestApplyCreatedFTEIDsOnlyBranchPDRCarriesGroupFTEID(t *testing.T) {
 	}
 	if !advertised.IPv4Address.Equal(net.ParseIP("10.0.0.2")) {
 		t.Errorf("advertised address = %v, want 10.0.0.2", advertised.IPv4Address)
+	}
+}
+
+// twoTunnelNode is a node of a UPF with one uplink and one downlink PDR, as a node that is not its
+// path's anchor has: it receives the downlink over N9 and chooses that tunnel's F-TEID too.
+func twoTunnelNode(nodeID *context.NodeID, ulPDRID, dlPDRID uint16) *context.DataPathNode {
+	return &context.DataPathNode{
+		UPF:            &context.UPF{NodeID: *nodeID},
+		UpLinkTunnel:   &context.GTPTunnel{PDR: map[string]*context.PDR{defaultPDR: {PDRID: ulPDRID}}},
+		DownLinkTunnel: &context.GTPTunnel{PDR: map[string]*context.PDR{defaultPDR: {PDRID: dlPDRID}}},
+	}
+}
+
+// The F-TEID of a downlink PDR is the downlink tunnel's, not the uplink one's: an establishment
+// response of a UPF that receives the downlink over N9 carries one of each.
+func TestApplyCreatedFTEIDsRoutesADownlinkFTEIDToTheDownlinkTunnel(t *testing.T) {
+	nodeID := context.NewNodeID("1.1.1.61")
+	node := twoTunnelNode(nodeID, 1, 2)
+	pool := context.DataPathPool{1: &context.DataPath{IsDefaultPath: true, FirstDPNode: node}}
+	createdPDRs := []*ie.IE{createdPDR(1, 0x111, n3), createdPDR(2, 0x222, n3)}
+
+	if _, err := ies.ApplyCreatedFTEIDs(pool, *nodeID, ies.CreatedFTEIDs(createdPDRs)); err != nil {
+		t.Fatal(err)
+	}
+	if node.UpLinkTunnel.TEID != 0x111 || node.DownLinkTunnel.TEID != 0x222 {
+		t.Errorf("TEIDs = uplink %#x, downlink %#x; want 0x111, 0x222", node.UpLinkTunnel.TEID, node.DownLinkTunnel.TEID)
+	}
+	if !node.DownLinkTunnel.IPv4Address.Equal(net.ParseIP(n3)) {
+		t.Errorf("downlink address = %v, want %s", node.DownLinkTunnel.IPv4Address, n3)
+	}
+
+	// The check that the RAN is told the one uplink F-TEID does not count the downlink one.
+	if err := ies.CheckOneFTEID(ies.UplinkCreatedPDRs(pool, *nodeID, createdPDRs)); err != nil {
+		t.Errorf("expected the uplink F-TEIDs alone to be checked, got %v", err)
+	}
+}
+
+// A modification response places only the F-TEIDs of PDRs a tunnel owns: one it cannot place
+// would otherwise overwrite a tunnel whose F-TEID is in use.
+func TestApplyModifiedFTEIDsPlacesOnlyOwnedPDRs(t *testing.T) {
+	nodeID := context.NewNodeID("1.1.1.62")
+	node := twoTunnelNode(nodeID, 1, 2)
+	node.UpLinkTunnel.TEID = 0x100
+	pool := context.DataPathPool{1: &context.DataPath{IsDefaultPath: true, FirstDPNode: node}}
+
+	created := ies.CreatedFTEIDs([]*ie.IE{
+		createdPDR(2, 0x222, n3),
+		createdPDR(9, 0x999, n3),
+		ie.NewCreatedPDR(ie.NewFTEID(0x01, 0x777, net.ParseIP(n3), nil, 0)),
+	})
+
+	if stored := ies.ApplyModifiedFTEIDs(pool, *nodeID, created); stored != 1 {
+		t.Errorf("stored %d F-TEIDs, want 1", stored)
+	}
+	if node.DownLinkTunnel.TEID != 0x222 {
+		t.Errorf("downlink TEID = %#x, want 0x222", node.DownLinkTunnel.TEID)
+	}
+	if node.UpLinkTunnel.TEID != 0x100 {
+		t.Errorf("uplink TEID = %#x, want it left at 0x100", node.UpLinkTunnel.TEID)
 	}
 }

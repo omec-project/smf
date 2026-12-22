@@ -70,7 +70,8 @@ type SMFContext struct {
 	SupportedPDUSessionType string
 	// UeRoutingManager holds the pre-configured paths of the UE routing configuration, built
 	// against the current user plane topology. It is set once, by InitSMFUERouting, and its
-	// paths are rebuilt whenever the topology changes.
+	// paths are rebuilt whenever the topology changes. They are templates: each PDU session is
+	// given a copy of its own by GetPath.
 	UeRoutingManager *UERoutingManager
 	// ueRoutingConfig is the UE routing configuration the paths are rebuilt from.
 	ueRoutingConfig *factory.RoutingConfig

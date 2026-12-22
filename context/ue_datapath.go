@@ -6,7 +6,9 @@ package context
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
@@ -31,12 +33,53 @@ func NewUEDataPathNode(upi *UserPlaneInformation, name string) (node *DataPathNo
 		return nil, fmt.Errorf("UPF %s is in the UE routing configuration but not in the user plane configuration", name)
 	}
 
-	node = &DataPathNode{
-		UPF:            upNode.UPF,
-		UpLinkTunnel:   &GTPTunnel{},
-		DownLinkTunnel: &GTPTunnel{},
-	}
+	// NewDataPathNode, for the PDR maps of its tunnels: activating a tunnel writes into them.
+	node = NewDataPathNode()
+	node.UPF = upNode.UPF
 	return
+}
+
+// newSessionPaths copies the pre-configured paths for one PDU session. Activating, branching and
+// releasing a session write into its data path nodes, their GTP tunnels and PDR maps, and take
+// path IDs from its generator, so each session gets its own of all of them: shared, a second
+// session of the SUPI would overwrite the first's rules and releasing either would reset the
+// other's tunnels. The UPF records are shared, as every session's default path shares them.
+func (p *UEPreConfigPaths) newSessionPaths() *UEPreConfigPaths {
+	pathIDGenerator := idgenerator.NewGenerator(1, math.MaxInt32)
+	dataPathPool := NewDataPathPool()
+	for _, templateID := range slices.Sorted(maps.Keys(p.DataPathPool)) {
+		template := p.DataPathPool[templateID]
+		if template == nil {
+			continue
+		}
+		// The template's IDs were allocated in this order from a generator like this one, so the
+		// copy's are the same and its generator knows them as taken.
+		pathID, err := pathIDGenerator.Allocate()
+		if err != nil {
+			logger.CtxLog.Errorf("failed to allocate a path ID for a pre-configured path: %v", err)
+			break
+		}
+		dataPath := NewDataPath()
+		dataPath.Destination = template.Destination
+		dataPath.IsDefaultPath = template.IsDefaultPath
+		var parentNode *DataPathNode
+		for templateNode := template.FirstDPNode; templateNode != nil; templateNode = templateNode.Next() {
+			node := NewDataPathNode()
+			node.UPF = templateNode.UPF
+			if parentNode == nil {
+				dataPath.FirstDPNode = node
+			} else {
+				node.AddPrev(parentNode)
+				parentNode.AddNext(node)
+			}
+			parentNode = node
+		}
+		dataPathPool[pathID] = dataPath
+	}
+	return &UEPreConfigPaths{
+		DataPathPool:    dataPathPool,
+		PathIDGenerator: pathIDGenerator,
+	}
 }
 
 // NewUEPreConfigPaths builds the pre-configured paths of supi against the user plane upi.

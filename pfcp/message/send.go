@@ -1146,7 +1146,7 @@ func handleSendPfcpSessModReqError(msg message.Message, pfcpErr error, localSEID
 	// whatever the state, which a transaction's trailing state change can move on while the revert is
 	// in flight; the response handlers deliver its answer by RevertOwed, and so does this.
 	answerFailedRequest(smContext,
-		awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()),
+		awaited && smContext.AwaitsModificationAnswer(),
 		smf_context.SessionUpdateTimeout)
 }
 

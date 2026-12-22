@@ -171,6 +171,10 @@ func (smf *SMF) Start() {
 	// Init UE Specific Config. The UPFs paths name come from the polled configuration, which
 	// has not arrived yet: the paths are built, and rebuilt, by each UpdateSmfContext.
 	smfContext.InitSMFUERouting(&factory.UERoutingConfig)
+	// The uplink classifier procedure's steps on the adapter's PFCP handlers. The native ones call
+	// the producer directly; pfcp/adapter may not import it, so it is joined here.
+	adapter.ULCLEstablishment = producer.ULCLOnEstablishmentResponse
+	adapter.ULCLModification = producer.ULCLOnModificationResponse
 
 	// Lawful Interception IRI-POI: start only when the opt-in Li config is
 	// present; silent otherwise.

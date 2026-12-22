@@ -49,6 +49,37 @@ var (
 	TriggerCC           func(sc *context.SMContext)
 )
 
+// ULCLEstablishment and ULCLModification are the uplink classifier procedure's hooks, called with
+// every session establishment and modification response this package handles: see
+// producer.ULCLOnEstablishmentResponse and producer.ULCLOnModificationResponse, which the service
+// wiring assigns them. A package variable for the same reason as the hooks above: the producer
+// imports pfcp/message, which imports this package.
+//
+// **They exist because only one of the native and adapter handlers runs in a deployment.** The
+// native handler calls the producer directly. Without them here, with enableUPFAdapter set, the
+// procedure would never start, or would stop at its first step.
+var (
+	ULCLEstablishment func(sc *context.SMContext, nodeID context.NodeID, accepted bool)
+	ULCLModification  func(sc *context.SMContext, nodeID context.NodeID, accepted, startable bool,
+		created []ies.CreatedFTEID)
+)
+
+// notifyULCLEstablishment calls the hook if one is wired.
+func notifyULCLEstablishment(sc *context.SMContext, nodeID context.NodeID, accepted bool) {
+	if ULCLEstablishment != nil {
+		ULCLEstablishment(sc, nodeID, accepted)
+	}
+}
+
+// notifyULCLModification calls the hook if one is wired.
+func notifyULCLModification(sc *context.SMContext, nodeID context.NodeID, accepted, startable bool,
+	created []ies.CreatedFTEID,
+) {
+	if ULCLModification != nil {
+		ULCLModification(sc, nodeID, accepted, startable, created)
+	}
+}
+
 // notifyReportEstablishment calls the hook if one is wired.
 func notifyReportEstablishment(sc *context.SMContext) {
 	if ReportEstablishment != nil {
@@ -315,6 +346,9 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 	if nodeID == nil {
 		return fmt.Errorf("no pending pfcp session establishment response for sequence no: %v", seq)
 	}
+	// As in the native handler: a response the uplink classifier procedure cannot use ends it.
+	ulclAccepted := false
+	defer func() { notifyULCLEstablishment(smContext, *nodeID, ulclAccepted) }()
 
 	upfKey, _ := smContext.GetPFCPContextKeyByLocalSEID(SEID)
 
@@ -385,7 +419,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 			return fmt.Errorf("failed to parse TEID IE: %+v", err)
 		}
 		logger.PfcpLog.Infof("created PDR FTEID: %+v", fteid)
-		if err = ies.CheckOneFTEID(rsp.CreatedPDR); err != nil {
+		if err = ies.CheckOneFTEID(ies.UplinkCreatedPDRs(smContext.Tunnel.DataPathPool, *nodeID, rsp.CreatedPDR)); err != nil {
 			smContext.SubPfcpLog.Errorf("UPF[%s]: %v; the RAN is told TEID %#x",
 				nodeID.ResolveNodeIdToIp().String(), err, fteid.TEID)
 		}
@@ -469,6 +503,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) error {
 	if accepted {
 		notifyTriggerCC(smContext)
 	}
+	ulclAccepted = accepted
 	return nil
 }
 
@@ -508,9 +543,13 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) error {
 	// The reference only: formatting the context ranges PFCPContext, which needs SMLock.
 	logger.PfcpLog.Infof("in HandlePfcpSessionModificationResponse smContext[%s] found by SEID %v", smContext.Ref, SEID)
 
+	// As in the native handler. Read before the waiter is answered: once it is, the state moves on.
+	ulclStartable := smContext.CurrentState() == context.SmStatePfcpModify
+	completesUpdate := false
+
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
-		if smContext.CurrentState() == context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if smContext.AwaitsModificationAnswer() {
 			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
 			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
 			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
@@ -521,6 +560,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) error {
 			smContext.SubPduSessLog.Debugf("delete pending pfcp response: UPF [%s]", upfKey)
 
 			if pendingEmpty {
+				completesUpdate = true
 				smContext.SBIPFCPCommunicationChan <- context.SessionUpdateSuccess
 			}
 		}
@@ -528,10 +568,14 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) error {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Success[%d]", SEID)
 	} else {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Failed[%d]", SEID)
-		if smContext.CurrentState() == context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+		if smContext.AwaitsModificationAnswer() {
 			smContext.SBIPFCPCommunicationChan <- context.SessionUpdateFailed
 		}
 	}
+
+	accepted := causeValue == ie.CauseRequestAccepted
+	notifyULCLModification(smContext, smContext.GetNodeIDByLocalSEID(SEID), accepted,
+		completesUpdate && ulclStartable, ies.CreatedFTEIDs(pfcpRsp.CreatedPDR))
 
 	// No debug dump of PFCPContext here: this handler does not hold SMLock, so iterating the map
 	// would race -- fatally -- a concurrent AllocateLocalSEIDForDataPath insert (e.g. a PSA/ULCL

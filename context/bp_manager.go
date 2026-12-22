@@ -5,7 +5,9 @@
 package context
 
 import (
+	"maps"
 	"reflect"
+	"slices"
 
 	gojson "github.com/goccy/go-json"
 )
@@ -60,7 +62,11 @@ func NewBPManager(supi string) (bpManager *BPManager) {
 func (bpMGR *BPManager) SelectPSA2(smContext *SMContext) {
 	hasSelectPSA2 := false
 	bpMGR.ActivatedPaths = []*DataPath{}
-	for _, dataPath := range smContext.Tunnel.DataPathPool {
+	bpMGR.ActivatingPath = nil
+	// In path ID order, so the path added is the same on every run: the configured order.
+	pool := smContext.Tunnel.DataPathPool
+	for _, id := range slices.Sorted(maps.Keys(pool)) {
+		dataPath := pool[id]
 		if dataPath.Activated {
 			bpMGR.ActivatedPaths = append(bpMGR.ActivatedPaths, dataPath)
 		} else {
@@ -79,6 +85,10 @@ func (bpMGR *BPManager) FindULCL(smContext *SMContext) error {
 		depth := 0
 		psa1CurDPNode := psa1Path.FirstDPNode
 		for psa2CurDPNode := activatingPath.FirstDPNode; psa2CurDPNode != nil; psa2CurDPNode = psa2CurDPNode.Next() {
+			// The active path can end first: a new path extending it shares all of it.
+			if psa1CurDPNode == nil {
+				break
+			}
 			if reflect.DeepEqual(psa2CurDPNode.UPF.NodeID, psa1CurDPNode.UPF.NodeID) {
 				psa1CurDPNode = psa1CurDPNode.Next()
 				depth++

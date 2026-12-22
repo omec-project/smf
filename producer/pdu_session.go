@@ -459,7 +459,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 
 			return fmt.Errorf("DataPathError")
 		}
-		smContext.BPManager = smf_context.NewBPManager(createData.GetSupi())
+		smContext.BPManager = newBPManagerIfBranching(uePreConfigPaths, createData.GetSupi())
 	} else {
 		// UE has no pre-config path.
 		// Use default route
