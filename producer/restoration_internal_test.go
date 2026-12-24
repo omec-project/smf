@@ -48,7 +48,7 @@ func sessionOn(t *testing.T, supi string, psi int32, nodeIPs ...string) *context
 func TestReissueClearsTheRemoteIdentifierForThatNodeOnly(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000101", 1, restarted, untouched)
 
-	if reissue(smContext, restarted) != reissueSent {
+	if reissue(smContext, *context.NewNodeID(restarted), restarted) != reissueSent {
 		t.Fatalf("expected the session to be re-issued")
 	}
 	if got := smContext.PFCPContext[restarted].RemoteSEID; got != 0 {
@@ -66,7 +66,7 @@ func TestReissueSkipsASessionReleasedSinceTheSnapshot(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000102", 2, restarted)
 	smContext.ChangeState(context.SmStateRelease)
 
-	if reissue(smContext, restarted) == reissueSent {
+	if reissue(smContext, *context.NewNodeID(restarted), restarted) == reissueSent {
 		t.Errorf("a session being released was re-issued; restoration must not resurrect it")
 	}
 }
@@ -74,7 +74,7 @@ func TestReissueSkipsASessionReleasedSinceTheSnapshot(t *testing.T) {
 func TestReissueSkipsASessionNoLongerOnThatNode(t *testing.T) {
 	smContext := sessionOn(t, "imsi-208930000000103", 3, untouched)
 
-	if reissue(smContext, restarted) == reissueSent {
+	if reissue(smContext, *context.NewNodeID(restarted), restarted) == reissueSent {
 		t.Errorf("a session that is not anchored on the restarted node was re-issued")
 	}
 }
@@ -89,7 +89,7 @@ func TestReissueSurvivesASessionWithNoTunnel(t *testing.T) {
 			t.Fatalf("restoration panicked on a session with no tunnel: %v", r)
 		}
 	}()
-	if reissue(smContext, restarted) == reissueSent {
+	if reissue(smContext, *context.NewNodeID(restarted), restarted) == reissueSent {
 		t.Errorf("a session with no tunnel was counted as re-issued")
 	}
 }
@@ -102,13 +102,13 @@ func TestStillUnansweredIdentifiesOnlyTheSessionsTheNodeDidNotAccept(t *testing.
 	unanswered.PFCPContext[restarted].RemoteSEID = 0
 	elsewhere := sessionOn(t, "imsi-208930000000107", 7, untouched)
 
-	if got := outcomeOf(answered, restarted); got != waveAnswered {
+	if got := outcomeOf(answered, *context.NewNodeID(restarted)); got != waveAnswered {
 		t.Errorf("a session the node acknowledged classified as %v, want waveAnswered", got)
 	}
-	if got := outcomeOf(unanswered, restarted); got != waveUnanswered {
+	if got := outcomeOf(unanswered, *context.NewNodeID(restarted)); got != waveUnanswered {
 		t.Errorf("a session the node did not answer for classified as %v, want waveUnanswered", got)
 	}
-	if got := outcomeOf(elsewhere, restarted); got != waveGone {
+	if got := outcomeOf(elsewhere, *context.NewNodeID(restarted)); got != waveGone {
 		t.Errorf("a session anchored on another node classified as %v, want waveGone", got)
 	}
 }
@@ -552,7 +552,7 @@ func TestAWaveIsNotBlockedByASessionWhoseLockIsHeld(t *testing.T) {
 	defer held.SMLock.Unlock()
 
 	returned := make(chan waveOutcome, 1)
-	go func() { returned <- outcomeOf(held, nodeIP) }()
+	go func() { returned <- outcomeOf(held, *context.NewNodeID(nodeIP)) }()
 
 	select {
 	case got := <-returned:
@@ -567,7 +567,7 @@ func TestAWaveIsNotBlockedByASessionWhoseLockIsHeld(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("classifying a session whose lock was held blocked; the wave loop cannot finish")
 	}
-	if got := outcomeOf(free, nodeIP); got == waveUnknown {
+	if got := outcomeOf(free, *context.NewNodeID(nodeIP)); got == waveUnknown {
 		t.Errorf("a session whose lock was free could not be classified")
 	}
 }
@@ -683,7 +683,7 @@ func TestReissueLeavesRoomForTheResponseItWillCause(t *testing.T) {
 	// Stand in for the response to a previous restoration, which nothing consumed.
 	smContext.SBIPFCPCommunicationChan <- context.SessionEstablishSuccess
 
-	reissue(smContext, nodeIP)
+	reissue(smContext, *context.NewNodeID(nodeIP), nodeIP)
 
 	// The handler sends without selecting, so the only thing that keeps it from blocking is room in
 	// the buffer. A non-blocking send standing in for it must therefore succeed.
@@ -702,9 +702,10 @@ func TestReissueLeavesTheVerdictOfAnAwaitedModification(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		await func(*context.SMContext)
+		want  reissueOutcome
 	}{
-		{"modification", func(sm *context.SMContext) { sm.SMContextState = context.SmStatePfcpModify }},
-		{"revert", func(sm *context.SMContext) { sm.RevertOwed.Store(true) }},
+		{"modification", func(sm *context.SMContext) { sm.SMContextState = context.SmStatePfcpModify }, reissueSent},
+		{"revert", func(sm *context.SMContext) { sm.RevertOwed.Store(true) }, reissueDeferred},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nodeIP := "10.30.0.61"
@@ -714,7 +715,9 @@ func TestReissueLeavesTheVerdictOfAnAwaitedModification(t *testing.T) {
 			smContext.SMLock.Unlock()
 			smContext.SBIPFCPCommunicationChan <- context.SessionUpdateFailed
 
-			reissue(smContext, nodeIP)
+			if got := reissue(smContext, *context.NewNodeID(nodeIP), nodeIP); got != tc.want {
+				t.Errorf("the restoration's outcome is %d, want %d", got, tc.want)
+			}
 
 			select {
 			case verdict := <-smContext.SBIPFCPCommunicationChan:
@@ -741,7 +744,7 @@ func TestAWaveWhereNothingCanBeExaminedReportsNoneRestored(t *testing.T) {
 	defer a.SMLock.Unlock()
 	defer b.SMLock.Unlock()
 
-	settled := settleWave([]*context.SMContext{a, b}, nodeIP)
+	settled := settleWave([]*context.SMContext{a, b}, *context.NewNodeID(nodeIP))
 
 	if settled.answered != 0 {
 		t.Errorf("%d session(s) counted as restored, but neither could be examined", settled.answered)
@@ -765,7 +768,7 @@ func TestAWaveNeverReturnsASessionItWasNotGiven(t *testing.T) {
 	skipped := sessionOn(t, "imsi-208930000000103", 2, nodeIP)
 	skipped.PFCPContext[nodeIP].RemoteSEID = 0
 
-	settled := settleWave([]*context.SMContext{sent}, nodeIP)
+	settled := settleWave([]*context.SMContext{sent}, *context.NewNodeID(nodeIP))
 
 	for _, s := range settled.unanswered {
 		if s == skipped {
@@ -784,7 +787,7 @@ func TestASessionThatLeftTheNodeIsNotCountedAsRestored(t *testing.T) {
 	nodeIP := "10.30.0.72"
 	gone := sessionOn(t, "imsi-208930000000104", 1, "10.30.0.99")
 
-	settled := settleWave([]*context.SMContext{gone}, nodeIP)
+	settled := settleWave([]*context.SMContext{gone}, *context.NewNodeID(nodeIP))
 
 	if settled.answered != 0 {
 		t.Errorf("a session anchored elsewhere was counted as restored on %s", nodeIP)
@@ -838,7 +841,7 @@ func TestAPanicWhileReleasingDoesNotLeaveTheSessionLocked(t *testing.T) {
 func outstandingIn(batch []*context.SMContext, nodeIP string) int {
 	outstanding := 0
 	for _, smContext := range batch {
-		if outcomeOf(smContext, nodeIP) == waveUnanswered {
+		if outcomeOf(smContext, *context.NewNodeID(nodeIP)) == waveUnanswered {
 			outstanding++
 		}
 	}
@@ -887,12 +890,19 @@ func TestARunComesBackToASessionWhosePolicyUpdateWasOut(t *testing.T) {
 	// has been restored, which shows the run did not hold that one back.
 	done := make(chan struct{})
 	defer close(done)
+	// It leaves the locks alone until the run has found the sessions: the sweep does not wait for a lock,
+	// and one held just then left its session out of the run.
+	sessionsLastSeenOn.Delete(nodeIP)
+	t.Cleanup(func() { sessionsLastSeenOn.Delete(nodeIP) })
 	go func() {
 		for {
 			select {
 			case <-done:
 				return
 			case <-time.After(time.Millisecond):
+			}
+			if _, swept := sessionsLastSeenOn.Load(nodeIP); !swept {
+				continue
 			}
 			idle.SMLock.Lock()
 			restored := false
@@ -1037,7 +1047,7 @@ func TestASessionThatIsGoneIsNotDeferred(t *testing.T) {
 			smContext.RuleExchangeOut = true
 			gone(smContext)
 			smContext.SMLock.Unlock()
-			if got := reissue(smContext, restarted); got != reissueSkipped {
+			if got := reissue(smContext, *context.NewNodeID(restarted), restarted); got != reissueSkipped {
 				t.Errorf("the restoration's outcome is %d, want the session skipped", got)
 			}
 		})

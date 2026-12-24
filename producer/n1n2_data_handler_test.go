@@ -41,7 +41,7 @@ func TestCollectHoFARsForPFCPModifyWithRuleUpdate(t *testing.T) {
 	tunnel := makeTestTunnel(smf_context.RULE_UPDATE, true)
 	param := &pfcpParam{}
 
-	pendingUPF := collectHoFARsForPFCPModify(tunnel, param)
+	pendingUPF := collectHoFARsForPFCPModify(&smf_context.SMContext{Tunnel: tunnel}, param)
 
 	if len(param.farList) != 1 {
 		t.Fatalf("expected 1 FAR collected, got %d", len(param.farList))
@@ -66,7 +66,7 @@ func TestCollectHoFARsForPFCPModifySkipsNonUpdatedFARs(t *testing.T) {
 		tunnel := makeTestTunnel(state, true)
 		param := &pfcpParam{}
 
-		pendingUPF := collectHoFARsForPFCPModify(tunnel, param)
+		pendingUPF := collectHoFARsForPFCPModify(&smf_context.SMContext{Tunnel: tunnel}, param)
 
 		if len(param.farList) != 0 {
 			t.Errorf("state %v: expected 0 FARs collected, got %d", state, len(param.farList))
@@ -81,7 +81,7 @@ func TestCollectHoFARsForPFCPModifySkipsInactivePaths(t *testing.T) {
 	tunnel := makeTestTunnel(smf_context.RULE_UPDATE, false /* not activated */)
 	param := &pfcpParam{}
 
-	pendingUPF := collectHoFARsForPFCPModify(tunnel, param)
+	pendingUPF := collectHoFARsForPFCPModify(&smf_context.SMContext{Tunnel: tunnel}, param)
 
 	if len(param.farList) != 0 {
 		t.Fatalf("expected 0 FARs for inactive path, got %d", len(param.farList))
@@ -94,7 +94,7 @@ func TestCollectHoFARsForPFCPModifySkipsInactivePaths(t *testing.T) {
 func TestCollectHoFARsForPFCPModifyNilTunnel(t *testing.T) {
 	param := &pfcpParam{}
 
-	pendingUPF := collectHoFARsForPFCPModify(nil, param)
+	pendingUPF := collectHoFARsForPFCPModify(&smf_context.SMContext{}, param)
 
 	if len(param.farList) != 0 {
 		t.Fatalf("expected 0 FARs for nil tunnel, got %d", len(param.farList))
@@ -176,7 +176,7 @@ func TestCollectHoFARsForPFCPModifyMergeNotOverwrite(t *testing.T) {
 	tunnel := makeTestTunnel(smf_context.RULE_UPDATE, true)
 	param := &pfcpParam{}
 
-	pendingUPF := collectHoFARsForPFCPModify(tunnel, param)
+	pendingUPF := collectHoFARsForPFCPModify(&smf_context.SMContext{Tunnel: tunnel}, param)
 
 	// Simulate a PendingUPF map already populated by an earlier handler
 	// (e.g. HandleUpCnxState) within the same UpdateSmContextRequest.

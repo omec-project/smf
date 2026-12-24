@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -241,6 +242,7 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 			} else {
 				sessQERs = map[uint32]*smfContext.QER{sessQER.QERID: sessQER}
 				pfcpParam.qerList = append(pfcpParam.qerList, sessQER)
+				pfcpParam.recordBuilt(ANUPF.UPF, sessQER)
 			}
 		}
 
@@ -284,7 +286,7 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 					}
 				}
 
-				smContext.AddPendingUPF(ANUPF.GetNodeIP())
+				smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(ANUPF.UPF.NodeID))
 			}
 		}
 
@@ -499,7 +501,7 @@ func programAddedRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, nod
 		}
 
 		pfcpParam.pdrList = append(pfcpParam.pdrList, dlPDR)
-		smContext.AddPendingUPF(node.GetNodeIP())
+		smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(node.UPF.NodeID))
 	}
 
 	if ulPDR, ok := node.UpLinkTunnel.PDR[name]; ok {
@@ -538,7 +540,7 @@ func programAddedRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, nod
 		}
 
 		pfcpParam.pdrList = append(pfcpParam.pdrList, ulPDR)
-		smContext.AddPendingUPF(node.GetNodeIP())
+		smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(node.UPF.NodeID))
 		logger.CtxLog.Infof("activate UpLink PDR[%v]:[%v]", name, ulPDR)
 	}
 }
@@ -654,12 +656,13 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 		}
 		pdr.State = smfContext.RULE_UPDATE
 		pfcpParam.pdrList = append(pfcpParam.pdrList, pdr)
-		smContext.AddPendingUPF(node.GetNodeIP())
+		smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(node.UPF.NodeID))
 		if flowQER == nil {
 			logger.PduSessLog.Infof("[BuildPfcpParam] PCC rule %s PDR %d now carries no flow QER", name, pdr.PDRID)
 			continue
 		}
 		pfcpParam.qerList = append(pfcpParam.qerList, flowQER)
+		pfcpParam.recordBuilt(node.UPF, flowQER)
 		logger.PduSessLog.Infof("[BuildPfcpParam] PCC rule %s PDR %d now carries QER %d", name, pdr.PDRID, flowQER.QERID)
 	}
 }
@@ -668,7 +671,8 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 // modification the user plane did not accept. Left changed, they named flow QERs the UPF never
 // installed: the next update would remove those instead of the ones it holds, and a restoration
 // would install the refused rates. The flow QERs built for them keep their IDs, since it cannot be
-// told from here whether a request that failed was applied. The caller holds SMLock.
+// told from here whether a request that failed was applied; discardBuiltRules returns them for one that
+// was not. The caller holds SMLock.
 func undoRequalified(pfcpParam *pfcpParam) {
 	for _, r := range pfcpParam.requalified {
 		r.pdr.QER, r.pdr.Precedence, r.pdr.State = r.qer, r.precedence, r.state
@@ -1043,7 +1047,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	if err := errors.Join(append(pfcpParam.unbuilt, qos.CheckRuleIDs(update))...); err != nil {
 		smContext.SubPduSessLog.Errorf("the modification could not be built, and is not sent: %v", err)
 		undoRequalified(pfcpParam)
-		discardBuiltRules(smContext, addedPccRules(smContext))
+		discardBuiltRules(smContext, addedPccRules(smContext), pfcpParam)
 		smContext.NwModificationPending = false
 		smContext.NwModificationUnsent = false
 		if discardErr := smContext.CommitSmPolicyDecisionLocked(false); discardErr != nil {
@@ -1068,7 +1072,7 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 		smContext.SMLock.Lock()
 		smContext.RuleExchangeOut = false
 		undoRequalified(pfcpParam)
-		takeBackUnapplied(smContext, err)
+		takeBackUnapplied(smContext, pfcpParam, err)
 		// The procedure never got started, so it must not leave the session looking as though one
 		// were running: every later UE request would be disregarded, silently and forever.
 		smContext.NwModificationPending = false
@@ -1494,22 +1498,16 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 
 	smContext.SMLock.Lock()
 	revert := qos.RevertOf(&smContext.SmPolicyData, abandoned)
-	// Programmed through the builder as the pending update, and not left pending: it is not a
-	// modification of the session, and nothing may commit it or tell the UE about it. Whatever was
-	// pending by now -- a modification started since the abandonment -- is put back as it was.
-	pending := smContext.SmPolicyUpdates
-	smContext.SmPolicyUpdates = []*qos.PolicyUpdate{revert}
-	pfcpParam := BuildPfcpParam(smContext)
-	smContext.SmPolicyUpdates = pending
+	pfcpParam := buildRevertLocked(smContext, revert)
 
 	// Not sent when any of it could not be built: a partial revert matches neither policy, and an
 	// empty one is not the no-op below. Its parameters were never put back either way.
 	if err := errors.Join(pfcpParam.unbuilt...); err != nil {
 		undoRequalified(pfcpParam)
 		// A rule the revert brings back is built afresh.
-		discardBuiltRules(smContext, rulesAddedBy(revert))
+		discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
 		smContext.SMLock.Unlock()
-		revertFailed(smContext, fmt.Errorf("building the revert: %w", err), "not_built")
+		revertFailed(smContext, revert, fmt.Errorf("building the revert: %w", err), "not_built")
 
 		return false
 	}
@@ -1536,10 +1534,10 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 		// The rules the revert brings back are not at the user plane if it refused the revert or was
 		// never sent it; one that went unanswered may have created them.
 		if notApplied(err) {
-			discardBuiltRules(smContext, rulesAddedBy(revert))
+			discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
 		}
 		smContext.SMLock.Unlock()
-		revertFailed(smContext, err, "upf_unreachable")
+		revertFailed(smContext, revert, err, "upf_unreachable")
 
 		return false
 	}
@@ -1555,8 +1553,55 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	return true
 }
 
-// revertFailed marks a session whose user plane could not be put back. The caller must not hold
-// SMLock.
+// buildRevertLocked builds revert in the session's tunnels. It is programmed through the builder as the
+// pending update, and not left pending: it is not a modification of the session, and nothing may commit
+// it or tell the UE about it. Whatever was pending by now -- a modification started since the
+// abandonment -- is put back as it was. The caller holds SMLock.
+func buildRevertLocked(smContext *smfContext.SMContext, revert *qos.PolicyUpdate) *pfcpParam {
+	pending := smContext.SmPolicyUpdates
+	smContext.SmPolicyUpdates = []*qos.PolicyUpdate{revert}
+	defer func() { smContext.SmPolicyUpdates = pending }()
+
+	return BuildPfcpParam(smContext)
+}
+
+// settleFailedRevertLocked applies a revert that failed to the session's tunnels alone, once the user
+// plane it was addressed to has restarted. That user plane holds none of the session's rules, so there
+// is nothing left to revert there, and the establishment that follows installs what the tunnels then
+// hold: the committed policy, which is the one the UE was told. Left as the failure left them, they had
+// it install the abandoned modification again. The session can be modified again afterwards.
+//
+// If the revert cannot be built it returns an error and the session stays as the failure left it: the
+// caller must not install what the tunnels hold. The caller holds SMLock, and has checked that no PFCP
+// exchange of the session is awaited, since the build resets PendingUPF.
+func settleFailedRevertLocked(smContext *smfContext.SMContext) error {
+	revert := smContext.FailedRevert
+	// A revert that went unanswered left the rules it brings back in the tunnels. They are built afresh.
+	discardBuiltRules(smContext, rulesAddedBy(revert), nil)
+	pfcpParam := buildRevertLocked(smContext, revert)
+	// Nothing is sent for it, so nothing is to be waited for.
+	smContext.ResetPendingUPF(nil)
+
+	if err := errors.Join(pfcpParam.unbuilt...); err != nil {
+		undoRequalified(pfcpParam)
+		discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
+		return fmt.Errorf("building the revert: %w", err)
+	}
+
+	forgetRemovedRules(smContext, pfcpParam, true)
+	smContext.FailedRevert = nil
+	smContext.RevertFailed = false
+	// The mark revertFailed left, unless the transaction that started the revert has set Active over it.
+	if smContext.CurrentState() == smfContext.SmStatePfcpRelease {
+		smContext.ChangeState(smfContext.SmStateActive)
+	}
+	smContext.SubPduSessLog.Infof("the user plane a revert failed on has restarted; restoring the session with its committed parameters")
+
+	return nil
+}
+
+// revertFailed marks a session whose user plane could not be put back by revert, which is kept for a
+// restoration to apply (settleFailedRevertLocked). The caller must not hold SMLock.
 //
 // The session is now genuinely divergent: the user plane still enforces the modification the UE
 // was never told about, and putting it back has failed too. Releasing the session is the right
@@ -1572,7 +1617,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 // but it has no state-machine handler, so a release the UE or the AMF asks for is dropped while it
 // holds; and the transaction that started this can set it back to Active. RevertFailed is the mark
 // that holds. The metric is what makes the session findable.
-func revertFailed(smContext *smfContext.SMContext, err error, cause string) {
+func revertFailed(smContext *smfContext.SMContext, revert *qos.PolicyUpdate, err error, cause string) {
 	smContext.SubPduSessLog.Errorf("reverting the user plane failed: %v; this session now enforces parameters the UE was never told about, and is not released here", err)
 	metrics.IncrementModificationAbandonedStats("revert_failure", cause)
 	smContext.SMLock.Lock()
@@ -1580,6 +1625,7 @@ func revertFailed(smContext *smfContext.SMContext, err error, cause string) {
 	// The mark that holds: the state above can be set back to Active by the transaction that
 	// started this, once its handler returns.
 	smContext.RevertFailed = true
+	smContext.FailedRevert = revert
 	smContext.SMLock.Unlock()
 }
 
@@ -1748,12 +1794,13 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 		reportUnansweredLocked(smContext, smContext.CommittedBeforeRanAnswer)
 		smContext.CommittedBeforeRanAnswer = nil
 		startDeferredModificationLocked(smContext)
+		dbStore := factory.SmfConfig.Configuration.EnableDbStore
 		smContext.SMLock.Unlock()
 
 		// This is no transaction, which would store the session when it ends, and the one that brought
 		// the UE's completion has stored it already. The QoS data marked unconfirmed since would be lost
 		// with a restart, and a decision repeating it taken for one in force.
-		if factory.SmfConfig.Configuration.EnableDbStore {
+		if dbStore {
 			storeSmContext(smContext)
 		}
 	})
@@ -1772,7 +1819,7 @@ func armRanAnswerGuardLocked(smContext *smfContext.SMContext) {
 //
 // QER identifiers are not returned. They come from a pool of 2^32 per UPF, are scoped to the PFCP
 // session on the wire, and one per rate change is what a superseded flow QER costs; freeing them
-// safely would mean proving no PDR still names one, for a pool that does not run out.
+// safely would take the walk freeUncarriedQERs makes, for a pool that does not run out.
 func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, freeIDs bool) {
 	if len(pfcpParam.removePDR) == 0 || smContext.Tunnel == nil {
 		return
@@ -1809,13 +1856,9 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 					if !freeIDs {
 						continue
 					}
-					if err := node.UPF.RemovePDR(pdr); err != nil {
-						smContext.SubPduSessLog.Warnf("returning PDR %d to the pool: %v", pdr.PDRID, err)
-					}
+					node.UPF.RemovePDR(pdr)
 					if pdr.FAR != nil && removedFAR[pdr.FAR] {
-						if err := node.UPF.RemoveFAR(pdr.FAR); err != nil {
-							smContext.SubPduSessLog.Warnf("returning FAR %d to the pool: %v", pdr.FAR.FARID, err)
-						}
+						node.UPF.RemoveFAR(pdr.FAR)
 					}
 				}
 			}
@@ -1831,26 +1874,43 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 // back: the user plane may hold it. No restoration can have sent the rules meanwhile
 // (RuleExchangeOut). The caller holds SMLock, and calls this before the pending update is discarded,
 // since the added rules are read from it.
-func takeBackUnapplied(smContext *smfContext.SMContext, err error) {
+func takeBackUnapplied(smContext *smfContext.SMContext, pfcpParam *pfcpParam, err error) {
 	if !notApplied(err) {
 		return
 	}
-	discardBuiltRules(smContext, addedPccRules(smContext))
+	discardBuiltRules(smContext, addedPccRules(smContext), pfcpParam)
 }
 
-// discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR and FAR identifiers, of
+// discardBuiltRules takes out of the tunnels the PDRs, and returns the PDR, FAR and QER identifiers, of
 // added, the rules an update adds, for a modification or revert the user plane does not hold.
 // BuildPfcpParam makes them in the tunnels before anything is sent, and a rule the user plane never
-// received would otherwise stay in the maps restoration re-installs from. The caller holds SMLock.
-func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule) {
-	if len(added) == 0 || smContext.Tunnel == nil {
+// received would otherwise stay in the maps restoration re-installs from. built is what BuildPfcpParam
+// returned for the update, or nil if that is no longer at hand: it names the QERs built for it that are on
+// no PDR, a session QER whose rules got none or the flow QERs undoRequalified took off. The caller holds
+// SMLock, and has called undoRequalified.
+func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule, built *pfcpParam) {
+	if smContext.Tunnel == nil {
 		return
 	}
 
 	discarded := &pfcpParam{}
+	// By UPF and identifier, since both directions' PDRs carry the session QER.
+	discardedQERs := map[*smfContext.UPF]map[uint32]*smfContext.QER{}
+	if built != nil {
+		for upf, qers := range built.builtQERs {
+			discardedQERs[upf] = maps.Clone(qers)
+		}
+	}
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		// The build makes the added rule's PDRs on every node of the path, not only the first.
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			if node.UPF == nil {
+				continue
+			}
+			if discardedQERs[node.UPF] == nil {
+				discardedQERs[node.UPF] = map[uint32]*smfContext.QER{}
+			}
+
 			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
 				if tunnel == nil {
 					continue
@@ -1866,6 +1926,11 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 					if pdr.FAR != nil {
 						discarded.removeFAR = append(discarded.removeFAR, pdr.FAR)
 					}
+					for _, qer := range pdr.QER {
+						if qer != nil {
+							discardedQERs[node.UPF][qer.QERID] = qer
+						}
+					}
 				}
 			}
 		}
@@ -1873,4 +1938,39 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 
 	// Built for this modification, so this start allocated them, whatever the session's origin.
 	forgetRemovedRules(smContext, discarded, true)
+	freeUncarriedQERs(smContext, discardedQERs)
+}
+
+// freeUncarriedQERs returns to each UPF's pool the identifiers of those of its qers that no PDR left in
+// the session's tunnels carries. Unlike a withdrawn rule's, whose flow QERs forgetRemovedRules leaves
+// allocated, a discarded rule's are on no user plane, and with its PDRs gone the session's release no
+// longer finds them. The session QER stays, on the PDRs of the rules that remain, unless it was built
+// for the discarded ones alone. Matched by identifier, as in sessionQERs. The caller holds SMLock.
+func freeUncarriedQERs(smContext *smfContext.SMContext, qers map[*smfContext.UPF]map[uint32]*smfContext.QER) {
+	for _, dataPath := range smContext.Tunnel.DataPathPool {
+		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+				if tunnel == nil {
+					continue
+				}
+
+				for _, pdr := range tunnel.PDR {
+					if pdr == nil {
+						continue
+					}
+					for _, qer := range pdr.QER {
+						if qer != nil {
+							delete(qers[node.UPF], qer.QERID)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for upf, uncarried := range qers {
+		for _, qer := range uncarried {
+			upf.RemoveQER(qer)
+		}
+	}
 }

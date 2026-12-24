@@ -255,7 +255,7 @@ func TestAnAddedRuleIsProgrammedAndTheEstablishedOnesAreNotTouched(t *testing.T)
 		s := newTwoRuleSession(t, false)
 		// The tunnels put what they build into the session's PFCP context.
 		s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{
-			upfNodeIP: {PDRs: map[uint16]*smf_context.PDR{}},
+			upfNodeIP: {NodeID: *smf_context.NewNodeID(upfNodeIP), PDRs: map[uint16]*smf_context.PDR{}},
 		}
 
 		decision := s.rateChange()
@@ -596,7 +596,9 @@ func (s *twoRuleSession) withPfcpContext() {
 	for _, pdr := range []*smf_context.PDR{s.allowUL, s.allowDL, s.cirUL, s.cirDL} {
 		pdrs[pdr.PDRID] = pdr
 	}
-	s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{upfNodeIP: {PDRs: pdrs}}
+	s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{
+		upfNodeIP: {NodeID: *smf_context.NewNodeID(upfNodeIP), PDRs: pdrs},
+	}
 }
 
 // A rule the user plane has accepted withdrawing is no longer the session's. Left in the tunnels,
@@ -674,7 +676,14 @@ func TestAWithdrawnRuleLeavesTheSession(t *testing.T) {
 func TestAWithdrawnRuleLeavesThePFCPContextItWasRecordedIn(t *testing.T) {
 	originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
 	t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
-	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error { return nil }
+	// Recorded under the address the UPF had when the session was allocated, which it no longer
+	// resolves to.
+	const allocatedAt = "10.99.0.1"
+	awaited := false
+	sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
+		awaited = sm.HasPendingUPF(allocatedAt)
+		return nil
+	}
 	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return nil }
 
 	s := newTwoRuleSession(t, false)
@@ -684,9 +693,6 @@ func TestAWithdrawnRuleLeavesThePFCPContextItWasRecordedIn(t *testing.T) {
 		s.sm.StopT3591()
 		s.sm.SMLock.Unlock()
 	})
-	// Recorded under the address the UPF had when the session was allocated, which it no longer
-	// resolves to.
-	const allocatedAt = "10.99.0.1"
 	recorded := s.sm.PFCPContext[upfNodeIP]
 	recorded.NodeID = s.sm.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID
 	s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{allocatedAt: recorded}
@@ -695,6 +701,9 @@ func TestAWithdrawnRuleLeavesThePFCPContextItWasRecordedIn(t *testing.T) {
 		t.Fatalf("ApplyModification: %v", err)
 	}
 
+	if !awaited {
+		t.Error("the answer is not awaited under the key the session is held under, which it is counted off by")
+	}
 	if recorded.PDRs[s.cirUL.PDRID] != nil || recorded.PDRs[s.cirDL.PDRID] != nil {
 		t.Error("the withdrawn rule's PDRs are still in the PFCP context recorded under the allocation-time address")
 	}
@@ -1135,7 +1144,7 @@ func TestACorrectionProgramsNothingForTheFlowItWithdraws(t *testing.T) {
 	for range 40 {
 		s := newTwoRuleSession(t, false)
 		s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{
-			upfNodeIP: {PDRs: map[uint16]*smf_context.PDR{}},
+			upfNodeIP: {NodeID: *smf_context.NewNodeID(upfNodeIP), PDRs: map[uint16]*smf_context.PDR{}},
 		}
 
 		decision := s.rateChange()

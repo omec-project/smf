@@ -5,6 +5,7 @@ package producer
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	smf_context "github.com/omec-project/smf/context"
@@ -152,7 +153,7 @@ func TestDiscardBuiltRulesGivesBackOnlyTheAddedRulesPDRs(t *testing.T) {
 		t.Fatal("the build left the added rule without a PDR in a tunnel")
 	}
 
-	discardBuiltRules(s.sm, addedPccRules(s.sm))
+	discardBuiltRules(s.sm, addedPccRules(s.sm), nil)
 
 	for dir, tunnel := range tunnelsOf(node) {
 		if tunnel.PDR["app"] != nil {
@@ -217,7 +218,7 @@ func TestDiscardBuiltRulesGivesBackEveryNodeOfThePath(t *testing.T) {
 	}
 	s.sm.SmPolicyUpdates = []*qos.PolicyUpdate{qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.addAppRule())}
 
-	discardBuiltRules(s.sm, addedPccRules(s.sm))
+	discardBuiltRules(s.sm, addedPccRules(s.sm), nil)
 
 	for name, node := range map[string]*smf_context.DataPathNode{"first": first, "second": second} {
 		for dir, tunnel := range tunnelsOf(node) {
@@ -266,4 +267,52 @@ func TestDiscardBuiltRulesGivesBackEveryNodeOfThePath(t *testing.T) {
 // tunnelsOf names a node's two tunnels by direction.
 func tunnelsOf(node *smf_context.DataPathNode) map[string]*smf_context.GTPTunnel {
 	return map[string]*smf_context.GTPTunnel{"uplink": node.UpLinkTunnel, "downlink": node.DownLinkTunnel}
+}
+
+// The QERs a build allocated are returned whether or not a PDR carries them: a session QER built for rules
+// that then got no PDR, and the flow QERs of established rules, which are put back on their old ones. A
+// modification that went unanswered keeps its own, as the user plane may hold them.
+func TestTheQERsOfAModificationNotAppliedAreReturned(t *testing.T) {
+	allocated := func(upf *smf_context.UPF) (ids []uint32) {
+		for id := range uint32(50) {
+			if upf.HoldsQER(id) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+
+	t.Run("session QER of a rule that could not be built", func(t *testing.T) {
+		s := newTwoRuleSession(t, false)
+		s.withPfcpContext()
+		s.emptyNode()
+		before := allocated(s.anchor().UPF)
+		decision := s.withAddedRule()
+		decision.GetPccRules()[addedRuleID].FlowInfos = nil // nothing to build a PDR from
+
+		if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, decision)); err == nil {
+			t.Fatal("a modification that could not be built was reported as applied")
+		}
+		if after := allocated(s.anchor().UPF); !slices.Equal(after, before) {
+			t.Errorf("QERs %v are allocated after the modification, want the %v before it", after, before)
+		}
+	})
+
+	for _, tc := range modificationFailures {
+		t.Run("flow QERs of a changed rule, "+tc.name, func(t *testing.T) {
+			originalPfcp := sendPfcpSessionModifyReq
+			t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+			sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error { return tc.failure }
+			s := newTwoRuleSession(t, false)
+			s.withPfcpContext()
+			before := allocated(s.anchor().UPF)
+
+			if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.rateChange())); err == nil {
+				t.Fatal("a failed modification was reported as applied")
+			}
+			if after := allocated(s.anchor().UPF); slices.Equal(after, before) != tc.notHeld {
+				t.Errorf("QERs %v are allocated after the modification, %v before it; returned: want %v", after, before, tc.notHeld)
+			}
+		})
+	}
 }

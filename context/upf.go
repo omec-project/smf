@@ -535,11 +535,6 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 		return nil, fmt.Errorf("PCC rule %s carries no flow information", rule.GetPccRuleId())
 	}
 
-	// create empty PDR
-	if pdr, err = upf.AddPDR(); err != nil {
-		return nil, err
-	}
-
 	// SDF Filter
 	sdfFilter := SDFFilter{}
 
@@ -551,8 +546,8 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 		sdfFilter.Fd = true
 		sdfFilter.FlowDescription = []byte(flow.GetFlowDescription())
 		sdfFilter.LengthOfFlowDescription = uint16(len(sdfFilter.FlowDescription))
-		if id, err := strconv.ParseUint(flow.GetPackFiltId(), 10, 32); err != nil {
-			return nil, err
+		if id, parseErr := strconv.ParseUint(flow.GetPackFiltId(), 10, 32); parseErr != nil {
+			return nil, parseErr
 		} else {
 			sdfFilter.SdfFilterId = uint32(id)
 		}
@@ -578,6 +573,12 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 
 	pdi := PDI{
 		SDFFilter: &sdfFilter,
+	}
+
+	// Allocated once nothing about the rule can refuse it: a PDR not returned is in no tunnel, and
+	// nothing would return its identifiers.
+	if pdr, err = upf.AddPDR(); err != nil {
+		return nil, err
 	}
 
 	pdr.PDI = pdi
@@ -606,6 +607,7 @@ func (upf *UPF) AddPDR() (*PDR, error) {
 	}
 
 	if newFAR, err := upf.AddFAR(); err != nil {
+		upf.RemovePDR(pdr)
 		return nil, err
 	} else {
 		pdr.FAR = newFAR
@@ -665,16 +667,21 @@ func (upf *UPF) AddQER() (*QER, error) {
 	return qer, nil
 }
 
-// *** add unit test ***//
-func (upf *UPF) RemovePDR(pdr *PDR) (err error) {
-	if upf.UPFStatus != AssociatedSetUpSuccess {
-		err = fmt.Errorf("this upf not associate with smf")
-		return err
+// RemovePDR returns the PDR's identifier to this UPF's pool. RemoveFAR, RemoveBAR and RemoveQER do the
+// same for theirs. None of them asks whether the UPF is associated: the pools are the SMF's own record,
+// they outlive the association, and the caller drops the rule either way. Refused while the UPF had
+// restarted and was yet to re-associate, the identifier was lost for the life of the process.
+//
+// Nor does a UPF that lost the association but still holds the rule make this unsafe: a rule ID identifies
+// a rule "within a session" (TS 29.244 clause 5.2.1), so another session given the identifier meanwhile
+// does not collide with it there.
+//
+// A rule that no longer has its identifier returns nothing: one removed twice, as the session QER is by the
+// release of each PDR carrying it, would otherwise free an identifier given to another session in between.
+func (upf *UPF) RemovePDR(pdr *PDR) {
+	if upf.pdrPool.CompareAndDelete(pdr.PDRID, pdr) {
+		upf.pdrIDGenerator.FreeID(int64(pdr.PDRID))
 	}
-
-	upf.pdrIDGenerator.FreeID(int64(pdr.PDRID))
-	upf.pdrPool.Delete(pdr.PDRID)
-	return nil
 }
 
 // HoldsPDR reports whether the PDR with this identifier is still allocated from this UPF's pool.
@@ -689,40 +696,31 @@ func (upf *UPF) HoldsFAR(farID uint32) bool {
 	return ok
 }
 
-// *** add unit test ***//
-func (upf *UPF) RemoveFAR(far *FAR) (err error) {
-	if upf.UPFStatus != AssociatedSetUpSuccess {
-		err = fmt.Errorf("this upf not associate with smf")
-		return err
-	}
-
-	upf.farIDGenerator.FreeID(int64(far.FARID))
-	upf.farPool.Delete(far.FARID)
-	return nil
+// HoldsQER reports whether the QER with this identifier is still allocated from this UPF's pool.
+func (upf *UPF) HoldsQER(qerID uint32) bool {
+	_, ok := upf.qerPool.Load(qerID)
+	return ok
 }
 
-// *** add unit test ***//
-func (upf *UPF) RemoveBAR(bar *BAR) (err error) {
-	if upf.UPFStatus != AssociatedSetUpSuccess {
-		err = fmt.Errorf("this upf not associate with smf")
-		return err
+// RemoveFAR returns the FAR's identifier to this UPF's pool, associated or not: see RemovePDR.
+func (upf *UPF) RemoveFAR(far *FAR) {
+	if upf.farPool.CompareAndDelete(far.FARID, far) {
+		upf.farIDGenerator.FreeID(int64(far.FARID))
 	}
-
-	upf.barIDGenerator.FreeID(int64(bar.BARID))
-	upf.barPool.Delete(bar.BARID)
-	return nil
 }
 
-// *** add unit test ***//
-func (upf *UPF) RemoveQER(qer *QER) (err error) {
-	if upf.UPFStatus != AssociatedSetUpSuccess {
-		err = fmt.Errorf("this upf not associate with smf")
-		return err
+// RemoveBAR returns the BAR's identifier to this UPF's pool, associated or not: see RemovePDR.
+func (upf *UPF) RemoveBAR(bar *BAR) {
+	if upf.barPool.CompareAndDelete(bar.BARID, bar) {
+		upf.barIDGenerator.FreeID(int64(bar.BARID))
 	}
+}
 
-	upf.qerIDGenerator.FreeID(int64(qer.QERID))
-	upf.qerPool.Delete(qer.QERID)
-	return nil
+// RemoveQER returns the QER's identifier to this UPF's pool, associated or not: see RemovePDR.
+func (upf *UPF) RemoveQER(qer *QER) {
+	if upf.qerPool.CompareAndDelete(qer.QERID, qer) {
+		upf.qerIDGenerator.FreeID(int64(qer.QERID))
+	}
 }
 
 func (upf *UPF) isSupportSnssai(snssai *SNssai) bool {

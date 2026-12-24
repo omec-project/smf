@@ -952,6 +952,12 @@ type deletionTarget struct {
 }
 
 func releaseTunnel(smContext *smf_context.SMContext) bool {
+	return releaseTunnelFrom(smContext, smContext.RestoredFromStore())
+}
+
+// releaseTunnelFrom is releaseTunnel, with the deletions sent only to UPFs known to hold the session yet if
+// onlyHolders: a session read back from the datastore, or one that a restarted UPF would not take back.
+func releaseTunnelFrom(smContext *smf_context.SMContext, onlyHolders bool) bool {
 	if smContext.Tunnel == nil {
 		smContext.SubPduSessLog.Warnln("releaseTunnel, pfcp tunnel already released")
 		return false
@@ -1004,10 +1010,10 @@ func releaseTunnel(smContext *smf_context.SMContext) bool {
 			// session: a deletion addressed to that SEID would remove the other session. So the
 			// deletion is sent only to the incarnation that acknowledged the session, and not at all
 			// when the document does not record which one that was.
-			if smContext.RestoredFromStore() &&
-				!acknowledgedByHeldIncarnation(smContext.PFCPContext[pfcpKey], curDataPathNode.UPF) {
+			// Restoration releases a live session on the same terms, one of its nodes having restarted.
+			if onlyHolders && !acknowledgedByHeldIncarnation(smContext, pfcpKey, curDataPathNode.UPF) {
 				smContext.SubPduSessLog.Warnf("releaseTunnel, UPF[%s] is not known to be the incarnation that acknowledged "+
-					"the stored session; no deletion sent", pfcpKey)
+					"the session; no deletion sent", pfcpKey)
 				continue
 			}
 			pendingUPF[pfcpKey] = true
@@ -1040,14 +1046,15 @@ func releaseTunnel(smContext *smf_context.SMContext) bool {
 // incarnation of the node this SMF is associated with now, and whether the node still holds it.
 // Compared in whole seconds, as restoration compares them. A node that is not associated is never
 // that incarnation: after a heartbeat reports a restart, the timestamp held for it is the previous
-// incarnation's until it re-associates. Nor does an unchanged timestamp mean the node kept the
-// session: the association this start of the SMF set up replaced the one the session was
+// incarnation's until it re-associates. Nor does an unchanged timestamp mean the node kept a session
+// read back from the datastore: the association this start of the SMF set up replaced the one it was
 // established under, and the node deleted that one's sessions unless it says it retained them
 // (TS 29.244 clause 6.2.6.2.2).
-func acknowledgedByHeldIncarnation(pfcpContext *smf_context.PFCPSessionContext, upf *smf_context.UPF) bool {
-	acknowledgedAt := pfcpContext.AcknowledgedAtRecovery
+func acknowledgedByHeldIncarnation(smContext *smf_context.SMContext, pfcpKey string, upf *smf_context.UPF) bool {
+	acknowledgedAt := smContext.PFCPContext[pfcpKey].AcknowledgedAtRecovery
 	held, associated, retained := upf.AssociatedIncarnation()
-	return associated && retained && !acknowledgedAt.IsZero() && acknowledgedAt.Unix() == held.Unix()
+	return associated && (retained || !smContext.RestoredFromStore()) &&
+		!acknowledgedAt.IsZero() && acknowledgedAt.Unix() == held.Unix()
 }
 
 func SendPduSessN1N2Transfer(smContext *smf_context.SMContext, success bool) error {
@@ -1228,7 +1235,7 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 			// separate defect, and pretending to await answers that were never asked for
 			// does not fix it.
 			smContext.ResetPendingUPF(nil)
-			smContext.AddPendingUPF(ANUPF.GetNodeIP())
+			smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(ANUPF.UPF.NodeID))
 
 			// The response handler only signals SBIPFCPCommunicationChan while the context
 			// is in this state. Without the transition the modification was answered, the

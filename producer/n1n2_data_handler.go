@@ -54,6 +54,20 @@ type pfcpParam struct {
 	// The established PDRs the build changed in place, as they were before, for a modification
 	// the user plane does not accept to put back.
 	requalified []requalifiedPDR
+	// The QERs BuildPfcpParam allocated, by UPF and identifier, other than the added rules' own: those
+	// are found on the rules' PDRs, and these need not be on any once the build is taken back.
+	builtQERs map[*context.UPF]map[uint32]*context.QER
+}
+
+// recordBuilt records that the build allocated qer from upf's pool.
+func (p *pfcpParam) recordBuilt(upf *context.UPF, qer *context.QER) {
+	if p.builtQERs == nil {
+		p.builtQERs = map[*context.UPF]map[uint32]*context.QER{}
+	}
+	if p.builtQERs[upf] == nil {
+		p.builtQERs[upf] = map[uint32]*context.QER{}
+	}
+	p.builtQERs[upf][qer.QERID] = qer
 }
 
 // requalifiedPDR is an established PDR the build changed, with what it carried before.
@@ -100,12 +114,12 @@ func buildAccessForwardingParameters(smContext *context.SMContext,
 // marked RULE_UPDATE (set by HandleHandoverRequestAcknowledgeTransfer) and
 // accumulates them into param. It returns a PendingUPF map; the caller should
 // assign it to smContext.PendingUPF only when a PFCP modify will be sent.
-func collectHoFARsForPFCPModify(tunnel *context.UPTunnel, param *pfcpParam) context.PendingUPF {
+func collectHoFARsForPFCPModify(smContext *context.SMContext, param *pfcpParam) context.PendingUPF {
 	pendingUPF := make(context.PendingUPF)
-	if tunnel == nil {
+	if smContext.Tunnel == nil {
 		return pendingUPF
 	}
-	for _, dataPath := range tunnel.DataPathPool {
+	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		if !dataPath.Activated {
 			continue
 		}
@@ -116,9 +130,7 @@ func collectHoFARsForPFCPModify(tunnel *context.UPTunnel, param *pfcpParam) cont
 			}
 			param.pdrList = append(param.pdrList, DLPDR)
 			param.farList = append(param.farList, DLPDR.FAR)
-			if _, exist := pendingUPF[ANUPF.GetNodeIP()]; !exist {
-				pendingUPF[ANUPF.GetNodeIP()] = true
-			}
+			pendingUPF[smContext.PFCPContextKeyOrAddress(ANUPF.UPF.NodeID)] = true
 		}
 	}
 	return pendingUPF
@@ -784,7 +796,7 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 						if DLPDR.FAR.ForwardingParameters != nil {
 							DLPDR.FAR.ForwardingParameters.OuterHeaderCreation = nil
 						}
-						smContext.AddPendingUPF(ANUPF.GetNodeIP())
+						smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(ANUPF.UPF.NodeID))
 						farList = append(farList, DLPDR.FAR)
 					}
 				}
@@ -893,7 +905,7 @@ func HandleUpdateHoState(txn *transaction.Transaction, response *models.UpdateSm
 		// target gNB (3GPP TS 23.502 §4.9.1.3.3, steps 9a/10a).
 		// The FAR OuterHeaderCreation fields were just populated by
 		// HandleHandoverRequestAcknowledgeTransfer above.
-		pendingUPF := collectHoFARsForPFCPModify(smContext.Tunnel, pfcpParam)
+		pendingUPF := collectHoFARsForPFCPModify(smContext, pfcpParam)
 		if len(pendingUPF) > 0 {
 			smContext.MergePendingUPF(pendingUPF)
 			pfcpAction.sendPfcpModify = true
@@ -1043,7 +1055,7 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 					pdrList = append(pdrList, DLPDR)
 					farList = append(farList, DLPDR.FAR)
 
-					smContext.AddPendingUPF(ANUPF.GetNodeIP())
+					smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(ANUPF.UPF.NodeID))
 				}
 			}
 		}
@@ -1212,7 +1224,7 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 					pdrList = append(pdrList, DLPDR)
 					farList = append(farList, DLPDR.FAR)
 
-					smContext.AddPendingUPF(ANUPF.GetNodeIP())
+					smContext.AddPendingUPF(smContext.PFCPContextKeyOrAddress(ANUPF.UPF.NodeID))
 				}
 			}
 		}

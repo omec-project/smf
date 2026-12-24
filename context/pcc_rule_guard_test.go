@@ -88,3 +88,24 @@ func TestARefusedActivationReturnsWhatItAllocated(t *testing.T) {
 		t.Errorf("after a refused activation the user plane still holds %d PDRs and %d FARs; every refused session keeps its own", pdrs, fars)
 	}
 }
+
+// A rule that no PDR can be built from costs none: a PDR that is not returned is in no tunnel, so nothing
+// returned its identifiers, and each such rule the PCF sent took one of each from the pools for good.
+func TestARuleNoPDRCanBeBuiltFromAllocatesNothing(t *testing.T) {
+	upf := NewUPF(NewNodeID("10.0.0.3"), nil)
+	t.Cleanup(func() { RemoveUPFNodeByNodeID(upf.NodeID) })
+	upf.UPFStatus = AssociatedSetUpSuccess
+
+	flow := models.NewFlowInformation()
+	flow.SetFlowDescription("permit out ip from 192.0.2.1/32 to assigned")
+	flow.SetPackFiltId("not-a-number")
+	rule := models.NewPccRule("app-rule")
+	rule.SetFlowInfos([]models.FlowInformation{*flow})
+
+	if _, err := upf.BuildCreatePdrFromPccRule(rule); err == nil {
+		t.Fatal("a PDR was built for a rule whose packet filter has no usable identifier")
+	}
+	if pdrs, fars := countAllocated(upf); pdrs != 0 || fars != 0 {
+		t.Errorf("the refused rule left %d PDRs and %d FARs allocated", pdrs, fars)
+	}
+}
