@@ -6,6 +6,7 @@ package producer
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"testing"
@@ -259,13 +260,13 @@ func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
 				s.sm.StopT3591()
 			})
 			s.sm.PFCPContext[upfNodeIP].RemoteSEID = 7
-			s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{RemoteSEID: 8}
+			s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{NodeID: *smf_context.NewNodeID(otherNodeIP), RemoteSEID: 8}
 
 			sends := 0
 			sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
 				// The restart may be of either node: restoring one sends the other a modification.
 				for nodeIP, seid := range map[string]uint64{upfNodeIP: 7, otherNodeIP: 8} {
-					if got := reissue(sm, nodeIP); got != reissueDeferred {
+					if got := reissue(sm, *smf_context.NewNodeID(nodeIP), nodeIP); got != reissueDeferred {
 						t.Errorf("restoring %s while request %d is out gave outcome %d, want it deferred", nodeIP, sends+1, got)
 					}
 					if got := sm.PFCPContext[nodeIP].RemoteSEID; got != seid {
@@ -298,7 +299,7 @@ func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
 			// Whether the session is restored is what is asked here; with no activated path, nothing is
 			// posted to the network.
 			s.sm.Tunnel.DataPathPool[1].Activated = false
-			if got := reissue(s.sm, upfNodeIP); got != reissueSent {
+			if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP), upfNodeIP); got != reissueSent {
 				t.Errorf("restoring the anchor after the exchange gave outcome %d, want it sent", got)
 			}
 		})
@@ -380,7 +381,7 @@ func TestARestorationWaitsForARevertThatIsOwed(t *testing.T) {
 		t.Fatal("the abandoned modification started no revert")
 	}
 
-	if got := reissue(s.sm, upfNodeIP); got != reissueDeferred {
+	if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP), upfNodeIP); got != reissueDeferred {
 		t.Errorf("restoring the session while its revert is owed gave outcome %d, want it deferred", got)
 	}
 	revert()
@@ -395,7 +396,7 @@ func TestARestorationWaitsForARevertThatIsOwed(t *testing.T) {
 
 	// With no activated path, nothing is posted to the network.
 	s.sm.Tunnel.DataPathPool[1].Activated = false
-	if got := reissue(s.sm, upfNodeIP); got != reissueSent {
+	if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP), upfNodeIP); got != reissueSent {
 		t.Errorf("restoring the session after the revert gave outcome %d, want it sent", got)
 	}
 }
@@ -458,5 +459,209 @@ func TestARuleTakenBackReturnsTheQERsOnlyItCarried(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A revert addressed to a user plane that restarted fails: that node no longer knows the session (TS
+// 29.244 clause 6.3.3.3), or does not answer. The restoration that follows installs the committed policy
+// and not the abandoned one, and the session can be modified again. The restart of another user plane
+// settles nothing, since the one the revert failed on still enforces the abandoned rules.
+func TestARestorationInstallsTheCommittedPolicyAfterAFailedRevert(t *testing.T) {
+	for _, change := range []struct {
+		name     string
+		decision func(*twoRuleSession) *models.SmPolicyDecision
+	}{
+		{"rule added", (*twoRuleSession).withAddedRule},
+		{"rate changed", (*twoRuleSession).rateChange},
+		{"rule deleted", (*twoRuleSession).deleteDedicatedRule},
+	} {
+		for _, tc := range modificationFailures {
+			t.Run(change.name+", "+tc.name, func(t *testing.T) {
+				originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
+				t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
+
+				const otherNodeIP = "10.0.0.8"
+				s := newTwoRuleSession(t, false)
+				s.withPfcpContext()
+				s.withConnection(true)
+				s.sm.SubPfcpLog = zap.NewNop().Sugar()
+				s.sm.PFCPContext[upfNodeIP].RemoteSEID = 7
+				s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{NodeID: *smf_context.NewNodeID(otherNodeIP), RemoteSEID: 8}
+				flow := models.NewFlowInformation()
+				flow.SetFlowDescription("permit out ip from 192.168.250.1/32 to assigned")
+				flow.SetPackFiltId("5")
+				s.cirRule.SetFlowInfos([]models.FlowInformation{*flow})
+				committedRule := s.cirRule
+				s.sm.SmPolicyData.SmCtxtPccRules.PccRules[cirRuleID] = &committedRule
+				// The rates of the fixture's QoS data and session AMBR, as establishment programs them.
+				committed := smf_context.MBR{ULMBR: 3000, DLMBR: 6000}
+				s.cirULQER.MBR, s.cirDLQER.MBR = &committed, &committed
+				s.sessQER.MBR = &smf_context.MBR{ULMBR: 150000, DLMBR: 200000}
+
+				var abandoned []*smf_context.PDR
+				sends := 0
+				sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+					sends++
+					if sends == 1 {
+						return nil // the modification
+					}
+					for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+						if pdr := tunnel.PDR[addedRuleID]; pdr != nil {
+							abandoned = append(abandoned, pdr)
+						}
+					}
+					return tc.failure // its revert
+				}
+				sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return errors.New("amf unreachable") }
+
+				if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, change.decision(s))); err == nil {
+					t.Fatal("the undeliverable modification was reported as delivered")
+				}
+				if sends != 2 || !s.sm.RevertFailed {
+					t.Fatalf("sent %d requests, revert failed: %v; want the modification and its failed revert", sends, s.sm.RevertFailed)
+				}
+
+				if revertFailedOn(s.sm, otherNodeIP) {
+					t.Error("the restart of another node settles the revert that failed on this one")
+				}
+				if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP), upfNodeIP); got != reissueSent {
+					t.Fatalf("restoring the session gave outcome %d, want it sent", got)
+				}
+
+				if s.sm.RevertFailed || s.sm.FailedRevert != nil {
+					t.Error("the restored session is still marked as one whose revert failed")
+				}
+				if got := s.sm.CurrentState(); got != smf_context.SmStateActive {
+					t.Errorf("the restored session is %s, want it active", got)
+				}
+				for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+					if len(tunnel.PDR) != 2 || tunnel.PDR[allowRuleID] == nil || tunnel.PDR[cirRuleID] == nil {
+						t.Fatalf("the restoration installs the rules %v, want the two committed ones", slices.Sorted(maps.Keys(tunnel.PDR)))
+					}
+					carried := tunnel.PDR[cirRuleID].QER
+					if len(carried) != 2 {
+						t.Fatalf("the dedicated rule carries %d QERs, want its own and the session's", len(carried))
+					}
+					if !slices.ContainsFunc(carried, func(qer *smf_context.QER) bool { return qer.QERID == s.sessQER.QERID }) {
+						t.Error("the dedicated rule does not carry the session QER")
+					}
+					if !slices.ContainsFunc(carried, func(qer *smf_context.QER) bool { return *qer.MBR == committed }) {
+						t.Errorf("the dedicated rule carries no QER at its committed rate %v", committed)
+					}
+				}
+				for _, pdr := range abandoned {
+					if s.anchor().UPF.HoldsPDR(pdr.PDRID) || s.anchor().UPF.HoldsFAR(pdr.FAR.FARID) {
+						t.Errorf("PDR %d of the abandoned rule, or its FAR, was not returned to the pool", pdr.PDRID)
+					}
+				}
+			})
+		}
+	}
+}
+
+// undeliveredRemoval leaves the session with a failed revert of a rule's removal: the user plane accepts
+// the removal, the UE's Command cannot be sent, and the revert is not built, since the committed rule it
+// brings back has no flow information to build a PDR from.
+func (s *twoRuleSession) undeliveredRemoval(t *testing.T) {
+	t.Helper()
+	originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
+	t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
+	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error { return nil }
+	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return errors.New("amf unreachable") }
+
+	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.deleteDedicatedRule())); err == nil {
+		t.Fatal("the undeliverable modification was reported as delivered")
+	}
+	if !s.sm.RevertFailed {
+		t.Fatal("the revert that could not be built is not recorded as failed")
+	}
+}
+
+// A failed revert that cannot be applied to the session's rules leaves them the abandoned ones, so the
+// session is not restored with them.
+func TestASessionWhoseFailedRevertCannotBeAppliedIsNotRestored(t *testing.T) {
+	s := newTwoRuleSession(t, false)
+	s.withPfcpContext()
+	s.withConnection(true)
+	s.sm.SubPfcpLog = zap.NewNop().Sugar()
+	const remoteSEID = 7
+	s.sm.PFCPContext[upfNodeIP].RemoteSEID = remoteSEID
+	s.undeliveredRemoval(t)
+
+	if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP), upfNodeIP); got != reissueUnsettled {
+		t.Errorf("restoring the session gave outcome %d, want it unsettled", got)
+	}
+	if got := s.sm.PFCPContext[upfNodeIP].RemoteSEID; got != remoteSEID {
+		t.Errorf("the session's remote SEID is %d, want %d: no establishment was to be sent", got, remoteSEID)
+	}
+	if !s.sm.RevertFailed || s.sm.FailedRevert == nil {
+		t.Error("the session is no longer marked as one whose revert failed")
+	}
+}
+
+// The restart leaves such a session with no user plane, and no later sweep comes for it, so the run
+// releases it with the others it could not restore.
+func TestARunReleasesASessionWhoseFailedRevertCannotBeApplied(t *testing.T) {
+	restoreQuickly(t)
+	s := newTwoRuleSession(t, false)
+	pooled := sessionOn(t, "imsi-208930000000181", 1, upfNodeIP)
+	pooled.SMLock.Lock()
+	pooled.Tunnel, pooled.PDUAddress = s.sm.Tunnel, s.sm.PDUAddress
+	pooled.SmPolicyData = s.sm.SmPolicyData
+	pooled.PDUAddress.UpfProvided = true // not from a pool of this SMF, to return it to
+	pooled.PFCPContext[upfNodeIP].PDRs = map[uint16]*smf_context.PDR{}
+	pooled.SMContextState = smf_context.SmStateActive
+	pooled.SMLock.Unlock()
+	s.sm = pooled
+	s.withConnection(true)
+	s.undeliveredRemoval(t)
+	upf := s.anchor().UPF
+	if !upf.HoldsPDR(s.allowUL.PDRID) {
+		t.Fatal("precondition: the session's uplink PDR is not allocated from its UPF")
+	}
+
+	restoreSessions(*smf_context.NewNodeID(upfNodeIP), upfNodeIP, &restorationRun{})
+
+	if smf_context.GetSMContext(pooled.Ref) != nil {
+		t.Error("the run left a session in the pool with no user plane")
+	}
+
+	// Its rules' identifiers go back to the UPF's pools: nothing returns them once the context is gone.
+	for _, pdr := range []*smf_context.PDR{s.allowUL, s.allowDL} {
+		if upf.HoldsPDR(pdr.PDRID) || upf.HoldsFAR(pdr.FAR.FARID) {
+			t.Errorf("the released session still holds its PDR %d or FAR %d", pdr.PDRID, pdr.FAR.FARID)
+		}
+		for _, qer := range pdr.QER {
+			if upf.HoldsQER(qer.QERID) {
+				t.Errorf("the released session still holds QER %d of its PDR %d", qer.QERID, pdr.PDRID)
+			}
+		}
+	}
+}
+
+// The node a session is held on is told by the PFCP context it was allocated, not by the node's address
+// as it resolves now: an FQDN UPF's address can move under the DNS refresh in between.
+func TestAFailedRevertIsMatchedToItsNodeAfterItsAddressMoved(t *testing.T) {
+	const fqdn, allocatedIP, movedIP = "upf.revert-drift.test", "10.0.0.17", "10.0.0.18"
+	smf_context.InsertDnsHostIp(fqdn, net.ParseIP(allocatedIP))
+	nodeID := *smf_context.NewNodeID(fqdn)
+
+	s := newTwoRuleSession(t, false)
+	s.sm.SubPfcpLog = zap.NewNop().Sugar()
+	s.anchor().UPF.NodeID = nodeID
+	t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(nodeID) })
+	s.sm.PFCPContext = map[string]*smf_context.PFCPSessionContext{allocatedIP: {NodeID: nodeID, RemoteSEID: 7}}
+	s.sm.FailedRevert = &qos.PolicyUpdate{}
+	smf_context.InsertDnsHostIp(fqdn, net.ParseIP(movedIP))
+
+	if !revertFailedOn(s.sm, allocatedIP) {
+		t.Error("the failed revert is not found on the node the session was allocated on")
+	}
+	if revertFailedOn(s.sm, movedIP) {
+		t.Error("the failed revert is found under an address the session is not held under")
+	}
+	markRulesUncreated(s.sm, allocatedIP)
+	if s.allowUL.State != smf_context.RULE_INITIAL {
+		t.Error("the rules on that node are not marked for the establishment to carry")
 	}
 }

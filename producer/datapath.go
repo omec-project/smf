@@ -19,6 +19,12 @@ type PFCPState struct {
 }
 
 // SendPFCPRules send all datapaths to UPFs
+//
+// Restoration calls it with SMLock held. The create FSM does not hold it, and must not: the UPF adapter's
+// answer is handled inside the send, by a handler that takes SMLock. Nor does the create need it to look up
+// the PFCP contexts below. Their entries were made before it, and only two things change them afterwards:
+// a branch activation, which follows the answer to a modification, and a restoration, which leaves alone a
+// session no UPF has acknowledged.
 func SendPFCPRules(smContext *context.SMContext) {
 	pfcpPool := make(map[string]*PFCPState)
 
@@ -49,9 +55,12 @@ func SendPFCPRules(smContext *context.SMContext) {
 					}
 				}
 
-				pfcpState := pfcpPool[curDataPathNode.GetNodeIP()]
+				// The key the session is held under, which is also the address it is sent to: an FQDN UPF's
+				// can move between that and here, and a fresh resolution then names no PFCP context.
+				ip := smContext.PFCPContextKeyOrAddress(curDataPathNode.UPF.NodeID)
+				pfcpState := pfcpPool[ip]
 				if pfcpState == nil {
-					pfcpPool[curDataPathNode.GetNodeIP()] = &PFCPState{
+					pfcpPool[ip] = &PFCPState{
 						nodeID:  curDataPathNode.UPF.NodeID,
 						port:    curDataPathNode.UPF.PFCPPort(),
 						pdrList: pdrList,

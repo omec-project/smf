@@ -4,9 +4,11 @@
 package context
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/util/idgenerator"
 )
 
 func TestGetInterfaceReturnsActualSliceElement(t *testing.T) {
@@ -94,5 +96,93 @@ func TestAnUnassociatedUPFTakesItsIdentifiersBack(t *testing.T) {
 	}
 	if upf.HoldsQER(qer.QERID) {
 		t.Errorf("QER %d is still allocated", qer.QERID)
+	}
+}
+
+// A rule removed a second time leaves its identifier to the rule that has it now. The release of a session
+// removes its session QER once for each PDR carrying it, and another session can be given the identifier in
+// between.
+func TestARuleRemovedTwiceLeavesItsIdentifierToTheNextHolder(t *testing.T) {
+	upf := NewUPF(NewNodeID("10.40.0.2"), nil)
+	t.Cleanup(func() { RemoveUPFNodeByNodeID(upf.NodeID) })
+	upf.UPFStatus = AssociatedSetUpSuccess
+	// One identifier of each kind, so that the next holder is given the one just returned.
+	upf.pdrIDGenerator = idgenerator.NewGenerator(1, 1)
+	upf.farIDGenerator = idgenerator.NewGenerator(1, 1)
+	upf.barIDGenerator = idgenerator.NewGenerator(1, 1)
+	upf.qerIDGenerator = idgenerator.NewGenerator(1, 1)
+
+	allocate := func() (*PDR, *BAR, *QER) {
+		t.Helper()
+		pdr, pdrErr := upf.AddPDR()
+		bar, barErr := upf.AddBAR()
+		qer, qerErr := upf.AddQER()
+		if err := errors.Join(pdrErr, barErr, qerErr); err != nil {
+			t.Fatalf("allocating the rules: %v", err)
+		}
+		return pdr, bar, qer
+	}
+	oldPDR, oldBAR, oldQER := allocate()
+	remove := func() {
+		upf.RemovePDR(oldPDR)
+		upf.RemoveFAR(oldPDR.FAR)
+		upf.RemoveBAR(oldBAR)
+		upf.RemoveQER(oldQER)
+	}
+	remove()
+	pdr, bar, qer := allocate()
+	if pdr.PDRID != oldPDR.PDRID || pdr.FAR.FARID != oldPDR.FAR.FARID || bar.BARID != oldBAR.BARID || qer.QERID != oldQER.QERID {
+		t.Fatal("precondition: the next holder was not given the identifiers returned")
+	}
+
+	remove()
+	_, holdsBAR := upf.barPool.Load(bar.BARID)
+	if !upf.HoldsPDR(pdr.PDRID) || !upf.HoldsFAR(pdr.FAR.FARID) || !holdsBAR || !upf.HoldsQER(qer.QERID) {
+		t.Error("removing the old rules again took the next holder's out of the pools")
+	}
+	for kind, ids := range map[string]*idgenerator.IDGenerator{
+		"PDR": upf.pdrIDGenerator, "FAR": upf.farIDGenerator, "BAR": upf.barIDGenerator, "QER": upf.qerIDGenerator,
+	} {
+		if id, err := ids.Allocate(); err == nil {
+			t.Errorf("%s identifier %d can be given out again while the next holder has it", kind, id)
+		}
+	}
+}
+
+// Deactivating a path returns the identifiers of every node on it, past one that lacks a tunnel, as a node
+// read back from the datastore can. It leaves the path linked, for releaseTunnel to delete each node's
+// session.
+func TestDeactivatingAPathReachesEveryNode(t *testing.T) {
+	var nodes []*DataPathNode
+	for _, ip := range []string{"10.40.0.11", "10.40.0.12", "10.40.0.13"} {
+		upf := NewUPF(NewNodeID(ip), nil)
+		t.Cleanup(func() { RemoveUPFNodeByNodeID(upf.NodeID) })
+		upf.UPFStatus = AssociatedSetUpSuccess
+		node := NewDataPathNode()
+		node.UPF = upf
+		pdr, err := upf.AddPDR()
+		if err != nil {
+			t.Fatalf("AddPDR: %v", err)
+		}
+		node.DownLinkTunnel.PDR["default"] = pdr
+		if len(nodes) > 0 {
+			nodes[len(nodes)-1].AddNext(node)
+			node.AddPrev(nodes[len(nodes)-1])
+		}
+		nodes = append(nodes, node)
+	}
+	nodes[1].UpLinkTunnel = nil
+	last := nodes[2]
+	last.UpLinkTunnel.PDR["default"] = last.DownLinkTunnel.PDR["default"]
+	last.DownLinkTunnel = nil
+
+	(&DataPath{FirstDPNode: nodes[0]}).DeactivateTunnelAndPDR(&SMContext{})
+	for i, node := range nodes {
+		if pdrs, fars := countAllocated(node.UPF); pdrs != 0 || fars != 0 {
+			t.Errorf("node %d still holds %d PDRs and %d FARs", i, pdrs, fars)
+		}
+	}
+	if nodes[0].Next() != nodes[1] || nodes[1].Next() != last || last.Prev() != nodes[1] {
+		t.Error("the path is no longer linked")
 	}
 }

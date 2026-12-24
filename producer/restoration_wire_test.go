@@ -54,7 +54,7 @@ func TestARestoredSessionIsSentAsAnEstablishmentNotAModification(t *testing.T) {
 	pfcpCtx := smContext.PFCPContext["127.0.0.1"]
 	pfcpCtx.RemoteSEID = 0xBEEF
 
-	if reissue(smContext, "127.0.0.1") != reissueSent {
+	if reissue(smContext, *context.NewNodeID("127.0.0.1"), "127.0.0.1") != reissueSent {
 		t.Fatalf("the session was not re-issued")
 	}
 

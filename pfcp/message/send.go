@@ -515,7 +515,9 @@ func sendPfcpSessionModificationRequest(
 	awaited bool,
 ) error {
 	seqNum := getSeqNumber()
-	upNodeIDStr := upNodeID.ResolveNodeIdToIp().String()
+	// Found by the NodeID the session was allocated under, as for a deletion: an FQDN UPF's address can have
+	// moved since, and a key built from the new address names no entry.
+	upNodeIDStr := ctx.PFCPContextKeyOrAddress(upNodeID)
 	pfcpContext, ok := ctx.PFCPContext[upNodeIDStr]
 	if !ok {
 		return fmt.Errorf("%w: PFCP Context not found for NodeID[%s]", ErrModificationNotSent, upNodeIDStr)

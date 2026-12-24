@@ -362,7 +362,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 		deferred := 0
 		for _, smContext := range batch {
 			_, waited := waitUntil[smContext]
-			switch outcome := reissue(smContext, nodeIP); {
+			switch outcome := reissue(smContext, nodeID, nodeIP); {
 			case outcome == reissueSent:
 				sent = append(sent, smContext)
 			case outcome == reissueDeferred, waited && outcome == reissueBusy:
@@ -370,7 +370,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 				// noticed once. One found busy when the run comes back is still waited for: an accepted
 				// update goes on to hold the lock while its Command is handed to the AMF.
 				if !waited {
-					smContext.SubPfcpLog.Infof("a policy update's PFCP exchange is out or its revert is owed; restoring the session once it is over")
+					smContext.SubPfcpLog.Infof("%s; restoring the session once it is over", deferredFor(smContext))
 					waitUntil[smContext] = time.Now().Add(ruleExchangeWaitTimeout)
 				}
 				if time.Now().Before(waitUntil[smContext]) {
@@ -378,9 +378,14 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 					deferred++
 					continue
 				}
-				smContext.SubPfcpLog.Errorf("a policy update kept the session from being restored for %s; it is "+
-					"left unrestored on UPF[%s]", ruleExchangeWaitTimeout, nodeIP)
+				smContext.SubPfcpLog.Errorf("%s, and has kept the session from being restored for %s; it is "+
+					"left unrestored on UPF[%s]", deferredFor(smContext), ruleExchangeWaitTimeout, nodeIP)
 				unknown++
+			case outcome == reissueUnsettled:
+				// The node holds none of its rules, and is not to be sent them. Released with the
+				// sessions this run could not restore, rather than left with no user plane. That
+				// release sends this node no PFCP deletion: its old SEID could name another session by now.
+				unrestored = append(unrestored, smContext)
 			case unsupervisedRelease(smContext):
 				// Not restored, and with no T3592 to end it: released with the sessions this run
 				// could not restore, rather than left in the pool with no user plane.
@@ -395,7 +400,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 			continue
 		}
 
-		settled := settleWave(sent, nodeIP)
+		settled := settleWave(sent, nodeID)
 		restored += settled.answered
 		unknown += settled.unknown
 		gone += settled.gone
@@ -515,11 +520,20 @@ func unsupervisedRelease(smContext *context.SMContext) bool {
 type reissueOutcome int
 
 const (
-	reissueSkipped  reissueOutcome = iota // not to be restored
-	reissueBusy                           // its lock was not to be had; only a deferred session is tried again
-	reissueSent                           // its establishment was sent
-	reissueDeferred                       // a policy update's PFCP exchange is out, or its revert owed; to be tried again after it
+	reissueSkipped   reissueOutcome = iota // not to be restored
+	reissueBusy                            // its lock was not to be had; only a deferred session is tried again
+	reissueSent                            // its establishment was sent
+	reissueDeferred                        // a PFCP exchange is out, or a revert owed; to be tried again after it
+	reissueUnsettled                       // it cannot be re-established as its UE was told, or at the node's address; to be released
 )
+
+// deferredFor says what a deferred session is waiting for, for the log.
+func deferredFor(smContext *context.SMContext) string {
+	if smContext.RevertOwed.Load() {
+		return "a revert of its last modification is owed"
+	}
+	return "a PFCP exchange is out"
+}
 
 // reissue clears the remote session identifier for this node and re-runs the ordinary activation.
 // Clearing it is what makes that path send an establishment rather than a modification, which is
@@ -528,7 +542,10 @@ const (
 // The liveness re-check is deliberate: the snapshot bounds which sessions are candidates, and this
 // decides whether each one still should be. A session released between the two must not be
 // resurrected.
-func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
+//
+// nodeIP is the address nodeID has now. The session can be held under another, as an FQDN UPF can come
+// back at one, and is moved to nodeIP first.
+func reissue(smContext *context.SMContext, nodeID context.NodeID, nodeIP string) reissueOutcome {
 	// Taken with a bounded attempt, not held for. Live subscriber signalling holds this lock too,
 	// and a repair that queues ahead of it delays the subscriber for no benefit -- the session can
 	// as easily be restored on the next sweep. This bounds how long restoration waits; sending
@@ -546,7 +563,7 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	}
 	defer release()
 
-	pfcpContext, stillAnchored := smContext.PFCPContext[nodeIP]
+	key, stillAnchored := smContext.PFCPContextKeyForNode(nodeID)
 	if !stillAnchored {
 		return reissueSkipped
 	}
@@ -581,12 +598,37 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	// install rules that the answer then takes back: the user plane would enforce them with the SMF
 	// holding no record to withdraw them by. The run tries the session again once the exchange is over.
 	//
-	// Nor while a revert is owed, which it is from the abandonment, before the revert is built. The
-	// abandoned rules are still in the tunnels, so the establishment would install them again, and it
-	// clears the remote SEID: a revert built before the node answered would carry SEID 0, be refused as
-	// naming no session (TS 29.244 clause 6.3.3.3), and leave the session marked RevertFailed for good.
+	// Nor while a revert is owed, which it is from the abandonment, before the revert is built: the
+	// abandoned rules are still in the tunnels, so the establishment would install them again. A revert
+	// addressed to this node then fails, since the node no longer knows the session (TS 29.244 clause
+	// 6.3.3.3), and is settled below.
 	if smContext.RuleExchangeOut || smContext.RevertOwed.Load() {
 		return reissueDeferred
+	}
+
+	if key != nodeIP {
+		// Not under a modification that is awaited: its answer is counted off PendingUPF by the old key.
+		if smContext.CurrentState() == context.SmStatePfcpModify {
+			return reissueDeferred
+		}
+		if !smContext.MovePFCPContext(nodeID, nodeIP) {
+			smContext.SubPfcpLog.Errorf("the session is held under %s, and UPF[%s] is at an address another of its user planes is held under", key, nodeIP)
+			return reissueUnsettled
+		}
+		smContext.SubPfcpLog.Infof("UPF[%s] was at %s when the session was established; restoring it at the new address", nodeIP, key)
+	}
+	pfcpContext := smContext.PFCPContext[nodeIP]
+
+	// A revert that failed on this node, before its restart or because of it, left the abandoned rules in
+	// the tunnels. Settling it resets PendingUPF, so not under a modification that is awaited.
+	if revertFailedOn(smContext, nodeIP) {
+		if smContext.CurrentState() == context.SmStatePfcpModify {
+			return reissueDeferred
+		}
+		if err := settleFailedRevertLocked(smContext); err != nil {
+			smContext.SubPfcpLog.Errorf("the revert that failed on UPF[%s] could not be applied, and the session is not restored with the parameters it was to undo: %v", nodeIP, err)
+			return reissueUnsettled
+		}
 	}
 
 	// Take back the response to the last establishment this restoration issued, in case one slipped
@@ -636,6 +678,28 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	return reissueSent
 }
 
+// revertFailedOn reports whether a revert failed on the node at nodeIP: the first of the default path,
+// which is the one a modification is sent to (SendPfcpSessionModifyReq). A path no longer activated is
+// one being released, and is not re-installed. The caller holds SMLock.
+func revertFailedOn(smContext *context.SMContext, nodeIP string) bool {
+	if smContext.FailedRevert == nil {
+		return false
+	}
+	defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
+	return defaultPath != nil && defaultPath.Activated && anchoredAt(smContext, defaultPath.FirstDPNode, nodeIP)
+}
+
+// anchoredAt reports whether the session is held on node under nodeIP, the key of its PFCP context there.
+// Matched by the NodeID the session was allocated under (PFCPContextKeyForNode), not by the node's address
+// as it resolves now: an FQDN UPF's can move under the DNS refresh after that. The caller holds SMLock.
+func anchoredAt(smContext *context.SMContext, node *context.DataPathNode, nodeIP string) bool {
+	if node == nil || node.UPF == nil {
+		return false
+	}
+	key, held := smContext.PFCPContextKeyForNode(node.UPF.NodeID)
+	return held && key == nodeIP
+}
+
 // tryLockFor acquires the lock if it can be had within d, and reports whether it did.
 //
 // sync.Mutex offers TryLock but no bounded wait, and neither extreme suits a repair: failing on the
@@ -680,7 +744,7 @@ func tryLockFor(mu *sync.Mutex, d time.Duration) bool {
 func nameTheUeAddressInUse(smContext *context.SMContext, nodeIP string) {
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil || node.UPF.NodeID.ResolveNodeIdToIp().String() != nodeIP {
+			if !anchoredAt(smContext, node, nodeIP) {
 				continue
 			}
 			for _, tunnel := range []*context.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
@@ -701,7 +765,7 @@ func markRulesUncreated(smContext *context.SMContext, nodeIP string) {
 	rules := 0
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil || node.UPF.NodeID.ResolveNodeIdToIp().String() != nodeIP {
+			if !anchoredAt(smContext, node, nodeIP) {
 				continue
 			}
 			for _, tunnel := range []*context.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
@@ -748,7 +812,7 @@ func pinUplinkTunnelsToTheirExistingTeids(smContext *context.SMContext, nodeIP s
 	pinned, skipped := 0, 0
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil || node.UPF.NodeID.ResolveNodeIdToIp().String() != nodeIP {
+			if !anchoredAt(smContext, node, nodeIP) {
 				continue
 			}
 			if node.UpLinkTunnel == nil || node.UpLinkTunnel.TEID == 0 {
@@ -874,7 +938,7 @@ const (
 	waveGone                          // no longer anchored on this node; not this run's business
 )
 
-func outcomeOf(smContext *context.SMContext, nodeIP string) waveOutcome {
+func outcomeOf(smContext *context.SMContext, nodeID context.NodeID) waveOutcome {
 	// TryLock, for the same reason the enumeration uses it: SMLock is held across network calls in
 	// this codebase, so a blocking acquire here is an unbounded wait inside the wave loop. It hung a
 	// run at 50 sessions on a cluster.
@@ -883,11 +947,11 @@ func outcomeOf(smContext *context.SMContext, nodeIP string) waveOutcome {
 	}
 	defer smContext.SMLock.Unlock()
 
-	pfcpContext, onThisNode := smContext.PFCPContext[nodeIP]
+	key, onThisNode := smContext.PFCPContextKeyForNode(nodeID)
 	switch {
 	case !onThisNode:
 		return waveGone
-	case pfcpContext.RemoteSEID == 0:
+	case smContext.PFCPContext[key].RemoteSEID == 0:
 		return waveUnanswered
 	default:
 		return waveAnswered
@@ -907,7 +971,7 @@ type waveResult struct {
 // Only sessions this wave issued are passed in. A session reissue skipped was never sent anything,
 // so the node's silence about it says nothing -- and it must never reach the unanswered set, which
 // is what gets released.
-func settleWave(issued []*context.SMContext, nodeIP string) waveResult {
+func settleWave(issued []*context.SMContext, nodeID context.NodeID) waveResult {
 	deadline := time.Now().Add(restorationSettleTimeout)
 	result := waveResult{unanswered: make([]*context.SMContext, 0)}
 	pending := issued
@@ -915,7 +979,7 @@ func settleWave(issued []*context.SMContext, nodeIP string) waveResult {
 	for {
 		stillPending := make([]*context.SMContext, 0, len(pending))
 		for _, smContext := range pending {
-			switch outcomeOf(smContext, nodeIP) {
+			switch outcomeOf(smContext, nodeID) {
 			case waveAnswered:
 				result.answered++
 			case waveGone:
@@ -934,7 +998,7 @@ func settleWave(issued []*context.SMContext, nodeIP string) waveResult {
 	// Classify once more at the deadline so a session whose lock freed at the last moment is judged
 	// on what it says rather than on the fact that it was busy earlier.
 	for _, smContext := range pending {
-		switch outcomeOf(smContext, nodeIP) {
+		switch outcomeOf(smContext, nodeID) {
 		case waveAnswered:
 			result.answered++
 		case waveGone:
@@ -1065,7 +1129,13 @@ func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*m
 	// RemoveSMContext, because this function already holds smContext.SMLock above and the lock
 	// is not reentrant.
 	context.RemoveSMContextLocked(smContext)
-	return buildReleaseCommandForUE(smContext)
+	n1n2Request, err := buildReleaseCommandForUE(smContext)
+
+	// The rules' identifiers go back to their UPFs' pools, which nothing does once the context is gone, and
+	// the session is deleted from the UPFs that still hold it. Not from the restarted one, which lost it and
+	// may have given its SEID to another session.
+	releaseTunnelFrom(smContext, true)
+	return n1n2Request, err
 }
 
 // deleteSmPolicy terminates the policy association with SMLock held, as the ordinary release path

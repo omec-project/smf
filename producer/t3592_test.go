@@ -823,7 +823,7 @@ func TestTheRestartSweepSkipsASessionBeingReleased(t *testing.T) {
 	smContext.NwReleasePending = true
 	smContext.PFCPContext = map[string]*smf_context.PFCPSessionContext{"10.0.0.1": {}}
 
-	if reissue(smContext, "10.0.0.1") == reissueSent {
+	if reissue(smContext, *smf_context.NewNodeID("10.0.0.1"), "10.0.0.1") == reissueSent {
 		t.Error("the sweep restored a session being released")
 	}
 }

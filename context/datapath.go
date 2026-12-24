@@ -248,6 +248,10 @@ func (node *DataPathNode) ActivateDownLinkTunnel(smContext *SMContext) error {
 }
 
 func (node *DataPathNode) DeactivateUpLinkTunnel(smContext *SMContext) {
+	if node.UpLinkTunnel == nil {
+		// A node read back from the datastore can lack either tunnel.
+		return
+	}
 	for name, pdr := range node.UpLinkTunnel.PDR {
 		if pdr != nil {
 			logger.CtxLog.Infof("deactivated UpLinkTunnel PDR name[%v], id[%v]", name, pdr.PDRID)
@@ -285,11 +289,14 @@ func (node *DataPathNode) DeactivateUpLinkTunnel(smContext *SMContext) {
 	// The uplink's own tunnel. Resetting the downlink from here emptied its PDR map before
 	// DeactivateDownLinkTunnel had walked it, so every downlink PDR, FAR and QER stayed allocated
 	// on the user plane for the life of the process -- on ordinary session release as much as on
-	// the rollback below.
-	node.UpLinkTunnel = &GTPTunnel{}
+	// the rollback below. Its link to the previous node stays, as the downlink's to the next does.
+	node.UpLinkTunnel = &GTPTunnel{SrcEndPoint: node.UpLinkTunnel.SrcEndPoint}
 }
 
 func (node *DataPathNode) DeactivateDownLinkTunnel(smContext *SMContext) {
+	if node.DownLinkTunnel == nil {
+		return
+	}
 	for name, pdr := range node.DownLinkTunnel.PDR {
 		if pdr != nil {
 			logger.CtxLog.Infof("deactivated DownLinkTunnel PDR name[%v], id[%v]", name, pdr.PDRID)
@@ -324,7 +331,9 @@ func (node *DataPathNode) DeactivateDownLinkTunnel(smContext *SMContext) {
 			}
 		}
 	}
-	node.DownLinkTunnel = &GTPTunnel{}
+	// The link to the next node stays: DeactivateTunnelAndPDR and releaseTunnel follow it from here. Without
+	// it a path ended at its first node, and the UPFs after that kept their rules and their PFCP sessions.
+	node.DownLinkTunnel = &GTPTunnel{SrcEndPoint: node.DownLinkTunnel.SrcEndPoint}
 }
 
 func (node *DataPathNode) GetUPFID() (id string, err error) {

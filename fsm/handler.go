@@ -138,6 +138,10 @@ func HandleStatePfcpCreatePendingEventPfcpSessCreate(event SmEvent, eventData *S
 	// ChangeState rather than here: the state still reads create-pending after the verdict is read,
 	// through the AMF failure notification and the rollback on the failure path.
 	smCtxt.BeginCreate()
+	if err := smCtxt.FollowMovedUPFs(); err != nil {
+		smCtxt.SubFsmLog.Errorf("pfcp session establishment not sent: %v", err)
+		return smf_context.SmStatePfcpCreatePending, fmt.Errorf("pfcp establishment failure: %w", err)
+	}
 	producer.SendPFCPRules(smCtxt)
 	smCtxt.SubFsmLog.Debug("waiting for pfcp session establish response")
 	// FinishCreate hands back the verdict, a failure when a UPF that had accepted its leg restarted
