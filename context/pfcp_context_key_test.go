@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/factory"
 )
 
@@ -75,6 +76,65 @@ func TestAStoredSessionIsKeyedByItsUPF(t *testing.T) {
 	held, ok := smContext.PFCPSessionOn(*NewNodeID("upf.stored.test"))
 	if !ok || held.LocalSEID != 5 || held.RemoteSEID != 6 {
 		t.Errorf("the session found on its UPF is %+v (%t), want the stored one", held, ok)
+	}
+}
+
+// An earlier SMF allocated a second session on a UPF whose address moved, and stored both. One is held on
+// the UPF after a restore, the same one each time, and an answer to the other is not taken for an answer to it.
+func TestOneOfTheSessionsStoredForAUPFIsHeld(t *testing.T) {
+	const fqdn, oldIP, newIP = "upf.twice.test", "10.81.0.41", "10.81.0.42"
+	earlier := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Hour)
+	entry := func(local, remote string, acknowledgedAt time.Time) PFCPSessionContextInDB {
+		return PFCPSessionContextInDB{NodeID: *NewNodeID(fqdn), LocalSEID: local, RemoteSEID: remote, AcknowledgedAtRecovery: acknowledgedAt}
+	}
+
+	// The session to hold has local SEID 5 and the other 6 in each.
+	for name, stored := range map[string]PFCPContextInDB{
+		"one never acknowledged":            {oldIP: entry("5", "50", earlier), newIP: entry("6", "0", time.Time{})},
+		"one by an earlier incarnation":     {oldIP: entry("6", "60", earlier), newIP: entry("5", "50", later)},
+		"one before incarnations were kept": {oldIP: entry("6", "60", time.Time{}), newIP: entry("5", "50", later)},
+		"one chosen by an earlier restore":  {fqdn: entry("5", "0", time.Time{}), newIP: entry("6", "60", later)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Repeated, as the order a map is ranged in is not.
+			for range 20 {
+				// Reading a document rejects these when empty.
+				profile := models.NFProfileDiscovery{NfType: models.NFTYPE_AMF, NfStatus: models.NFSTATUS_REGISTERED}
+				smContext := &SMContext{
+					AnType:             models.ACCESSTYPE__3_GPP_ACCESS,
+					AMFProfile:         profile,
+					SelectedPCFProfile: profile,
+					DnnConfiguration:   models.DnnConfiguration{SscModes: models.SscModes{DefaultSscMode: models.SSCMODE_SSC_MODE_1}},
+				}
+				smContext.restorePFCPSessions(stored)
+				requireHeld(t, smContext, *NewNodeID(fqdn), 5, 6)
+
+				again := &SMContext{}
+				if err := again.UnmarshalJSON(mapToByte(ToBsonM(smContext))); err != nil {
+					t.Fatalf("reading the session stored again: %v", err)
+				}
+				requireHeld(t, again, *NewNodeID(fqdn), 5, 6)
+			}
+		})
+	}
+}
+
+// requireHeld fails the test unless the session on nodeID is the one with local SEID held, and superseded
+// is kept for the removal to find but is not indexed.
+func requireHeld(t *testing.T, smContext *SMContext, nodeID NodeID, held, superseded uint64) {
+	t.Helper()
+	if got, ok := smContext.PFCPSessionOn(nodeID); !ok || got.LocalSEID != held {
+		t.Fatalf("the session held on the UPF is %+v (%t), want local SEID %d", got, ok, held)
+	}
+	if key, ok := smContext.GetPFCPContextKeyByLocalSEID(held); !ok || key != nodeID.Key() {
+		t.Fatalf("an answer to the session held is counted off %q (%t)", key, ok)
+	}
+	if key, ok := smContext.GetPFCPContextKeyByLocalSEID(superseded); ok {
+		t.Fatalf("an answer to the superseded session is counted off %q", key)
+	}
+	if _, ok := smContext.RemoteSEIDByLocalSEID(superseded); !ok || len(smContext.PFCPContext) != 2 {
+		t.Fatalf("the context holds %v, want both sessions, so that removing it finds each SEID", smContext.PFCPContext)
 	}
 }
 

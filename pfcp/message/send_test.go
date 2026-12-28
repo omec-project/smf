@@ -1043,3 +1043,32 @@ func TestMissingPFCPContextFoldsIntoCreateBatch(t *testing.T) {
 		t.Error("the still-outstanding UPF was dropped from the batch")
 	}
 }
+
+// A UPF whose entry has gone from the batch has been counted already, so a failure to send to it must not
+// answer the waiter directly either: the rest of the batch is still outstanding, and its verdict will.
+func TestAFailureOfAUPFAlreadyCountedDoesNotAnswerTheCreate(t *testing.T) {
+	initTestSmfConfig()
+	// No server, so udp.SendPfcp refuses.
+	setTestServer(t, nil)
+
+	const upNodeIDStr, outstanding = "127.0.0.1", "127.0.0.2"
+	upNodeID := *context.NewNodeID(upNodeIDStr)
+	smContext := context.NewSMContext("imsi-208930000000781", 1)
+	t.Cleanup(func() { context.RemoveSMContext(smContext.Ref) })
+	smContext.PFCPContext[upNodeIDStr] = &context.PFCPSessionContext{NodeID: upNodeID, LocalSEID: 781}
+	smContext.SMContextState = context.SmStatePfcpCreatePending
+	smContext.ResetPendingUPF(context.PendingUPF{outstanding: true})
+
+	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, nil, nil, nil, nil, 8811); err == nil {
+		t.Fatal("an establishment the socket refused was reported as sent")
+	}
+
+	select {
+	case verdict := <-smContext.SBIPFCPCommunicationChan:
+		t.Errorf("a verdict %v was queued while another UPF of the batch is still pending", verdict)
+	default:
+	}
+	if !smContext.HasPendingUPF(outstanding) {
+		t.Error("the still-outstanding UPF was dropped from the batch")
+	}
+}

@@ -400,12 +400,13 @@ type SMContext struct {
 	// failure when it is set; the verdict already queued, or still to be queued, is left untouched.
 	// Cleared with createInFlight.
 	createLegLost bool
-	// PFCPContext holds the session's PFCP sessions by the UPF each is held on (NodeID.Key). Entries are added
+	// PFCPContext holds the session's PFCP sessions by the UPF each is held on (NodeID.Key), and any superseded
+	// ones it was stored with, by keys no UPF has (restorePFCPSessions). Entries are added
 	// under both SMLock and seidToPFCPCtxLock (addPFCPSession), so holding either is enough to look one up:
 	// PFCPSessionOn takes the second, for the senders that run without SMLock.
 	PFCPContext map[string]*PFCPSessionContext `json:"-" yaml:"pfcpContext" bson:"-"`
 	// seidToPFCPCtx indexes PFCPContext by each entry's local SEID, giving the entry's NodeID
-	// without iterating PFCPContext.
+	// without iterating PFCPContext. Superseded entries are not in it.
 	// GetPFCPContextKeyByLocalSEID/GetNodeIDByLocalSEID read it, and they run from handlers that do
 	// NOT hold SMLock -- the establishment send-error handler on the transaction goroutine, and the
 	// modification/deletion response handlers -- while AllocateLocalSEIDForDataPath inserts
@@ -695,7 +696,7 @@ func (smContext *SMContext) endCreate() {
 // EstablishmentFailed latch it drains alongside must therefore be touched only through this (and the
 // sibling PendingUPF helpers), never the field directly.
 //
-// upfIP is the UPF that just responded and accepted is its verdict. tracked reports whether that
+// upfKey is the UPF that just responded and accepted is its verdict. tracked reports whether that
 // UPF belonged to the pending batch; only those responses count toward the create verdict, so a
 // response from an unrelated PSA/ULCL branch addition (BPManager.PendingUPF, a separate map)
 // returns tracked=false and changes nothing. When the response was tracked and draining it empties

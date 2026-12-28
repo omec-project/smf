@@ -316,7 +316,9 @@ func SendPfcpSessionEstablishmentRequest(
 	// which folds an asynchronous (transaction-timeout) failure into the same batch.
 	//
 	// So is a failure to find the session's PFCP context, in case the UPF is in the batch. Without one, a
-	// UPF that is in no batch answers the waiter directly.
+	// UPF that is in no batch answers the waiter directly. With one, it does not: SendPFCPRules registers
+	// every UPF it sends an establishment to, so an absent entry has been counted off already, and the
+	// batch's own verdict answers the waiter.
 	pfcpContext, held := ctx.PFCPSessionOn(upNodeID)
 	defer func() {
 		if err == nil || foldEstablishmentFailureIntoBatchByKey(ctx, upNodeID.Key()) || held {
