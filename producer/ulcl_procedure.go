@@ -18,6 +18,7 @@ import (
 func AddPDUSessionAnchorAndULCL(smContext *context.SMContext, nodeID context.NodeID) {
 	bpMGR := smContext.BPManager
 	pendingUPF := bpMGR.PendingUPF
+	triggerUPF := nodeID.Key()
 
 	switch bpMGR.AddingPSAState {
 	case context.ActivatingDataPath:
@@ -41,15 +42,13 @@ func AddPDUSessionAnchorAndULCL(smContext *context.SMContext, nodeID context.Nod
 		// Establish PSA2
 		EstablishPSA2(smContext)
 	case context.EstablishingNewPSA:
-
-		trggierUPFIP := nodeID.ResolveNodeIdToIp().String()
-		_, exist := pendingUPF[trggierUPFIP]
+		_, exist := pendingUPF[triggerUPF]
 
 		if exist {
-			delete(pendingUPF, trggierUPFIP)
+			delete(pendingUPF, triggerUPF)
 		} else {
 			logger.CtxLog.Warnln("In AddPDUSessionAnchorAndULCL case EstablishingNewPSA")
-			logger.CtxLog.Warnln("UPF IP ", trggierUPFIP, " doesn't exist in pending UPF!")
+			logger.CtxLog.Warnln("UPF ", triggerUPF, " doesn't exist in pending UPF!")
 			return
 		}
 
@@ -60,15 +59,13 @@ func AddPDUSessionAnchorAndULCL(smContext *context.SMContext, nodeID context.Nod
 		}
 
 	case context.EstablishingULCL:
-
-		trggierUPFIP := nodeID.ResolveNodeIdToIp().String()
-		_, exist := pendingUPF[trggierUPFIP]
+		_, exist := pendingUPF[triggerUPF]
 
 		if exist {
-			delete(pendingUPF, trggierUPFIP)
+			delete(pendingUPF, triggerUPF)
 		} else {
 			logger.CtxLog.Warnln("In AddPDUSessionAnchorAndULCL case EstablishingULCL")
-			logger.CtxLog.Warnln("UPF IP ", trggierUPFIP, " doesn't exist in pending UPF!")
+			logger.CtxLog.Warnln("UPF ", triggerUPF, " doesn't exist in pending UPF!")
 			return
 		}
 
@@ -77,15 +74,13 @@ func AddPDUSessionAnchorAndULCL(smContext *context.SMContext, nodeID context.Nod
 		}
 
 	case context.UpdatingPSA2DownLink:
-
-		trggierUPFIP := nodeID.ResolveNodeIdToIp().String()
-		_, exist := pendingUPF[trggierUPFIP]
+		_, exist := pendingUPF[triggerUPF]
 
 		if exist {
-			delete(pendingUPF, trggierUPFIP)
+			delete(pendingUPF, triggerUPF)
 		} else {
 			logger.CtxLog.Warnln("In AddPDUSessionAnchorAndULCL case EstablishingULCL")
-			logger.CtxLog.Warnln("UPF IP ", trggierUPFIP, " doesn't exist in pending UPF!")
+			logger.CtxLog.Warnln("UPF ", triggerUPF, " doesn't exist in pending UPF!")
 			return
 		}
 
@@ -93,14 +88,13 @@ func AddPDUSessionAnchorAndULCL(smContext *context.SMContext, nodeID context.Nod
 			UpdateRANAndIUPFUpLink(smContext)
 		}
 	case context.UpdatingRANAndIUPFUpLink:
-		trggierUPFIP := nodeID.ResolveNodeIdToIp().String()
-		_, exist := pendingUPF[trggierUPFIP]
+		_, exist := pendingUPF[triggerUPF]
 
 		if exist {
-			delete(pendingUPF, trggierUPFIP)
+			delete(pendingUPF, triggerUPF)
 		} else {
 			logger.CtxLog.Warnln("In AddPDUSessionAnchorAndULCL case UpdatingRANAndIUPFUpLink")
-			logger.CtxLog.Warnf("UPF IP %s doesn't exist in pending UPF", trggierUPFIP)
+			logger.CtxLog.Warnf("UPF %s doesn't exist in pending UPF", triggerUPF)
 			return
 		}
 
@@ -143,10 +137,9 @@ func EstablishPSA2(smContext *context.SMContext) {
 				farList = append(farList, downLinkPDR.FAR)
 			}
 
-			curDPNodeIP := curDataPathNode.UPF.NodeID.ResolveNodeIdToIp().String()
-			bpMGR.PendingUPF[curDPNodeIP] = true
+			bpMGR.PendingUPF[curDataPathNode.UPF.NodeID.Key()] = true
 			err := message.SendPfcpSessionEstablishmentRequest(
-				curDataPathNode.UPF.NodeID, smContext, curDPNodeIP, pdrList, farList, barList, qerList, curDataPathNode.UPF.PFCPPort())
+				curDataPathNode.UPF.NodeID, smContext, pdrList, farList, barList, qerList, curDataPathNode.UPF.PFCPPort())
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session establishment request failed: %v for UPF[%v, %v]: ", err, curDataPathNode.UPF.NodeID, curDataPathNode.UPF.NodeID.ResolveNodeIdToIp())
 			}
@@ -221,8 +214,7 @@ func EstablishULCL(smContext *context.SMContext) {
 			barList := []*context.BAR{}
 			qerList := UPLinkPDR.QER
 
-			curDPNodeIP := ulcl.NodeID.ResolveNodeIdToIp().String()
-			bpMGR.PendingUPF[curDPNodeIP] = true
+			bpMGR.PendingUPF[ulcl.NodeID.Key()] = true
 			err = message.SendPfcpSessionModificationRequest(ulcl.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, ulcl.PFCPPort())
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session modification request failed: %v for UPF[%v, %v]: ", err, ulcl.NodeID, ulcl.NodeID.ResolveNodeIdToIp())
@@ -261,8 +253,7 @@ func UpdatePSA2DownLink(smContext *context.SMContext) {
 				farList = append(farList, downLinkPDR.FAR)
 				qerList = append(qerList, downLinkPDR.QER...)
 
-				curDPNodeIP := curDataPathNode.UPF.NodeID.ResolveNodeIdToIp().String()
-				bpMGR.PendingUPF[curDPNodeIP] = true
+				bpMGR.PendingUPF[curDataPathNode.UPF.NodeID.Key()] = true
 				err := message.SendPfcpSessionModificationRequest(
 					curDataPathNode.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, curDataPathNode.UPF.PFCPPort())
 				if err != nil {
@@ -379,8 +370,7 @@ func UpdateRANAndIUPFUpLink(smContext *context.SMContext) {
 			barList := []*context.BAR{}
 			qerList := UPLinkPDR.QER
 
-			curDPNodeIP := curDPNode.UPF.NodeID.ResolveNodeIdToIp().String()
-			bpMGR.PendingUPF[curDPNodeIP] = true
+			bpMGR.PendingUPF[curDPNode.UPF.NodeID.Key()] = true
 			err := message.SendPfcpSessionModificationRequest(curDPNode.UPF.NodeID, smContext, pdrList, farList, barList, qerList, nil, nil, nil, curDPNode.UPF.PFCPPort())
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session modification request failed: %v for UPF[%v, %v]: ", err, curDPNode.UPF.NodeID, curDPNode.UPF.NodeID.ResolveNodeIdToIp())

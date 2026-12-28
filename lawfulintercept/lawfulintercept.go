@@ -1662,8 +1662,7 @@ func servingUPFSEID(sc *smfctx.SMContext) uint64 {
 	if node == nil || node.UPF == nil {
 		return 0
 	}
-	key := node.UPF.NodeID.ResolveNodeIdToIp().String()
-	if pfcpCtx, ok := sc.PFCPContext[key]; ok && pfcpCtx != nil {
+	if pfcpCtx, held := sc.PFCPSessionOn(node.UPF.NodeID); held {
 		return pfcpCtx.RemoteSEID
 	}
 	return 0

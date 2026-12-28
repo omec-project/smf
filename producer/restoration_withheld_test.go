@@ -31,9 +31,8 @@ func TestReleasingARestartedNodeReleasesOnlyTheSessionsAnchoredThere(t *testing.
 	}
 }
 
-// Sessions are found by the address they were anchored under. Without one there is nothing to
-// find, and saying the sessions were released would be a record reading healthy over sessions
-// that carry nothing.
+// With no address known for the node nothing is released, and saying the sessions were would be a record
+// reading healthy over sessions that carry nothing.
 func TestAReleaseForANodeWithNoAddressSaysSo(t *testing.T) {
 	unresolvable := context.NodeID{NodeIdType: 0xff, NodeIdValue: []byte("no-such-upf")}
 
@@ -44,12 +43,15 @@ func TestAReleaseForANodeWithNoAddressSaysSo(t *testing.T) {
 	}
 }
 
-// A node whose name no longer resolves still has sessions keyed by the address it had, and the
-// release finds them by that address rather than by resolving the name again.
+// A node whose name no longer resolves still has its sessions, and the release finds them by the node
+// they are held on.
 func TestAReleaseFindsTheSessionsOfANodeWhoseNameNoLongerResolves(t *testing.T) {
 	const lastKnown = "10.30.1.5"
 	onIt := sessionOn(t, "imsi-208930000000905", 1, lastKnown)
-	unresolvable := context.NodeID{NodeIdType: 0xff, NodeIdValue: []byte("upf-gone-quiet")}
+	unresolvable := *context.NewNodeID("upf-gone-quiet.invalid")
+	held := onIt.PFCPContext[lastKnown]
+	held.NodeID = unresolvable
+	onIt.PFCPContext = map[string]*context.PFCPSessionContext{unresolvable.Key(): held}
 
 	if !ReleaseSessionsOnUPF(unresolvable, lastKnown, time.Unix(1_790_000_500, 0)) {
 		t.Fatal("a node with a known last address was reported as one whose sessions cannot be identified")
@@ -57,7 +59,7 @@ func TestAReleaseFindsTheSessionsOfANodeWhoseNameNoLongerResolves(t *testing.T) 
 	waitForBackgroundRestorations(t)
 
 	if onIt.SMContextState != context.SmStateRelease {
-		t.Errorf("the session keyed by the node's last address is %v, want %v", onIt.SMContextState, context.SmStateRelease)
+		t.Errorf("the session on the node is %v, want %v", onIt.SMContextState, context.SmStateRelease)
 	}
 }
 
@@ -81,18 +83,18 @@ func TestAReleaseSupersedesTheRestorationOfAnEarlierRestart(t *testing.T) {
 // Abandoning is for a restoration repairing a *different* restart. The one repairing the restart
 // that is being withheld is not stopped by being seen again.
 func TestAbandoningStopsOnlyARestorationForAnotherRestart(t *testing.T) {
-	nodeID := *context.NewNodeID("10.30.1.4")
-	nodeIP := nodeID.ResolveNodeIdToIp().String()
+	// Its address, which may have changed with the restart, plays no part.
+	nodeID := *context.NewNodeID("upf.abandoned.invalid")
 	recovery := time.Unix(1_790_000_400, 0)
 	run := &restorationRun{recovery: recovery}
-	restorationsInProgress.Store(nodeIP, run)
-	defer restorationsInProgress.Delete(nodeIP)
+	restorationsInProgress.Store(nodeID.Key(), run)
+	defer restorationsInProgress.Delete(nodeID.Key())
 
-	AbandonRestorationOnUPF(nodeIP, recovery)
+	AbandonRestorationOnUPF(nodeID, recovery)
 	if run.isSuperseded() {
 		t.Fatal("the restoration for the very restart being withheld was abandoned")
 	}
-	AbandonRestorationOnUPF(nodeIP, recovery.Add(time.Minute))
+	AbandonRestorationOnUPF(nodeID, recovery.Add(time.Minute))
 	if !run.isSuperseded() {
 		t.Error("a restoration for an earlier restart was not abandoned when a later one was withheld")
 	}

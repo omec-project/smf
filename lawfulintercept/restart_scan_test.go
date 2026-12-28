@@ -36,7 +36,7 @@ func TestAnActivationBeforeARestartedUPFReestablishesASessionLeavesItToTheAnswer
 	// restoration starts.
 	restore := GateRestoration(RestartHooks{
 		Restore: func(smfctx.NodeID, time.Time) {},
-		Abandon: func(string, time.Time) {},
+		Abandon: func(smfctx.NodeID, time.Time) {},
 		Release: func(smfctx.NodeID, string, time.Time) bool { return true },
 	})
 	restore(upfNode(trigNodeA), restarted)

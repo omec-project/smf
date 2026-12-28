@@ -16,12 +16,10 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 )
 
-// PendingUPF and PFCPContext are keyed by the UPF address resolved when the batch was dispatched. An
-// FQDN UPF's address can change under the periodic DNS refresh (see ResolveNodeIdToIp) while the
-// establishment request is in flight. If the response handler re-resolved the NodeID to key the
-// aggregation, the valid response would miss PendingUPF, the batch would never drain, and the create
-// FSM's blocking receive on SBIPFCPCommunicationChan would hang forever. The handler must correlate
-// through the stable key recovered from the response's local SEID instead.
+// An FQDN UPF's address can change under the periodic DNS refresh (see ResolveNodeIdToIp) while the
+// establishment request is in flight. If PendingUPF went by the address, the valid response would miss
+// it, the batch would never drain, and the create FSM's blocking receive on SBIPFCPCommunicationChan
+// would hang forever. It goes by the NodeID, which the response's local SEID leads to.
 func TestEstablishmentResponseDrainsBatchAfterDnsAddressChanged(t *testing.T) {
 	if factory.SmfConfig.Configuration == nil {
 		factory.SmfConfig = factory.Config{
@@ -53,11 +51,11 @@ func TestEstablishmentResponseDrainsBatchAfterDnsAddressChanged(t *testing.T) {
 	smContext.AllocateLocalSEIDForDataPath(&context.DataPath{
 		FirstDPNode: &context.DataPathNode{UPF: &context.UPF{NodeID: *nodeID}},
 	})
-	pfcpCtx, ok := smContext.PFCPContext[dispatchIP]
+	pfcpCtx, ok := smContext.PFCPSessionOn(*nodeID)
 	if !ok {
-		t.Fatalf("PFCPContext not keyed by the dispatch-time address %q; keys are %v", dispatchIP, keysOf(smContext.PFCPContext))
+		t.Fatal("no PFCP session was allocated on the UPF")
 	}
-	smContext.AddPendingUPF(dispatchIP)
+	smContext.AddPendingUPF(nodeID.Key())
 	localSEID := pfcpCtx.LocalSEID
 
 	context.InsertDnsHostIp(fqdn, net.ParseIP(refreshedIP))
@@ -90,12 +88,4 @@ func TestEstablishmentResponseDrainsBatchAfterDnsAddressChanged(t *testing.T) {
 	if !smContext.PendingUPFIsEmpty() {
 		t.Error("PendingUPF still holds the UPF after its accepted response; the entry was not drained by the stable key")
 	}
-}
-
-func keysOf(m map[string]*context.PFCPSessionContext) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	return keys
 }

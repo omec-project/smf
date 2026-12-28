@@ -195,24 +195,23 @@ func (smContext *SMContext) UnmarshalJSON(data []byte) error {
 
 	// recover smContext.PFCPContext
 	smContext.PFCPContext = make(map[string]*PFCPSessionContext)
-	for key, pfcpCtxInDB := range aux.PFCPContextVal {
-		smContext.PFCPContext[key] = &PFCPSessionContext{}
-		smContext.PFCPContext[key].NodeID = pfcpCtxInDB.NodeID
-		smContext.PFCPContext[key].PDRs = pfcpCtxInDB.PDRs
+	for _, pfcpCtxInDB := range aux.PFCPContextVal {
 		localSeid, err := strconv.ParseUint(pfcpCtxInDB.LocalSEID, 16, 64)
 		if err != nil {
 			logger.DataRepoLog.Errorf("localSEID unmarshal error: %v", err)
 		}
-		smContext.PFCPContext[key].LocalSEID = localSeid
 		remoteSeid, err := strconv.ParseUint(pfcpCtxInDB.RemoteSEID, 16, 64)
 		if err != nil {
 			logger.DataRepoLog.Errorf("remoteSEID unmarshal error: %v", err)
 		}
-		smContext.PFCPContext[key].RemoteSEID = remoteSeid
-		smContext.PFCPContext[key].AcknowledgedAtRecovery = pfcpCtxInDB.AcknowledgedAtRecovery
-		// Rebuild the local-SEID index alongside PFCPContext so the SEID-keyed lookups work on a
-		// restored context without iterating the map (see SMContext.seidToPFCPCtx).
-		smContext.recordPFCPCtxRef(localSeid, key, pfcpCtxInDB.NodeID)
+		// Not under the key it was stored by: an earlier SMF stored the address the UPF had then.
+		smContext.addPFCPSession(&PFCPSessionContext{
+			NodeID:                 pfcpCtxInDB.NodeID,
+			PDRs:                   pfcpCtxInDB.PDRs,
+			LocalSEID:              localSeid,
+			RemoteSEID:             remoteSeid,
+			AcknowledgedAtRecovery: pfcpCtxInDB.AcknowledgedAtRecovery,
+		})
 	}
 
 	var dataPathInDBIf any

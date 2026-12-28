@@ -19,6 +19,9 @@ type PFCPState struct {
 }
 
 // SendPFCPRules send all datapaths to UPFs
+//
+// Restoration calls it with SMLock held. The create FSM does not hold it, and must not: the UPF adapter's
+// answer is handled inside the send, by a handler that takes SMLock.
 func SendPFCPRules(smContext *context.SMContext) {
 	pfcpPool := make(map[string]*PFCPState)
 
@@ -49,9 +52,10 @@ func SendPFCPRules(smContext *context.SMContext) {
 					}
 				}
 
-				pfcpState := pfcpPool[curDataPathNode.GetNodeIP()]
+				upfKey := curDataPathNode.UPF.NodeID.Key()
+				pfcpState := pfcpPool[upfKey]
 				if pfcpState == nil {
-					pfcpPool[curDataPathNode.GetNodeIP()] = &PFCPState{
+					pfcpPool[upfKey] = &PFCPState{
 						nodeID:  curDataPathNode.UPF.NodeID,
 						port:    curDataPathNode.UPF.PFCPPort(),
 						pdrList: pdrList,
@@ -74,10 +78,10 @@ func SendPFCPRules(smContext *context.SMContext) {
 	// incomplete map would let that response see itself as the last one pending and queue a verdict
 	// early.
 	pendingEstablish := make(context.PendingUPF)
-	for ip := range pfcpPool {
-		sessionContext, exist := smContext.PFCPContext[ip]
+	for upfKey, pfcp := range pfcpPool {
+		sessionContext, exist := smContext.PFCPSessionOn(pfcp.nodeID)
 		if !exist || sessionContext.RemoteSEID == 0 {
-			pendingEstablish[ip] = true
+			pendingEstablish[upfKey] = true
 		}
 	}
 	// PendingUPF is also read by an awaited modification (SmStatePfcpModify); restoration can call
@@ -90,14 +94,11 @@ func SendPFCPRules(smContext *context.SMContext) {
 	if smContext.SMContextState == context.SmStatePfcpCreatePending {
 		smContext.ResetPendingUPF(pendingEstablish)
 	}
-	for ip, pfcp := range pfcpPool {
-		sessionContext, exist := smContext.PFCPContext[ip]
+	for _, pfcp := range pfcpPool {
+		sessionContext, exist := smContext.PFCPSessionOn(pfcp.nodeID)
 		if !exist || sessionContext.RemoteSEID == 0 {
-			// ip is the exact key this UPF was registered under in PendingUPF above, handed to the send
-			// so a missing-context synchronous failure drains its own batch entry rather than waking
-			// the create FSM while the rest of the batch is still in flight.
 			err := message.SendPfcpSessionEstablishmentRequest(
-				pfcp.nodeID, smContext, ip, pfcp.pdrList, pfcp.farList, nil, pfcp.qerList, pfcp.port)
+				pfcp.nodeID, smContext, pfcp.pdrList, pfcp.farList, nil, pfcp.qerList, pfcp.port)
 			if err != nil {
 				logger.PduSessLog.Errorf("send pfcp session establishment request failed: %v for UPF[%v, %v]: ", err, pfcp.nodeID, pfcp.nodeID.ResolveNodeIdToIp())
 			}

@@ -32,7 +32,7 @@ import (
 
 // sessionOn is the session side of an endpoint match: a serving UPF identified the
 // way the session path identifies it, carrying the address sessionUPFs has already
-// resolved to key that session's PFCP context. Built here exactly as production
+// resolved. Built here exactly as production
 // builds it, so a test cannot accidentally assert against a shape the session path
 // never produces.
 func sessionOn(node string) upfSession {
@@ -2926,7 +2926,7 @@ func TestSessionUPFsCarriesTheAddressItAlreadyResolved(t *testing.T) {
 		t.Fatalf("sessionUPFs returned %d entries, want 1", len(upfs))
 	}
 	if upfs[0].addr != trigNodeA {
-		t.Errorf("upfSession.addr = %q, want the resolved address the PFCP context is keyed by", upfs[0].addr)
+		t.Errorf("upfSession.addr = %q, want the node's resolved address", upfs[0].addr)
 	}
 }
 

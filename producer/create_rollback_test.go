@@ -493,17 +493,18 @@ func TestRollbackFailedCreateSkipsALegThatNeverAcknowledged(t *testing.T) {
 }
 
 // An FQDN UPF's address can move after the rules are allocated. The rollback must still find the
-// session where it was stored: deactivating the data path used to dereference the entry a fresh
-// resolution named, and the teardown stopped before sending the deletion.
+// session: deactivating the data path used to dereference the entry a fresh resolution named, and the
+// teardown stopped before sending the deletion.
 func TestRollbackFailedCreateDeletesTheSessionOfAnFqdnUpfWhoseAddressMoved(t *testing.T) {
 	f := newRollbackFixture(t)
 
 	const fqdn = "upf.rollback-moved.test"
 	node := f.smContext.Tunnel.DataPathPool[1].FirstDPNode
 	port := f.upf.LocalAddr().(*net.UDPAddr).Port
-	// The session was allocated while the name resolved to 127.0.0.1, which is where it is keyed.
 	node.UPF.NodeID = *smf_context.NewNodeID(fqdn)
-	f.smContext.PFCPContext["127.0.0.1"].NodeID = node.UPF.NodeID
+	held := f.smContext.PFCPContext["127.0.0.1"]
+	held.NodeID = node.UPF.NodeID
+	f.smContext.PFCPContext = map[string]*smf_context.PFCPSessionContext{fqdn: held}
 	smf_context.InsertDnsHostIp(fqdn, net.ParseIP("127.0.0.2"))
 	moved, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: port})
 	if err != nil {

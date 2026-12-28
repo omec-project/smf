@@ -4,6 +4,7 @@
 package lawfulintercept
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -66,10 +67,29 @@ func sessionServedBy(supi, addr string) *smfctx.SMContext {
 	// test that omits it exercises none of this, which is how the first draft of this
 	// test passed against the very defect it was written for.
 	sc.PFCPContext = map[string]*smfctx.PFCPSessionContext{
-		node.UPF.NodeID.ResolveNodeIdToIp().String(): {RemoteSEID: 0x2632898145f4d191},
+		node.UPF.NodeID.Key(): {RemoteSEID: 0x2632898145f4d191},
 	}
 
 	return sc
+}
+
+// TestASessionIsTriggeredOnAUPFWhoseAddressMoved covers a UPF configured by name. Its PFCP session was
+// looked up by the address the name resolves to now, so once the DNS refresh had moved that, the session had
+// neither a correlation identifier nor a UPF to trigger.
+func TestASessionIsTriggeredOnAUPFWhoseAddressMoved(t *testing.T) {
+	const fqdn, movedIP = "upf-moved.test", "10.0.2.9"
+	smfctx.InsertDnsHostIp(fqdn, net.ParseIP("10.0.2.8"))
+	sc := sessionServedBy(testSUPI, fqdn)
+	seid := onlyPFCPContext(t, sc).RemoteSEID
+	smfctx.InsertDnsHostIp(fqdn, net.ParseIP(movedIP))
+
+	if got := servingUPFSEID(sc); got != seid {
+		t.Errorf("the session is correlated by %#x, want its UPF's SEID %#x", got, seid)
+	}
+	upfs := sessionUPFs(sc)
+	if len(upfs) != 1 || upfs[0].seid != seid || upfs[0].addr != movedIP {
+		t.Errorf("the UPFs to trigger are %+v, want the one at its address now", upfs)
+	}
 }
 
 // TestATaskedEstablishmentIsNotSlowedByAnUnreachableLIPF is the undetectability form

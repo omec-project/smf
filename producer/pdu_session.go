@@ -976,15 +976,10 @@ func releaseTunnel(smContext *smf_context.SMContext) bool {
 				smContext.SubPduSessLog.Warnln("releaseTunnel, data path names a UPF this SMF does not hold; nothing to delete")
 				continue
 			}
-			// Keyed by the PFCPContext entry the node's session is held under, which is also what the
-			// response handlers recover from the local SEID. Neither the UPF ID nor a fresh
-			// resolution of the NodeID will do: both go through the node's address as it resolves
-			// now, and an FQDN UPF's can move under the DNS refresh after the session was allocated --
-			// which dropped the node from the teardown and left its session and rules behind.
-			pfcpKey, held := smContext.PFCPContextKeyForNode(curDataPathNode.UPF.NodeID)
+			pfcpKey := curDataPathNode.UPF.NodeID.Key()
+			pfcpContext, held := smContext.PFCPSessionOn(curDataPathNode.UPF.NodeID)
 			if !held {
-				smContext.SubPduSessLog.Warnf("releaseTunnel, no PFCP session held on UPF[%s]; nothing to delete",
-					curDataPathNode.UPF.NodeID.ResolveNodeIdToIpCached())
+				smContext.SubPduSessLog.Warnf("releaseTunnel, no PFCP session held on UPF[%s]; nothing to delete", pfcpKey)
 				continue
 			}
 			if deletedPFCPNode[pfcpKey] {
@@ -995,7 +990,7 @@ func releaseTunnel(smContext *smf_context.SMContext) bool {
 			// still unanswered -- has no SEID of its own to address a deletion to: a session-related
 			// message carries the receiver's SEID in its header (TS 29.244), and only an
 			// establishment goes out without one. It would only refuse, so none is sent.
-			if smContext.PFCPContext[pfcpKey].RemoteSEID == 0 {
+			if pfcpContext.RemoteSEID == 0 {
 				smContext.SubPduSessLog.Infof("releaseTunnel, UPF[%s] never acknowledged the session; no deletion sent", pfcpKey)
 				continue
 			}
@@ -1005,7 +1000,7 @@ func releaseTunnel(smContext *smf_context.SMContext) bool {
 			// deletion is sent only to the incarnation that acknowledged the session, and not at all
 			// when the document does not record which one that was.
 			if smContext.RestoredFromStore() &&
-				!acknowledgedByHeldIncarnation(smContext.PFCPContext[pfcpKey], curDataPathNode.UPF) {
+				!acknowledgedByHeldIncarnation(pfcpContext, curDataPathNode.UPF) {
 				smContext.SubPduSessLog.Warnf("releaseTunnel, UPF[%s] is not known to be the incarnation that acknowledged "+
 					"the stored session; no deletion sent", pfcpKey)
 				continue
@@ -1228,7 +1223,7 @@ func HandlePduSessN1N2TransFailInd(eventData any) error {
 			// separate defect, and pretending to await answers that were never asked for
 			// does not fix it.
 			smContext.ResetPendingUPF(nil)
-			smContext.AddPendingUPF(ANUPF.GetNodeIP())
+			smContext.AddPendingUPF(ANUPF.UPF.NodeID.Key())
 
 			// The response handler only signals SBIPFCPCommunicationChan while the context
 			// is in this state. Without the transition the modification was answered, the

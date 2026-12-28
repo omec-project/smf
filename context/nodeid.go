@@ -64,6 +64,16 @@ func (n *NodeID) Equal(other NodeID) bool {
 	return bytes.Equal(n.NodeIdValue, other.NodeIdValue)
 }
 
+// Key returns the node's configured identity as a string: its address, or its name if it is configured by
+// FQDN. It keys what the SMF records about the node, PFCPContext and PendingUPF among them. The address a
+// name resolves to will not do: the periodic DNS refresh can change it, or give it to another node.
+func (n *NodeID) Key() string {
+	if n.NodeIdType == NodeIdTypeFqdn {
+		return string(n.NodeIdValue)
+	}
+	return net.IP(n.NodeIdValue).String()
+}
+
 func (n *NodeID) ResolveNodeIdToIp() net.IP {
 	switch n.NodeIdType {
 	case NodeIdTypeIpv4Address, NodeIdTypeIpv6Address:

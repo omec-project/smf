@@ -223,7 +223,7 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 		}
 
 		ANUPF := dataPath.FirstDPNode
-		logger.PduSessLog.Infof("Processing DataPath with UPF Node: %s", ANUPF.GetNodeIP())
+		logger.PduSessLog.Infof("Processing DataPath with UPF Node: %s", ANUPF.UPF.NodeID.Key())
 
 		// Read before the tunnels are extended below: a PDR built there for an added rule does not
 		// carry the session QER yet, so it would empty the intersection this is.
@@ -236,8 +236,8 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 		// nothing, until the session's release removes it.
 		if len(sessQERs) == 0 && len(addedPccRules(smContext)) > 0 && !hasPDRs(ANUPF) {
 			if sessQER, err := ANUPF.CreateSessRuleQer(smContext); err != nil {
-				smContext.SubPduSessLog.Errorf("the rules added to UPF %s carry no session AMBR: %v", ANUPF.GetNodeIP(), err)
-				pfcpParam.unbuilt = append(pfcpParam.unbuilt, fmt.Errorf("session QER on UPF %s: %w", ANUPF.GetNodeIP(), err))
+				smContext.SubPduSessLog.Errorf("the rules added to UPF %s carry no session AMBR: %v", ANUPF.UPF.NodeID.Key(), err)
+				pfcpParam.unbuilt = append(pfcpParam.unbuilt, fmt.Errorf("session QER on UPF %s: %w", ANUPF.UPF.NodeID.Key(), err))
 			} else {
 				sessQERs = map[uint32]*smfContext.QER{sessQER.QERID: sessQER}
 				pfcpParam.qerList = append(pfcpParam.qerList, sessQER)
@@ -284,7 +284,7 @@ func BuildPfcpParam(smContext *smfContext.SMContext) *pfcpParam {
 					}
 				}
 
-				smContext.AddPendingUPF(ANUPF.GetNodeIP())
+				smContext.AddPendingUPF(ANUPF.UPF.NodeID.Key())
 			}
 		}
 
@@ -499,7 +499,7 @@ func programAddedRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, nod
 		}
 
 		pfcpParam.pdrList = append(pfcpParam.pdrList, dlPDR)
-		smContext.AddPendingUPF(node.GetNodeIP())
+		smContext.AddPendingUPF(node.UPF.NodeID.Key())
 	}
 
 	if ulPDR, ok := node.UpLinkTunnel.PDR[name]; ok {
@@ -538,7 +538,7 @@ func programAddedRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, nod
 		}
 
 		pfcpParam.pdrList = append(pfcpParam.pdrList, ulPDR)
-		smContext.AddPendingUPF(node.GetNodeIP())
+		smContext.AddPendingUPF(node.UPF.NodeID.Key())
 		logger.CtxLog.Infof("activate UpLink PDR[%v]:[%v]", name, ulPDR)
 	}
 }
@@ -654,7 +654,7 @@ func requalifyRule(smContext *smfContext.SMContext, pfcpParam *pfcpParam, node *
 		}
 		pdr.State = smfContext.RULE_UPDATE
 		pfcpParam.pdrList = append(pfcpParam.pdrList, pdr)
-		smContext.AddPendingUPF(node.GetNodeIP())
+		smContext.AddPendingUPF(node.UPF.NodeID.Key())
 		if flowQER == nil {
 			logger.PduSessLog.Infof("[BuildPfcpParam] PCC rule %s PDR %d now carries no flow QER", name, pdr.PDRID)
 			continue
