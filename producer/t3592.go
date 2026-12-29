@@ -397,11 +397,38 @@ func abortReleaseIfCurrent(smContext *smfContext.SMContext, timer *smfContext.Ti
 	notifyReleased(smContext)
 }
 
-// resumeListingRetryDelays are the waits between attempts at listing the stored pending releases at
+// resumeListingRetryDelays are the waits between attempts at listing the stored sessions to resume at
 // start: about ten minutes in all. A variable so that a test need not wait them.
 var resumeListingRetryDelays = []time.Duration{
 	time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second,
 	time.Minute, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute,
+}
+
+// listStoredToResume lists, at start, the sessions this instance stored with what, work that only it
+// resumes. It lists none when the instance has no identity, or the datastore does not answer.
+func listStoredToResume(what string, list func(owner string) ([]string, error)) []string {
+	// Only this instance's: the datastore can be shared with other SMF instances, and work of theirs,
+	// which they still supervise, must not be started a second time here.
+	owner := releaseOwnerID()
+	if owner == "" {
+		logger.PduSessLog.Warnf("this instance has no stable identity (host name); the sessions it stored with %s are not resumed at start", what)
+		return nil
+	}
+	// Listed again after a failure, with growing delays, for as long as resumeListingRetryDelays
+	// lasts: a datastore still coming up with this instance would otherwise leave all that it holds
+	// unsupervised, and a release whose Command never reached the UE has nothing else to resume it.
+	refs, err := list(owner)
+	for attempt := 0; err != nil && attempt < len(resumeListingRetryDelays); attempt++ {
+		delay := resumeListingRetryDelays[attempt]
+		logger.PduSessLog.Warnf("the sessions stored with %s could not be listed; trying again in %v: %v", what, delay, err)
+		time.Sleep(delay)
+		refs, err = list(owner)
+	}
+	if err != nil {
+		logger.PduSessLog.Errorf("the sessions stored with %s could not be listed; giving up, and none is resumed at start: %v", what, err)
+		return nil
+	}
+	return refs
 }
 
 // ResumeStoredReleases resumes, at start, the release of every session this instance stored with
@@ -410,27 +437,7 @@ var resumeListingRetryDelays = []time.Duration{
 // good. Each is admitted as a request would admit it (smfContext.GetSMContext), so that one
 // superseded by a later session is released instead, and the admission resumes T3592 for it.
 func ResumeStoredReleases() {
-	// Only the releases this instance started: the datastore can be shared with other SMF instances,
-	// and one of theirs, still supervised by its own T3592, must not be given a second one here.
-	owner := releaseOwnerID()
-	if owner == "" {
-		logger.PduSessLog.Warnln("this instance has no stable identity (host name); its stored releases end only with the UE's Release Complete")
-		return
-	}
-	// Listed again after a failure, with growing delays, for as long as resumeListingRetryDelays
-	// lasts: a datastore still coming up with this instance would otherwise leave every release it
-	// holds unsupervised, and one whose Command never reached the UE has nothing else to resume it.
-	refs, err := smfContext.StoredRefsWithReleasePending(owner)
-	for attempt := 0; err != nil && attempt < len(resumeListingRetryDelays); attempt++ {
-		delay := resumeListingRetryDelays[attempt]
-		logger.PduSessLog.Warnf("the sessions stored with their release pending could not be listed; trying again in %v: %v", delay, err)
-		time.Sleep(delay)
-		refs, err = smfContext.StoredRefsWithReleasePending(owner)
-	}
-	if err != nil {
-		logger.PduSessLog.Errorf("the sessions stored with their release pending could not be listed; giving up, and each resumes when a request names it: %v", err)
-		return
-	}
+	refs := listStoredToResume("their release pending", smfContext.StoredRefsWithReleasePending)
 	// A session already in memory -- loaded by a release request from the AMF, say, which does not
 	// resume the release -- is resumed here too, and only a release T3592 now supervises is counted.
 	resumed := 0

@@ -8,8 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +44,9 @@ var (
 	// change takes — as the only one with no test.
 	sendPfcpSessionModifyReq = SendPfcpSessionModifyReq
 	sendQosN1N2TransferMsg   = BuildAndSendQosN1N2TransferMsg
+	// sendWithdrawal is the exchange withdrawPending makes, and afterWithdrawalWait its wait for the next.
+	sendWithdrawal      = exchangeModification
+	afterWithdrawalWait = func(wait time.Duration, retry func()) { time.AfterFunc(wait, retry) }
 	// retransmitModificationCommand is the send a T3591 expiry makes, replaceable for the same
 	// reason as the two above.
 	retransmitModificationCommand = buildAndSendQosN1N2TransferMsg
@@ -1483,8 +1488,10 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	// A policy decision held behind the abandoned modification starts once this has finished, on
 	// every exit, and not when the abandonment settled the session: the revert is a PFCP exchange on
 	// the session's one response channel, and a modification started before it had its answer
-	// would program the user plane alongside it. Every abandonment ends here.
+	// would program the user plane alongside it. Every abandonment ends here. What other UPFs hold of the
+	// abandoned modification is withdrawn first, and withdrawPending then starts the held decision.
 	defer func() {
+		queueWithdrawals(smContext)
 		smContext.SMLock.Lock()
 		startDeferredModificationLocked(smContext)
 		smContext.SMLock.Unlock()
@@ -1517,6 +1524,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 
 	smContext.SMLock.Lock()
 	revert := qos.RevertOf(&smContext.SmPolicyData, abandoned)
+	takeOffOtherNodesLocked(smContext, rulesDeletedBy(revert))
 	pfcpParam := buildRevertLocked(smContext, revert)
 
 	// Not sent when any of it could not be built: a partial revert matches neither policy, and an
@@ -1524,7 +1532,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	if err := errors.Join(pfcpParam.unbuilt...); err != nil {
 		undoRequalified(pfcpParam)
 		// A rule the revert brings back is built afresh.
-		discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
+		discardBuiltRevert(smContext, revert, pfcpParam)
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, revert, fmt.Errorf("building the revert: %w", err), "not_built")
 
@@ -1558,7 +1566,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 		// The rules the revert brings back are not at the user plane if it refused the revert or was
 		// never sent it; one that went unanswered may have created them.
 		if notApplied(err) {
-			discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
+			discardBuiltRevert(smContext, revert, pfcpParam)
 		}
 		smContext.SMLock.Unlock()
 		revertFailed(smContext, revert, err, "upf_unreachable")
@@ -1581,19 +1589,331 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 // pending update, and not left pending: it is not a modification of the session, and nothing may commit
 // it or tell the UE about it. Whatever was pending by now -- a modification started since the
 // abandonment -- is put back as it was. The caller holds SMLock.
+//
+// The build makes the PDRs of a rule the revert brings back on every node of the path, but the rule was
+// withdrawn from the first alone, the one a modification is sent to. The others still hold it, so they
+// keep the PDRs they have: a second one there would have the same match fields, which TS 29.244 clause
+// 5.2.1 does not allow, and would leave no record to withdraw the first by.
 func buildRevertLocked(smContext *smfContext.SMContext, revert *qos.PolicyUpdate) *pfcpParam {
 	pending := smContext.SmPolicyUpdates
 	smContext.SmPolicyUpdates = []*qos.PolicyUpdate{revert}
 	defer func() { smContext.SmPolicyUpdates = pending }()
 
-	return BuildPfcpParam(smContext)
+	kept := map[*smfContext.GTPTunnel]map[string]*smfContext.PDR{}
+	for _, tunnel := range otherNodesTunnels(smContext) {
+		kept[tunnel] = maps.Clone(tunnel.PDR)
+	}
+
+	param := BuildPfcpParam(smContext)
+
+	for node, tunnel := range otherNodesTunnels(smContext) {
+		for name := range rulesAddedBy(revert) {
+			held, built := kept[tunnel][name], tunnel.PDR[name]
+			if held == nil || built == held {
+				continue
+			}
+			tunnel.PDR[name] = held
+			smContext.RemovePDRfromPFCPSession(node.UPF.NodeID, built)
+			node.UPF.RemovePDR(built)
+			if built.FAR != nil {
+				node.UPF.RemoveFAR(built.FAR)
+			}
+			// Its own flow QERs, just built: the tunnel build attaches no session QER.
+			for _, qer := range built.QER {
+				node.UPF.RemoveQER(qer)
+			}
+		}
+	}
+
+	return param
+}
+
+// otherNodesTunnels yields the tunnels of the nodes a modification of the session is not sent to, those
+// after the first of each activated path, with their node. The first is on the UPF it is sent to, whatever
+// the path: a second path is added by inserting an UL classifier, and only one UPF of the session connects to
+// the radio (TS 23.501 clause 5.6.4.2). The caller holds SMLock.
+func otherNodesTunnels(smContext *smfContext.SMContext) iter.Seq2[*smfContext.DataPathNode, *smfContext.GTPTunnel] {
+	return func(yield func(*smfContext.DataPathNode, *smfContext.GTPTunnel) bool) {
+		if smContext.Tunnel == nil {
+			return
+		}
+		for _, dataPath := range smContext.Tunnel.DataPathPool {
+			if !dataPath.Activated || dataPath.FirstDPNode == nil {
+				continue
+			}
+			for node := dataPath.FirstDPNode.Next(); node != nil; node = node.Next() {
+				if node.UPF == nil {
+					continue
+				}
+				for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+					if tunnel != nil && !yield(node, tunnel) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// takeOffOtherNodesLocked takes the named rules, which an abandoned modification added, out of the
+// tunnels of the nodes its revert is not sent to. The build made them there too, and a restoration, which
+// sends every node its rules, would install them. The identifiers of one the node was never sent are
+// returned.
+//
+// One it was sent, by a restoration while the modification was in force, has to be withdrawn from there:
+// it is recorded in PendingWithdrawals, for withdrawPending. The caller holds SMLock.
+func takeOffOtherNodesLocked(smContext *smfContext.SMContext, rules map[string]*models.PccRule) {
+	unsent, withdrawals := &pfcpParam{}, map[*smfContext.UPF]*pfcpParam{}
+	unsentQERs := map[*smfContext.UPF]map[*smfContext.QER]bool{}
+	for node, tunnel := range otherNodesTunnels(smContext) {
+		for name := range rules {
+			pdr := tunnel.PDR[name]
+			if pdr == nil {
+				continue
+			}
+
+			param := unsent
+			if pdr.State != smfContext.RULE_INITIAL {
+				if withdrawals[node.UPF] == nil {
+					withdrawals[node.UPF] = &pfcpParam{}
+				}
+				param = withdrawals[node.UPF]
+			} else if unsentQERs[node.UPF] == nil {
+				unsentQERs[node.UPF] = map[*smfContext.QER]bool{}
+			}
+
+			param.removePDR = append(param.removePDR, pdr)
+			if pdr.FAR != nil {
+				param.removeFAR = append(param.removeFAR, pdr.FAR)
+			}
+			for _, qer := range pdr.QER {
+				switch {
+				case qer == nil:
+				case param == unsent:
+					unsentQERs[node.UPF][qer] = true
+				default:
+					param.removeQER = append(param.removeQER, qer)
+				}
+			}
+		}
+	}
+
+	forgetRemovedRules(smContext, unsent, true)
+	if len(unsentQERs) > 0 {
+		freeUncarriedQERs(smContext, unsentQERs)
+	}
+	for _, param := range withdrawals {
+		forgetRemovedRules(smContext, param, false)
+	}
+	// The session QER stays, on the rules that remain. By identifier, as in sessionQERs.
+	for node, tunnel := range otherNodesTunnels(smContext) {
+		param := withdrawals[node.UPF]
+		if param == nil {
+			continue
+		}
+		for _, pdr := range tunnel.PDR {
+			param.removeQER = slices.DeleteFunc(param.removeQER, func(removed *smfContext.QER) bool {
+				return pdr != nil && slices.ContainsFunc(pdr.QER, func(qer *smfContext.QER) bool {
+					return qer != nil && qer.QERID == removed.QERID
+				})
+			})
+		}
+	}
+
+	for upf, param := range withdrawals {
+		smContext.PendingWithdrawals = append(smContext.PendingWithdrawals, &smfContext.PendingWithdrawal{
+			UPF: upf, NodeID: upf.NodeID, PDRs: param.removePDR, FARs: param.removeFAR, QERs: param.removeQER, Unasked: true,
+		})
+		smContext.WithdrawalOwner = releaseOwnerID()
+	}
+}
+
+// withdrawalRetryInterval is the wait before a withdrawal is first tried again, and maxWithdrawalAttempts how
+// many requests are sent for it: with the wait doubling, over some seven minutes.
+const (
+	withdrawalRetryInterval = 30 * time.Second
+	maxWithdrawalAttempts   = 5
+)
+
+// queueWithdrawals queues, as a session task, the pending withdrawals that wait for no retry. In the queue
+// because each is an exchange on the session's one PFCP response channel, as a revert is, and may be owed
+// only from inside it.
+func queueWithdrawals(smContext *smfContext.SMContext) {
+	smContext.SMLock.Lock()
+	due := slices.DeleteFunc(slices.Clone(smContext.PendingWithdrawals),
+		func(withdrawal *smfContext.PendingWithdrawal) bool { return withdrawal.RetryWaiting })
+	smContext.SMLock.Unlock()
+	if len(due) > 0 {
+		queueSessionTask(smContext, func() { withdrawPending(smContext, due) })
+	}
+}
+
+// retryWithdrawal queues another attempt at a withdrawal whose wait has ended.
+func retryWithdrawal(smContext *smfContext.SMContext, withdrawal *smfContext.PendingWithdrawal) {
+	smContext.SMLock.Lock()
+	withdrawal.RetryWaiting = false
+	smContext.SMLock.Unlock()
+	queueSessionTask(smContext, func() { withdrawPending(smContext, []*smfContext.PendingWithdrawal{withdrawal}) })
+}
+
+// withdrawPending asks the UPF of each withdrawal in due to remove the rules, and forgets the withdrawal
+// once it has accepted. One that is left is tried again after a wait that doubles with each of its
+// attempts, up to maxWithdrawalAttempts, whatever becomes of the others. Then it starts the policy decision
+// held meanwhile, if there is one.
+//
+// Bounded, because a refusal can be for good: a UPF refuses to remove a rule it does not hold (TS 29.244
+// clause 6.3.3.3), which is how it answers a repeat of a removal it performed but whose answer was lost.
+// The record outlives the last attempt, for the identifiers, and for the next abandonment, or start of the
+// SMF, to try again.
+//
+// A UPF that is not associated, has restarted since it acknowledged the session, or has yet to acknowledge
+// it, is sent nothing and costs no attempt: it cannot be reached under the SEID held for it, which after a
+// restart may be another session's. Its restoration forgets what it lost.
+//
+// What it changes is stored as the task ends: a session task is a transaction, and one that ends stores its
+// session.
+func withdrawPending(smContext *smfContext.SMContext, due []*smfContext.PendingWithdrawal) {
+	lockAfterRevert(smContext)
+	// A session that has ended is deleted from its UPFs, and no answer finds it to end a wait.
+	ended := func() bool {
+		return smContext.Tunnel == nil || smContext.CurrentState() == smfContext.SmStateRelease || smContext.LocalPurged.Load()
+	}
+	if ended() {
+		smContext.SMLock.Unlock()
+		return
+	}
+	// Accepted, or given a retry of its own, since it was queued.
+	due = slices.DeleteFunc(due, func(withdrawal *smfContext.PendingWithdrawal) bool {
+		return withdrawal.RetryWaiting || !slices.Contains(smContext.PendingWithdrawals, withdrawal)
+	})
+	// Owed as a revert is, so that the response handlers deliver the answers, and transactions,
+	// modifications and restorations wait for them.
+	owed := make(chan struct{})
+	smContext.RevertInFlight = owed
+	smContext.RevertOwed.Store(true)
+
+	for _, withdrawal := range due {
+		upf := withdrawal.HeldBy()
+		if upf == nil {
+			continue
+		}
+		pfcpContext, held := smContext.PFCPSessionOn(upf.NodeID)
+		if held && lostBeforeRestore(smContext, pfcpContext, upf) {
+			forgetWithdrawalLocked(smContext, withdrawal)
+			continue
+		}
+		if !held || pfcpContext.RemoteSEID == 0 || !acknowledgedByHeldIncarnation(smContext, pfcpContext, upf) {
+			continue
+		}
+
+		withdrawal.Attempts++
+		smContext.ResetPendingUPF(smfContext.PendingUPF{upf.NodeID.Key(): true})
+		smContext.RuleExchangeOut = true
+		smContext.SMLock.Unlock()
+
+		err := sendWithdrawal(smContext, upf, &pfcpParam{
+			removePDR: withdrawal.PDRs, removeFAR: withdrawal.FARs, removeQER: withdrawal.QERs,
+		})
+
+		smContext.SMLock.Lock()
+		smContext.RuleExchangeOut = false
+		// Released while the request was out: PendingUPF is the release's by now.
+		if ended() {
+			break
+		}
+		smContext.ResetPendingUPF(nil)
+		if err != nil {
+			smContext.SubPfcpLog.Warnf("UPF[%s] has not confirmed removing the rules of an abandoned modification, which it may still enforce: %v", upf.NodeID.Key(), err)
+			continue
+		}
+		forgetWithdrawalLocked(smContext, withdrawal)
+	}
+
+	close(owed)
+	smContext.RevertInFlight = nil
+	smContext.RevertOwed.Store(false)
+	if ended() {
+		smContext.SMLock.Unlock()
+		return
+	}
+
+	waits := map[*smfContext.PendingWithdrawal]time.Duration{}
+	for _, withdrawal := range due {
+		withdrawal.Unasked = false
+		switch {
+		case !slices.Contains(smContext.PendingWithdrawals, withdrawal):
+		case withdrawal.Attempts >= maxWithdrawalAttempts:
+			smContext.SubPfcpLog.Errorf("UPF[%s] did not confirm removing the rules of an abandoned modification in %d attempts, and may enforce them until the session ends",
+				withdrawal.NodeID.Key(), withdrawal.Attempts)
+		default:
+			withdrawal.RetryWaiting = true
+			waits[withdrawal] = withdrawalRetryInterval << max(withdrawal.Attempts-1, 0)
+		}
+	}
+	startDeferredModificationLocked(smContext)
+	smContext.SMLock.Unlock()
+
+	for withdrawal, wait := range waits {
+		afterWithdrawalWait(wait, func() { retryWithdrawal(smContext, withdrawal) })
+	}
+}
+
+// lostBeforeRestore reports whether upf, associated by now, no longer holds a session read back from the
+// datastore: it has restarted, or deleted the session when this start of the SMF associated with it, as it
+// does unless it says it retained its sessions (TS 29.244 clause 6.2.6.2.2). No restoration follows to
+// forget the withdrawal, as one does for a session of this process.
+func lostBeforeRestore(smContext *smfContext.SMContext, pfcpContext *smfContext.PFCPSessionContext, upf *smfContext.UPF) bool {
+	recovery, associated, retained := upf.AssociatedIncarnation()
+	return smContext.RestoredFromStore() && associated &&
+		(!retained || pfcpContext.AcknowledgedAtRecovery.Unix() != recovery.Unix())
+}
+
+// forgetWithdrawalLocked is forgetWithdrawalsLocked for one withdrawal.
+func forgetWithdrawalLocked(smContext *smfContext.SMContext, withdrawal *smfContext.PendingWithdrawal) {
+	forgetWithdrawalsLocked(smContext, func(pending *smfContext.PendingWithdrawal) bool { return pending == withdrawal })
+}
+
+func init() {
+	smfContext.WithdrawRestored = queueWithdrawals
+}
+
+// ResumeStoredWithdrawals resumes, at start, the withdrawals this instance stored pending. No timer
+// survives a restart, and a session that no request names is not even read back. Reading one back resumes
+// its withdrawals; one that a release request has read already is resumed here.
+func ResumeStoredWithdrawals() {
+	refs := listStoredToResume("rules to withdraw from a UPF", smfContext.StoredRefsWithWithdrawalsPending)
+	for _, ref := range refs {
+		if smContext := smfContext.GetSMContext(ref); smContext != nil {
+			queueWithdrawals(smContext)
+		}
+	}
+	if len(refs) > 0 {
+		logger.PduSessLog.Infof("resumed the withdrawal of rules of abandoned modifications for %d stored session(s)", len(refs))
+	}
+}
+
+// forgetWithdrawalsLocked drops the pending withdrawals done selects, whose rules their UPF no longer
+// holds, and returns their identifiers. The caller holds SMLock.
+func forgetWithdrawalsLocked(smContext *smfContext.SMContext, done func(*smfContext.PendingWithdrawal) bool) {
+	smContext.PendingWithdrawals = slices.DeleteFunc(smContext.PendingWithdrawals, func(withdrawal *smfContext.PendingWithdrawal) bool {
+		if !done(withdrawal) {
+			return false
+		}
+		withdrawal.ReturnIdentifiers()
+		return true
+	})
+	if len(smContext.PendingWithdrawals) == 0 {
+		smContext.WithdrawalOwner = ""
+	}
 }
 
 // settleFailedRevertLocked applies a revert that failed to the session's tunnels alone, once the user
 // plane it was addressed to has restarted. That user plane holds none of the session's rules, so there
 // is nothing left to revert there, and the establishment that follows installs what the tunnels then
 // hold: the committed policy, which is the one the UE was told. Left as the failure left them, they had
-// it install the abandoned modification again. The session can be modified again afterwards.
+// it install the abandoned modification again. The session can be modified again afterwards. The other
+// nodes' tunnels hold the committed policy already, and what those nodes hold beyond it is withdrawn apart
+// from the revert (withdrawPending).
 //
 // If the revert cannot be built it returns an error and the session stays as the failure left it: the
 // caller must not install what the tunnels hold. The caller holds SMLock, and has checked that no PFCP
@@ -1601,26 +1921,18 @@ func buildRevertLocked(smContext *smfContext.SMContext, revert *qos.PolicyUpdate
 func settleFailedRevertLocked(smContext *smfContext.SMContext) error {
 	revert := smContext.FailedRevert
 	// A revert that went unanswered left the rules it brings back in the tunnels. They are built afresh.
-	discardBuiltRules(smContext, rulesAddedBy(revert), &pfcpParam{})
+	discardBuiltRevert(smContext, revert, &pfcpParam{})
 	param := buildRevertLocked(smContext, revert)
 	// Nothing is sent for it, so nothing is to be waited for.
 	smContext.ResetPendingUPF(nil)
 
 	if err := errors.Join(param.unbuilt...); err != nil {
 		undoRequalified(param)
-		discardBuiltRules(smContext, rulesAddedBy(revert), param)
+		discardBuiltRevert(smContext, revert, param)
 		return fmt.Errorf("building the revert: %w", err)
 	}
 
 	forgetRemovedRules(smContext, param, true)
-	// The build withdraws the abandoned rules from the first node only, the one a modification is sent to,
-	// while activation built them on every node of the path. On the others they were never sent, and the
-	// restoration, which sends every node its rules, would install them there. One that was sent, by a
-	// restoration while the modification was in force, is left: that node holds it, and nothing here
-	// withdraws it.
-	discardRules(smContext, rulesDeletedBy(revert), &pfcpParam{}, func(pdr *smfContext.PDR) bool {
-		return pdr.State == smfContext.RULE_INITIAL
-	})
 	smContext.FailedRevert = nil
 	smContext.RevertFailed = false
 	// The mark revertFailed left, unless the transaction that started the revert has set Active over it.
@@ -1790,10 +2102,12 @@ func recordDuplicateCommandLocked(smContext *smfContext.SMContext) {
 // modificationInProgressLocked reports whether a network-requested modification has not yet ended:
 // the UE has not answered, or the radio has not. The radio's answer is part of the procedure, since
 // it can still call for a correction once the UE has completed (TS 23.502 clause 4.3.3.2), and a
-// modification started before it would discard what the completion kept for that answer. The caller
-// holds SMLock.
+// modification started before it would discard what the completion kept for that answer. So is asking the
+// other UPFs, once, to remove what they hold of an abandoned one: a modification started before it would run
+// with the abandoned rules still enforced there. The caller holds SMLock.
 func modificationInProgressLocked(smContext *smfContext.SMContext) bool {
-	return smContext.NwModificationPending || smContext.RanAnswerPending
+	return smContext.NwModificationPending || smContext.RanAnswerPending ||
+		slices.ContainsFunc(smContext.PendingWithdrawals, func(withdrawal *smfContext.PendingWithdrawal) bool { return withdrawal.Unasked })
 }
 
 // armRanAnswerGuardLocked bounds the wait for the radio's answer once the UE has completed. Without
@@ -1921,12 +2235,18 @@ func takeBackUnapplied(smContext *smfContext.SMContext, pfcpParam *pfcpParam, er
 // got none or the flow QERs undoRequalified took off. The caller holds SMLock, and has called
 // undoRequalified.
 func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule, built *pfcpParam) {
-	discardRules(smContext, added, built, func(*smfContext.PDR) bool { return true })
+	discardRules(smContext, added, built, false)
 }
 
-// discardRules is discardBuiltRules for those of the named rules' PDRs that discard selects. The caller
-// holds SMLock.
-func discardRules(smContext *smfContext.SMContext, rules map[string]*models.PccRule, built *pfcpParam, discard func(*smfContext.PDR) bool) {
+// discardBuiltRevert is discardBuiltRules for the rules revert brings back. They leave the first node of
+// each path alone, the one the revert is addressed to: the others hold them still (buildRevertLocked).
+func discardBuiltRevert(smContext *smfContext.SMContext, revert *qos.PolicyUpdate, built *pfcpParam) {
+	discardRules(smContext, rulesAddedBy(revert), built, true)
+}
+
+// discardRules is discardBuiltRules for every node of each path, or for the first alone. The caller holds
+// SMLock.
+func discardRules(smContext *smfContext.SMContext, added map[string]*models.PccRule, built *pfcpParam, firstNodeOnly bool) {
 	if smContext.Tunnel == nil {
 		return
 	}
@@ -1940,6 +2260,9 @@ func discardRules(smContext *smfContext.SMContext, rules map[string]*models.PccR
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		// The build makes the added rule's PDRs on every node of the path, not only the first.
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+			if firstNodeOnly && node != dataPath.FirstDPNode {
+				break
+			}
 			if node.UPF == nil {
 				continue
 			}
@@ -1952,9 +2275,9 @@ func discardRules(smContext *smfContext.SMContext, rules map[string]*models.PccR
 					continue
 				}
 
-				for name := range rules {
+				for name := range added {
 					pdr, ok := tunnel.PDR[name]
-					if !ok || !discard(pdr) {
+					if !ok {
 						continue
 					}
 

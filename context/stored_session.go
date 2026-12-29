@@ -345,7 +345,12 @@ const (
 	releaseOwnerFilterKey   = "releaseOwner"
 )
 
-// ReleaseOwnerID is this instance's identity as the owner of the releases it starts: its host name,
+// withdrawalOwnerFilterKey is the stored field that names the instance that recorded a session's pending
+// withdrawals (SMContext.WithdrawalOwner), and is empty in a session without any.
+const withdrawalOwnerFilterKey = "withdrawalOwner"
+
+// ReleaseOwnerID is this instance's identity as the owner of the releases it starts and of the
+// withdrawals it records: its host name,
 // which the DRSM registration uses as the pod's name too, from HOSTNAME or, where the environment
 // does not set it, from the system. It is the same across a restart of the instance and differs
 // between instances running at once. Empty when neither gives one; no release is then resumed as
@@ -364,8 +369,18 @@ func ReleaseOwnerID() string {
 // StoredRefsWithReleasePending lists the sessions stored with their release pending that owner
 // started.
 func StoredRefsWithReleasePending(owner string) ([]string, error) {
-	docs, err := mongoapi.CommonDBClient.RestfulAPIGetMany(SmContextDataColl,
-		bson.M{releasePendingFilterKey: true, releaseOwnerFilterKey: owner})
+	return storedRefs(bson.M{releasePendingFilterKey: true, releaseOwnerFilterKey: owner})
+}
+
+// StoredRefsWithWithdrawalsPending lists the sessions stored with pending withdrawals that owner
+// recorded.
+func StoredRefsWithWithdrawalsPending(owner string) ([]string, error) {
+	return storedRefs(bson.M{withdrawalOwnerFilterKey: owner})
+}
+
+// storedRefs lists the refs of the stored sessions that match filter.
+func storedRefs(filter bson.M) ([]string, error) {
+	docs, err := mongoapi.CommonDBClient.RestfulAPIGetMany(SmContextDataColl, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +388,7 @@ func StoredRefsWithReleasePending(owner string) ([]string, error) {
 	for _, doc := range docs {
 		var s storedStamp
 		if err := gojson.Unmarshal(mapToByte(doc), &s); err != nil || s.Ref == "" {
-			logger.DataRepoLog.Warnf("a session stored with its release pending could not be read: %v", err)
+			logger.DataRepoLog.Warnf("a stored session with work to resume could not be read: %v", err)
 			continue
 		}
 		refs = append(refs, s.Ref)

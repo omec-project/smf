@@ -605,8 +605,18 @@ func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome
 		return reissueDeferred
 	}
 
+	// The node lost the rules it was still to remove, too.
+	pending := len(smContext.PendingWithdrawals)
+	forgetWithdrawalsLocked(smContext, func(withdrawal *context.PendingWithdrawal) bool {
+		return withdrawal.NodeID.Equal(nodeID)
+	})
+	forgotten := len(smContext.PendingWithdrawals) < pending
+
 	// A revert that failed on this node, before its restart or because of it, left the abandoned rules in
-	// the tunnels. Settling it resets PendingUPF, so not under a modification that is awaited.
+	// its tunnels. Settling it resets PendingUPF, so not under a modification that is awaited.
+	//
+	// One that failed on another node is no reason to wait: this node's tunnels hold the committed policy
+	// (takeOffOtherNodesLocked), and no later run would come back for the session.
 	if revertFailedOn(smContext, nodeID) {
 		if smContext.CurrentState() == context.SmStatePfcpModify {
 			return reissueDeferred
@@ -664,9 +674,10 @@ func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome
 	SendPFCPRules(smContext)
 
 	// The stored copy is the one the failed revert left, with the abandoned rules and possibly in the state
-	// that handles no release. This is no transaction, which would store the session when it ends. On a
-	// goroutine of its own, since the store waits for the lock held here, and the run waits for none.
-	if settled && factory.SmfConfig.Configuration.EnableDbStore {
+	// that handles no release, or still names the withdrawals forgotten above. This is no transaction, which
+	// would store the session when it ends. On a goroutine of its own, since the store waits for the lock
+	// held here, and the run waits for none.
+	if (settled || forgotten) && factory.SmfConfig.Configuration.EnableDbStore {
 		restorationGoroutines.Go(func() { storeSmContext(smContext) })
 	}
 	return reissueSent

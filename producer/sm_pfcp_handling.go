@@ -47,11 +47,16 @@ func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpP
 		return fmt.Errorf("%w: it has no user plane on its default path", pfcp_message.ErrModificationNotSent)
 	}
 
-	ANUPF := defaultPath.FirstDPNode
+	return exchangeModification(smContext, defaultPath.FirstDPNode.UPF, pfcpParam)
+}
 
-	if err := sendModificationRequest(ANUPF.UPF.NodeID, smContext,
+// exchangeModification sends upf the modification and waits for its answer. The caller has recorded upf in
+// PendingUPF, does not hold SMLock, and has the session in SmStatePfcpModify or a revert owed on it: the
+// response handlers deliver the answer in no other case.
+func exchangeModification(smContext *smf_context.SMContext, upf *smf_context.UPF, pfcpParam *pfcpParam) error {
+	if err := sendModificationRequest(upf.NodeID, smContext,
 		pfcpParam.pdrList, pfcpParam.farList, pfcpParam.barList, pfcpParam.qerList,
-		pfcpParam.removePDR, pfcpParam.removeFAR, pfcpParam.removeQER, ANUPF.UPF.PFCPPort()); err != nil {
+		pfcpParam.removePDR, pfcpParam.removeFAR, pfcpParam.removeQER, upf.PFCPPort()); err != nil {
 		// Returning rather than waiting, whatever failed: the answer that ends the wait is put on
 		// the channel by dispatching the user plane's response, and every failure here is a
 		// failure to dispatch one. Waiting would wait for a response nobody will send.

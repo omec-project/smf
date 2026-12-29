@@ -209,8 +209,9 @@ type SMContext struct {
 	// modification built before it would be undone by it. It is only ever set from inside the
 	// session's queue (T3591's expiry, the realignment's correction and a held policy decision are
 	// queued as session tasks),
-	// so a transaction past its wait cannot see it set behind it. Not
-	// persisted, as the fields above are not.
+	// so a transaction past its wait cannot see it set behind it. It is open, too, while other UPFs
+	// are asked for the PendingWithdrawals, for the same reasons. Not persisted, as the fields above
+	// are not.
 	RevertInFlight chan struct{} `json:"-" yaml:"-" bson:"-"`
 
 	// RevertOwed is whether RevertInFlight is open, set and cleared with it under SMLock, and read
@@ -240,11 +241,24 @@ type SMContext struct {
 	// Read and written under SMLock; not persisted.
 	RevertFailed bool `json:"-" yaml:"-" bson:"-"`
 
-	// FailedRevert is the revert RevertFailed is about, set and cleared with it. The tunnels still hold
-	// the rules it was to withdraw, so a restoration applies it to them before it installs them again.
+	// FailedRevert is the revert RevertFailed is about, set and cleared with it. The tunnels of the node it
+	// was addressed to still hold the rules it was to withdraw, so a restoration of that node applies it to
+	// them before it installs them again.
 	// Read and written under SMLock; not persisted: a session read back from the datastore is released
 	// when its user plane restarts, never re-installed from its tunnels (SessionsAnchoredOn).
 	FailedRevert *qos.PolicyUpdate `json:"-" yaml:"-" bson:"-"`
+
+	// PendingWithdrawals are the rules of abandoned modifications that a UPF other than the one the
+	// revert is addressed to was sent, and has not confirmed removing. They have left the tunnels, so this
+	// is the only record of them. One goes when its UPF accepts the removal or restarts, and all go with
+	// the session. WithdrawalOwner names the SMF instance that recorded them (ReleaseOwnerID) while there
+	// are any, and is empty otherwise: at start an instance resumes its own. An instance that reads a session
+	// back for a request resumes the withdrawals of that session, whoever recorded them (WithdrawRestored).
+	//
+	// Read and written under SMLock. Persisted, and written when empty too: a write leaves the fields it
+	// omits as they were stored, and would leave a withdrawal the UPF has accepted.
+	PendingWithdrawals []*PendingWithdrawal `json:"pendingWithdrawals" yaml:"-" bson:"pendingWithdrawals"`
+	WithdrawalOwner    string               `json:"withdrawalOwner" yaml:"-" bson:"withdrawalOwner"`
 
 	// RanAnswerPending is true from the moment a modification is sent towards the radio until its
 	// response or failure is acted on, or until the modification is abandoned. It is what tells a
@@ -848,6 +862,11 @@ func GetSMContext(ref string) (smContext *SMContext) {
 			// Read before admission: once admitted, the context is published, and another request
 			// can change it under its lock. ReleaseRestored checks the live state again under it.
 			releasePending := dbContext.NwReleasePending
+			// Marked before it is published too, so that no modification starts ahead of them.
+			withdrawalsPending := len(dbContext.PendingWithdrawals) > 0 && WithdrawRestored != nil
+			for _, withdrawal := range dbContext.PendingWithdrawals {
+				withdrawal.Unasked = withdrawalsPending
+			}
 			// A stored session superseded by a later one for the same PDU session is released here
 			// rather than served as live.
 			smContext = admitRestored(dbContext)
@@ -857,16 +876,23 @@ func GetSMContext(ref string) (smContext *SMContext) {
 			if smContext == dbContext && releasePending && ReleaseRestored != nil {
 				ReleaseRestored(smContext)
 			}
+			if smContext == dbContext && withdrawalsPending {
+				WithdrawRestored(smContext)
+			}
 		}
 	}
 
-	return
+	return smContext
 }
 
 // ReleaseRestored resumes the release of a session restored from the datastore with its release
 // pending. The producer package sets it: it owns the release procedure, and this package cannot
 // import it. Called holding no lock.
 var ReleaseRestored func(smContext *SMContext)
+
+// WithdrawRestored resumes the PendingWithdrawals of a session restored from the datastore. Set and
+// called as ReleaseRestored is.
+var WithdrawRestored func(smContext *SMContext)
 
 // SessionsAnchoredOn returns the SM contexts that hold a PFCP session on the given node.
 //
