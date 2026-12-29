@@ -682,7 +682,14 @@ func SendPfcpSessionDeletionRequest(upNodeID smf_context.NodeID, ctx *smf_contex
 					return err
 				}
 				eventData := udp.PfcpEventData{LSEID: pfcpContext.LocalSEID, ErrHandler: HandlePfcpSendError}
-				if err = adapter.HandleAdapterPfcpRsp(pfcpRspMsg, &eventData); err != nil {
+				err = adapter.HandleAdapterPfcpRsp(pfcpRspMsg, &eventData)
+				if errors.Is(err, adapter.ErrDeletionOfRemovedSession) && ctx.CurrentState() == smf_context.SmStateRelease {
+					// The user plane answered. The session was removed before the deletion was sent, so
+					// nothing waits for the answer, and it is no failure to count.
+					ctx.SubPfcpLog.Infof("PFCP Session Delete Request to NodeID[%s] answered after the session was removed", upNodeID.Key())
+					return nil
+				}
+				if err != nil {
 					// Dispatching is what puts the verdict on the session's PFCP channel, so a
 					// dispatch that failed is a request with no answer coming. Returned, and the
 					// session answered by the deferred call above.

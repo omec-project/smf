@@ -543,6 +543,10 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) error {
 	return nil
 }
 
+// ErrDeletionOfRemovedSession is a deletion the user plane answered for a session that is no longer
+// registered: a release that removes the context first, as a restoration's does, has nothing waiting for it.
+var ErrDeletionOfRemovedSession = errors.New("PFCP Session Deletion Response found SM context nil, response discarded")
+
 func HandlePfcpSessionDeletionResponse(msg *udp.Message) error {
 	pfcpRsp, ok := msg.PfcpMessage.(*message.SessionDeletionResponse)
 	if !ok {
@@ -561,7 +565,7 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) error {
 	smContext := context.GetSMContextBySEID(SEID)
 
 	if smContext == nil {
-		return errors.New("PFCP Session Deletion Response found SM context nil, response discarded")
+		return ErrDeletionOfRemovedSession
 	}
 
 	cause := pfcpRsp.Cause
