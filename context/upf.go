@@ -696,6 +696,12 @@ func (upf *UPF) HoldsFAR(farID uint32) bool {
 	return ok
 }
 
+// HoldsQER reports whether the QER with this identifier is still allocated from this UPF's pool.
+func (upf *UPF) HoldsQER(qerID uint32) bool {
+	_, ok := upf.qerPool.Load(qerID)
+	return ok
+}
+
 // RemoveFAR returns the FAR's identifier to this UPF's pool, associated or not: see RemovePDR.
 func (upf *UPF) RemoveFAR(far *FAR) {
 	if upf.farPool.CompareAndDelete(far.FARID, far) {
