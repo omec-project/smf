@@ -887,12 +887,19 @@ func TestARunComesBackToASessionWhosePolicyUpdateWasOut(t *testing.T) {
 	// has been restored, which shows the run did not hold that one back.
 	done := make(chan struct{})
 	defer close(done)
+	// It leaves the locks alone until the run has found the sessions: the sweep does not wait for a lock,
+	// and one held just then left its session out of the run.
+	sessionsLastSeenOn.Delete(nodeIP)
+	t.Cleanup(func() { sessionsLastSeenOn.Delete(nodeIP) })
 	go func() {
 		for {
 			select {
 			case <-done:
 				return
 			case <-time.After(time.Millisecond):
+			}
+			if _, swept := sessionsLastSeenOn.Load(nodeIP); !swept {
+				continue
 			}
 			idle.SMLock.Lock()
 			restored := false

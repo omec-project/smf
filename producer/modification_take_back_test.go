@@ -341,3 +341,64 @@ func TestARuleTakenBackFromAnUnassociatedUPFReturnsItsIdentifiers(t *testing.T) 
 		}
 	}
 }
+
+// A rule taken back returns the identifiers of the QERs only it carried: its PDRs are gone from the
+// tunnels, so the session's release no longer finds them. The session QER, which the rules that remain
+// carry, and those rules' own flow QERs stay allocated -- also in a session read back from the datastore,
+// where each PDR holds its own copy of them. A session QER built for the rule alone goes with it. A
+// modification that went unanswered keeps them all, as the user plane may hold them.
+func TestARuleTakenBackReturnsTheQERsOnlyItCarried(t *testing.T) {
+	for _, session := range []struct {
+		name              string
+		restored, emptied bool
+		built             int // the QERs built for the added rule
+	}{
+		{"established rules remain", false, false, 2},
+		{"restored from the datastore", true, false, 2},
+		{"no other rule on the node", false, true, 3},
+	} {
+		for _, tc := range modificationFailures {
+			t.Run(session.name+", "+tc.name, func(t *testing.T) {
+				originalPfcp := sendPfcpSessionModifyReq
+				t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+
+				s := newTwoRuleSession(t, session.restored)
+				s.withPfcpContext()
+				if session.emptied {
+					s.emptyNode()
+				}
+				established := []*smf_context.QER{s.sessQER, s.allowULQER, s.allowDLQER, s.cirULQER, s.cirDLQER}
+				built := map[uint32]bool{}
+				sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+					for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+						for _, qer := range tunnel.PDR[addedRuleID].QER {
+							built[qer.QERID] = true
+						}
+					}
+					for _, qer := range established {
+						delete(built, qer.QERID)
+					}
+					return tc.failure
+				}
+
+				if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
+					t.Fatal("a failed modification was reported as applied")
+				}
+				if len(built) != session.built {
+					t.Fatalf("the modification built QERs %v for the added rule, want %d", built, session.built)
+				}
+				upf := s.anchor().UPF
+				for id := range built {
+					if held := upf.HoldsQER(id); held == tc.notHeld {
+						t.Errorf("QER %d built for the added rule is allocated: %v, want %v", id, held, !tc.notHeld)
+					}
+				}
+				for _, qer := range established {
+					if !upf.HoldsQER(qer.QERID) {
+						t.Errorf("QER %d of the established rules was returned to the pool", qer.QERID)
+					}
+				}
+			})
+		}
+	}
+}
