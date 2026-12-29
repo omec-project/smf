@@ -54,20 +54,20 @@ type pfcpParam struct {
 	// The established PDRs the build changed in place, as they were before, for a modification
 	// the user plane does not accept to put back.
 	requalified []requalifiedPDR
-	// The QERs BuildPfcpParam allocated, by UPF and identifier, other than the added rules' own: those
-	// are found on the rules' PDRs, and these need not be on any once the build is taken back.
-	builtQERs map[*context.UPF]map[uint32]*context.QER
+	// The QERs BuildPfcpParam allocated, by UPF, other than the added rules' own: those are found on the
+	// rules' PDRs, and these need not be on any once the build is taken back.
+	builtQERs map[*context.UPF]map[*context.QER]bool
 }
 
 // recordBuilt records that the build allocated qer from upf's pool.
 func (p *pfcpParam) recordBuilt(upf *context.UPF, qer *context.QER) {
 	if p.builtQERs == nil {
-		p.builtQERs = map[*context.UPF]map[uint32]*context.QER{}
+		p.builtQERs = map[*context.UPF]map[*context.QER]bool{}
 	}
 	if p.builtQERs[upf] == nil {
-		p.builtQERs[upf] = map[uint32]*context.QER{}
+		p.builtQERs[upf] = map[*context.QER]bool{}
 	}
-	p.builtQERs[upf][qer.QERID] = qer
+	p.builtQERs[upf][qer] = true
 }
 
 // requalifiedPDR is an established PDR the build changed, with what it carried before.

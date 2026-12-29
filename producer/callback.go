@@ -1852,8 +1852,8 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 	}
 
 	discarded := &pfcpParam{}
-	// By UPF and identifier, since both directions' PDRs carry the session QER.
-	discardedQERs := map[*smfContext.UPF]map[uint32]*smfContext.QER{}
+	// Not by identifier: a QER built for the update can share one with a restored rule's.
+	discardedQERs := map[*smfContext.UPF]map[*smfContext.QER]bool{}
 	for upf, qers := range built.builtQERs {
 		discardedQERs[upf] = maps.Clone(qers)
 	}
@@ -1864,7 +1864,7 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 				continue
 			}
 			if discardedQERs[node.UPF] == nil {
-				discardedQERs[node.UPF] = map[uint32]*smfContext.QER{}
+				discardedQERs[node.UPF] = map[*smfContext.QER]bool{}
 			}
 
 			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
@@ -1884,7 +1884,7 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 					}
 					for _, qer := range pdr.QER {
 						if qer != nil {
-							discardedQERs[node.UPF][qer.QERID] = qer
+							discardedQERs[node.UPF][qer] = true
 						}
 					}
 				}
@@ -1901,8 +1901,13 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 // the session's tunnels carries. Unlike a withdrawn rule's, whose flow QERs forgetRemovedRules leaves
 // allocated, a discarded rule's are on no user plane, and with its PDRs gone the session's release no
 // longer finds them. The session QER stays, on the PDRs of the rules that remain, unless it was built
-// for the discarded ones alone. Matched by identifier, as in sessionQERs. The caller holds SMLock.
-func freeUncarriedQERs(smContext *smfContext.SMContext, qers map[*smfContext.UPF]map[uint32]*smfContext.QER) {
+// for the discarded ones alone.
+//
+// Matched by pointer, as the pools hold them, and not by identifier as in sessionQERs. The rules of a
+// session read back from the datastore carry identifiers an earlier start of the SMF allocated, and this
+// one's pool can give the same to a QER it builds: a restored rule's QER then kept that one allocated.
+// The restored QERs are not the pool's, so RemoveQER returns nothing for them. The caller holds SMLock.
+func freeUncarriedQERs(smContext *smfContext.SMContext, qers map[*smfContext.UPF]map[*smfContext.QER]bool) {
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
 			for _, tunnel := range []*smfContext.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
@@ -1915,9 +1920,7 @@ func freeUncarriedQERs(smContext *smfContext.SMContext, qers map[*smfContext.UPF
 						continue
 					}
 					for _, qer := range pdr.QER {
-						if qer != nil {
-							delete(qers[node.UPF], qer.QERID)
-						}
+						delete(qers[node.UPF], qer)
 					}
 				}
 			}
@@ -1925,7 +1928,7 @@ func freeUncarriedQERs(smContext *smfContext.SMContext, qers map[*smfContext.UPF
 	}
 
 	for upf, uncarried := range qers {
-		for _, qer := range uncarried {
+		for qer := range uncarried {
 			upf.RemoveQER(qer)
 		}
 	}

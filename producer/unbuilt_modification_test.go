@@ -320,6 +320,63 @@ func TestTheQERsOfAModificationNotAppliedAreReturned(t *testing.T) {
 	}
 }
 
+// withPoolsOfALaterStart gives the session's UPF new pools, as it has after the SMF restarts: they hold
+// none of the identifiers the restored session's rules carry, and allocate the same ones again.
+func (s *twoRuleSession) withPoolsOfALaterStart(t *testing.T) *smf_context.UPF {
+	t.Helper()
+	node := s.anchor()
+	smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID)
+	upf := smf_context.NewUPF(smf_context.NewNodeID(upfNodeIP), nil) // removed by newTwoRuleSession's cleanup
+	upf.UPFStatus = smf_context.AssociatedSetUpSuccess
+	upf.N3Interfaces = node.UPF.N3Interfaces
+	node.UPF = upf
+	return upf
+}
+
+// A build can allocate an identifier that a rule of a session read back from the datastore carries, given
+// to it by an earlier start of the SMF. The QER built is returned all the same: the restored rule's is
+// another QER, which this start's pool does not hold.
+func TestAQERSharingARestoredRulesIdentifierIsReturned(t *testing.T) {
+	for _, change := range []struct {
+		name     string
+		decision func(*twoRuleSession) *models.SmPolicyDecision
+	}{
+		{"flow QERs of a changed rule", (*twoRuleSession).rateChange},
+		{"QERs of an added rule", (*twoRuleSession).withAddedRule},
+	} {
+		for _, tc := range modificationFailures {
+			t.Run(change.name+", "+tc.name, func(t *testing.T) {
+				originalPfcp := sendPfcpSessionModifyReq
+				t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+
+				s := newTwoRuleSession(t, true)
+				s.withPfcpContext()
+				upf := s.withPoolsOfALaterStart(t)
+				var built []uint32
+				sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+					built = allocatedQERs(upf)
+					return tc.failure
+				}
+
+				if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, change.decision(s))); err == nil {
+					t.Fatal("a failed modification was reported as applied")
+				}
+				if !slices.Contains(built, s.sessQER.QERID) {
+					t.Fatalf("precondition: the build allocated QERs %v, none with the restored session QER's identifier %d",
+						built, s.sessQER.QERID)
+				}
+				want := built
+				if tc.notHeld {
+					want = nil
+				}
+				if after := allocatedQERs(upf); !slices.Equal(after, want) {
+					t.Errorf("QERs %v are allocated after the modification, which built %v, want %v", after, built, want)
+				}
+			})
+		}
+	}
+}
+
 // So are those a revert's build allocated, for a revert the user plane refused, was never sent, or that
 // could not be built. The session then keeps the QERs the abandoned modification left it with.
 func TestTheQERsOfARevertNotAppliedAreReturned(t *testing.T) {
