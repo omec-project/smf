@@ -7,20 +7,25 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/omec-project/openapi/v2/models"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
+	"github.com/omec-project/smf/pfcp/adapter"
 	pfcp_message "github.com/omec-project/smf/pfcp/message"
+	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/transaction"
 	"github.com/omec-project/util/httpwrapper"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
+	"go.uber.org/zap"
 )
 
 const holderNodeIP = "10.0.0.88"
@@ -44,7 +49,7 @@ func pooledTwoRuleSession(t *testing.T, supi string) *twoRuleSession {
 }
 
 // withHolder adds a second UPF to the end of the session's path, which still holds the session.
-func (s *twoRuleSession) withHolder(t *testing.T) {
+func (s *twoRuleSession) withHolder(t *testing.T) *smf_context.DataPathNode {
 	t.Helper()
 	node := smf_context.NewDataPathNode()
 	node.UPF = smf_context.NewUPF(smf_context.NewNodeID(holderNodeIP), nil)
@@ -58,6 +63,7 @@ func (s *twoRuleSession) withHolder(t *testing.T) {
 		NodeID: node.UPF.NodeID, LocalSEID: 5088, RemoteSEID: 8, AcknowledgedAtRecovery: started,
 		PDRs: map[uint16]*smf_context.PDR{},
 	}
+	return node
 }
 
 // A restoration can release a session while a modification's request is out. The wait for its answer ends,
@@ -183,8 +189,187 @@ func TestARevertOfASessionReleasedMeanwhileIsNoFailure(t *testing.T) {
 	if sends != 2 {
 		t.Fatalf("sent %d requests, want the modification and its revert", sends)
 	}
-	if s.sm.RevertFailed {
+	if s.sm.RevertFailed || s.sm.FailedRevert != nil {
 		t.Error("the released session is marked as one whose revert failed")
+	}
+}
+
+// The user plane's answer to a revert that a release overtook finds no session: the release takes it out of
+// the SEID index. Still owed, the revert would otherwise have the answer counted off the deletions'
+// batch, and left as a verdict nobody waits for.
+func TestALateAnswerToARevertLeavesTheReleaseAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause uint8
+	}{
+		{"an acceptance", ie.CauseRequestAccepted},
+		{"a refusal", ie.CauseRequestRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disableUpfAdapter(t)
+			const holderIP = "127.0.0.1"
+			smContext, _ := sessionOnUPFs(t, holderIP)
+			smContext.PDUAddress = &smf_context.UeIpAddr{Ip: net.IPv4(10, 60, 0, 12), UpfProvided: true}
+			holder := smContext.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode.UPF
+			holder.RecoveryTimeStamp.RecoveryTimeStamp = time.Now().Add(-time.Hour)
+			pfcpContext := smContext.PFCPContext[holderIP]
+			pfcpContext.AcknowledgedAtRecovery = holder.RecoveryTimeStamp.RecoveryTimeStamp
+			seid := pfcpContext.LocalSEID
+			if smf_context.GetSMContextBySEID(seid) != smContext {
+				t.Fatal("precondition: an answer to the session's requests does not find it")
+			}
+			smContext.RevertOwed.Store(true)
+			answer := &udp.Message{
+				PfcpMessage: message.NewSessionModificationResponse(0, 0, seid, 1, 0, ie.NewCause(tc.cause)),
+				EventData:   udp.PfcpEventData{LSEID: seid, Awaited: true},
+			}
+
+			if _, _, err := markReleasedAndBuild(smContext, nil); err != nil {
+				t.Logf("building the Release Command: %v", err)
+			}
+			if err := adapter.HandlePfcpSessionModificationResponse(answer); err == nil {
+				t.Error("the late answer was taken for the released session's")
+			}
+			if !smContext.HasPendingUPF(holderIP) {
+				t.Error("the late answer was counted off the deletions still to be answered")
+			}
+			if !smContext.QueuePFCPVerdict(smf_context.SessionReleaseSuccess) {
+				t.Error("the late answer left a verdict on the released session")
+			}
+		})
+	}
+}
+
+// failedRevertOnTwoNodes leaves a session on two UPFs with a failed revert of an added rule, which
+// activation built on both.
+func failedRevertOnTwoNodes(t *testing.T) (*twoRuleSession, *smf_context.DataPathNode) {
+	t.Helper()
+	originalPfcp, originalN1N2 := sendPfcpSessionModifyReq, sendQosN1N2TransferMsg
+	t.Cleanup(func() { sendPfcpSessionModifyReq, sendQosN1N2TransferMsg = originalPfcp, originalN1N2 })
+	s := newTwoRuleSession(t, false)
+	s.withPfcpContext()
+	s.withConnection(true)
+	s.sm.SubPfcpLog = zap.NewNop().Sugar()
+	s.sm.PFCPContext[upfNodeIP].RemoteSEID = 7
+	second := s.withHolder(t)
+	sends := 0
+	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+		if sends++; sends == 1 {
+			return nil // the modification
+		}
+		return errModificationRefused // its revert
+	}
+	sendQosN1N2TransferMsg = func(*smf_context.SMContext) error { return errors.New("amf unreachable") }
+	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
+		t.Fatal("the undeliverable modification was reported as delivered")
+	}
+	if !s.sm.RevertFailed {
+		t.Fatal("precondition: the revert did not fail")
+	}
+	for dir, tunnel := range tunnelsOf(second) {
+		if tunnel.PDR[addedRuleID] == nil {
+			t.Fatalf("precondition: the second node has no %s PDR for the added rule", dir)
+		}
+	}
+	return s, second
+}
+
+// Settling a failed revert takes the abandoned rule out of every node's tunnels, not only the restarted
+// one's: the restoration sends each node of the path its rules, and would install it on the others.
+func TestASettledRevertLeavesTheAbandonedRuleOnNoNode(t *testing.T) {
+	s, second := failedRevertOnTwoNodes(t)
+	var abandoned []*smf_context.PDR
+	for _, tunnel := range tunnelsOf(second) {
+		abandoned = append(abandoned, tunnel.PDR[addedRuleID])
+	}
+
+	if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP)); got != reissueSent {
+		t.Fatalf("restoring the session gave outcome %d, want it sent", got)
+	}
+	for dir, tunnel := range tunnelsOf(second) {
+		if tunnel.PDR[addedRuleID] != nil {
+			t.Errorf("the abandoned rule is in the second node's %s tunnel, which the restoration installs from", dir)
+		}
+	}
+	for _, pdr := range abandoned {
+		if second.UPF.HoldsPDR(pdr.PDRID) || second.UPF.HoldsFAR(pdr.FAR.FARID) {
+			t.Errorf("the second node's PDR %d, or its FAR, was not returned to the pool", pdr.PDRID)
+		}
+	}
+}
+
+// One a node was sent stays on record: nothing withdraws it from there, and its identifier given to another
+// rule of the session would name both.
+func TestASettledRevertKeepsARuleAnotherNodeHolds(t *testing.T) {
+	s, second := failedRevertOnTwoNodes(t)
+	for _, tunnel := range tunnelsOf(second) {
+		tunnel.PDR[addedRuleID].State = smf_context.RULE_CREATE
+	}
+
+	s.sm.SMLock.Lock()
+	err := settleFailedRevertLocked(s.sm)
+	s.sm.SMLock.Unlock()
+	if err != nil {
+		t.Fatalf("settling the revert: %v", err)
+	}
+	if s.sm.HasPendingUPF(upfNodeIP) {
+		t.Error("an answer is awaited from the restarted node, though nothing was sent to it")
+	}
+	for dir, tunnel := range tunnelsOf(second) {
+		if pdr := tunnel.PDR[addedRuleID]; pdr == nil || !second.UPF.HoldsPDR(pdr.PDRID) {
+			t.Errorf("the %s PDR the second node holds is no longer on record", dir)
+		}
+	}
+}
+
+// Settling waits for a modification that is awaited, such as one deactivating the user plane: the build
+// resets the record of the user planes yet to answer it.
+func TestAFailedRevertIsNotSettledDuringAModification(t *testing.T) {
+	s, _ := failedRevertOnTwoNodes(t)
+	s.sm.ChangeState(smf_context.SmStatePfcpModify)
+	s.sm.AddPendingUPF(holderNodeIP)
+
+	if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP)); got != reissueDeferred {
+		t.Errorf("restoring the session gave outcome %d, want it deferred", got)
+	}
+	if !s.sm.HasPendingUPF(holderNodeIP) || s.sm.FailedRevert == nil {
+		t.Error("the revert was settled while a modification was awaited")
+	}
+}
+
+// The session a restoration settles is stored, or a restart of the SMF brings back the one the failed
+// revert left.
+func TestASettledSessionIsStored(t *testing.T) {
+	for name, enabled := range map[string]bool{"datastore enabled": true, "datastore disabled": false} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := failedRevertOnTwoNodes(t)
+			originalConfig, originalStore := factory.SmfConfig, storeSmContext
+			t.Cleanup(func() { factory.SmfConfig, storeSmContext = originalConfig, originalStore })
+			noKafka := false
+			factory.SmfConfig = factory.Config{Configuration: &factory.Configuration{
+				KafkaInfo: factory.KafkaInfo{EnableKafka: &noKafka}, EnableDbStore: enabled,
+			}}
+			stored := 0
+			storeSmContext = func(sm *smf_context.SMContext) {
+				sm.SMLock.Lock() // as the store does
+				defer sm.SMLock.Unlock()
+				stored++
+				if sm.RevertFailed || sm.CurrentState() != smf_context.SmStateActive || s.anchor().UpLinkTunnel.PDR[addedRuleID] != nil {
+					t.Errorf("what is stored is not the settled session: revert failed %t, state %s, rules %v",
+						sm.RevertFailed, sm.CurrentState(), slices.Collect(maps.Keys(s.anchor().UpLinkTunnel.PDR)))
+				}
+			}
+
+			for range 2 { // the second time, there is nothing to settle
+				if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP)); got != reissueSent {
+					t.Fatalf("restoring the session gave outcome %d, want it sent", got)
+				}
+				restorationGoroutines.Wait()
+			}
+			if want := map[bool]int{true: 1, false: 0}[enabled]; stored != want {
+				t.Errorf("the session was stored %d times, want %d", stored, want)
+			}
+		})
 	}
 }
 

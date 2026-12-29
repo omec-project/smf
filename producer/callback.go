@@ -170,7 +170,11 @@ func deletedPccRules(smContext *smfContext.SMContext) map[string]*models.PccRule
 		return nil
 	}
 
-	update := smContext.SmPolicyUpdates[0]
+	return rulesDeletedBy(smContext.SmPolicyUpdates[0])
+}
+
+// rulesDeletedBy names the rules update deletes.
+func rulesDeletedBy(update *qos.PolicyUpdate) map[string]*models.PccRule {
 	if update == nil || update.PccRuleUpdate == nil {
 		return nil
 	}
@@ -1513,13 +1517,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 
 	smContext.SMLock.Lock()
 	revert := qos.RevertOf(&smContext.SmPolicyData, abandoned)
-	// Programmed through the builder as the pending update, and not left pending: it is not a
-	// modification of the session, and nothing may commit it or tell the UE about it. Whatever was
-	// pending by now -- a modification started since the abandonment -- is put back as it was.
-	pending := smContext.SmPolicyUpdates
-	smContext.SmPolicyUpdates = []*qos.PolicyUpdate{revert}
-	pfcpParam := BuildPfcpParam(smContext)
-	smContext.SmPolicyUpdates = pending
+	pfcpParam := buildRevertLocked(smContext, revert)
 
 	// Not sent when any of it could not be built: a partial revert matches neither policy, and an
 	// empty one is not the no-op below. Its parameters were never put back either way.
@@ -1528,7 +1526,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 		// A rule the revert brings back is built afresh.
 		discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
 		smContext.SMLock.Unlock()
-		revertFailed(smContext, fmt.Errorf("building the revert: %w", err), "not_built")
+		revertFailed(smContext, revert, fmt.Errorf("building the revert: %w", err), "not_built")
 
 		return false
 	}
@@ -1563,7 +1561,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 			discardBuiltRules(smContext, rulesAddedBy(revert), pfcpParam)
 		}
 		smContext.SMLock.Unlock()
-		revertFailed(smContext, err, "upf_unreachable")
+		revertFailed(smContext, revert, err, "upf_unreachable")
 
 		return false
 	}
@@ -1579,8 +1577,63 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	return true
 }
 
-// revertFailed marks a session whose user plane could not be put back. The caller must not hold
-// SMLock.
+// buildRevertLocked builds revert in the session's tunnels. It is programmed through the builder as the
+// pending update, and not left pending: it is not a modification of the session, and nothing may commit
+// it or tell the UE about it. Whatever was pending by now -- a modification started since the
+// abandonment -- is put back as it was. The caller holds SMLock.
+func buildRevertLocked(smContext *smfContext.SMContext, revert *qos.PolicyUpdate) *pfcpParam {
+	pending := smContext.SmPolicyUpdates
+	smContext.SmPolicyUpdates = []*qos.PolicyUpdate{revert}
+	defer func() { smContext.SmPolicyUpdates = pending }()
+
+	return BuildPfcpParam(smContext)
+}
+
+// settleFailedRevertLocked applies a revert that failed to the session's tunnels alone, once the user
+// plane it was addressed to has restarted. That user plane holds none of the session's rules, so there
+// is nothing left to revert there, and the establishment that follows installs what the tunnels then
+// hold: the committed policy, which is the one the UE was told. Left as the failure left them, they had
+// it install the abandoned modification again. The session can be modified again afterwards.
+//
+// If the revert cannot be built it returns an error and the session stays as the failure left it: the
+// caller must not install what the tunnels hold. The caller holds SMLock, and has checked that no PFCP
+// exchange of the session is awaited, since the build resets PendingUPF.
+func settleFailedRevertLocked(smContext *smfContext.SMContext) error {
+	revert := smContext.FailedRevert
+	// A revert that went unanswered left the rules it brings back in the tunnels. They are built afresh.
+	discardBuiltRules(smContext, rulesAddedBy(revert), &pfcpParam{})
+	param := buildRevertLocked(smContext, revert)
+	// Nothing is sent for it, so nothing is to be waited for.
+	smContext.ResetPendingUPF(nil)
+
+	if err := errors.Join(param.unbuilt...); err != nil {
+		undoRequalified(param)
+		discardBuiltRules(smContext, rulesAddedBy(revert), param)
+		return fmt.Errorf("building the revert: %w", err)
+	}
+
+	forgetRemovedRules(smContext, param, true)
+	// The build withdraws the abandoned rules from the first node only, the one a modification is sent to,
+	// while activation built them on every node of the path. On the others they were never sent, and the
+	// restoration, which sends every node its rules, would install them there. One that was sent, by a
+	// restoration while the modification was in force, is left: that node holds it, and nothing here
+	// withdraws it.
+	discardRules(smContext, rulesDeletedBy(revert), &pfcpParam{}, func(pdr *smfContext.PDR) bool {
+		return pdr.State == smfContext.RULE_INITIAL
+	})
+	smContext.FailedRevert = nil
+	smContext.RevertFailed = false
+	// The mark revertFailed left, unless the transaction that started the revert has set Active over it.
+	if smContext.CurrentState() == smfContext.SmStatePfcpRelease {
+		smContext.ChangeState(smfContext.SmStateActive)
+	}
+	smContext.SubPduSessLog.Infof("the user plane a revert failed on has restarted; restoring the session with its committed parameters")
+
+	return nil
+}
+
+// revertFailed marks a session whose user plane could not be put back by revert, which is kept for a
+// restoration to apply (settleFailedRevertLocked). The caller must not hold SMLock.
 //
 // The session is now genuinely divergent: the user plane still enforces the modification the UE
 // was never told about, and putting it back has failed too. Releasing the session is the right
@@ -1596,7 +1649,7 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 // but it has no state-machine handler, so a release the UE or the AMF asks for is dropped while it
 // holds; and the transaction that started this can set it back to Active. RevertFailed is the mark
 // that holds. The metric is what makes the session findable.
-func revertFailed(smContext *smfContext.SMContext, err error, cause string) {
+func revertFailed(smContext *smfContext.SMContext, revert *qos.PolicyUpdate, err error, cause string) {
 	smContext.SubPduSessLog.Errorf("reverting the user plane failed: %v; this session now enforces parameters the UE was never told about, and is not released here", err)
 	metrics.IncrementModificationAbandonedStats("revert_failure", cause)
 	smContext.SMLock.Lock()
@@ -1604,6 +1657,7 @@ func revertFailed(smContext *smfContext.SMContext, err error, cause string) {
 	// The mark that holds: the state above can be set back to Active by the transaction that
 	// started this, once its handler returns.
 	smContext.RevertFailed = true
+	smContext.FailedRevert = revert
 	smContext.SMLock.Unlock()
 }
 
@@ -1867,6 +1921,12 @@ func takeBackUnapplied(smContext *smfContext.SMContext, pfcpParam *pfcpParam, er
 // got none or the flow QERs undoRequalified took off. The caller holds SMLock, and has called
 // undoRequalified.
 func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models.PccRule, built *pfcpParam) {
+	discardRules(smContext, added, built, func(*smfContext.PDR) bool { return true })
+}
+
+// discardRules is discardBuiltRules for those of the named rules' PDRs that discard selects. The caller
+// holds SMLock.
+func discardRules(smContext *smfContext.SMContext, rules map[string]*models.PccRule, built *pfcpParam, discard func(*smfContext.PDR) bool) {
 	if smContext.Tunnel == nil {
 		return
 	}
@@ -1892,9 +1952,9 @@ func discardBuiltRules(smContext *smfContext.SMContext, added map[string]*models
 					continue
 				}
 
-				for name := range added {
+				for name := range rules {
 					pdr, ok := tunnel.PDR[name]
-					if !ok {
+					if !ok || !discard(pdr) {
 						continue
 					}
 

@@ -220,7 +220,8 @@ type SMContext struct {
 	// revert leaves the state alone: a NAS or NGAP handler that started it from inside a transaction
 	// has its state machine set a state after it returns, possibly while the exchange is out or
 	// after it has finished. Nothing else for the session is in flight while a revert is owed, so
-	// the answer arriving then is the revert's.
+	// the answer arriving then is the revert's. A restoration leaves the session alone while one is
+	// owed, as it does while RuleExchangeOut is set.
 	RevertOwed atomic.Bool `json:"-" yaml:"-" bson:"-"`
 
 	// RuleExchangeOut is true while the PFCP exchange of a network-requested modification, or of the
@@ -230,13 +231,20 @@ type SMContext struct {
 	// and written under SMLock; not persisted.
 	RuleExchangeOut bool `json:"-" yaml:"-" bson:"-"`
 
-	// RevertFailed is set, for good, when a revert could not put the user plane back: the session
-	// enforces parameters its UE was never told about, and no modification is started on it again.
+	// RevertFailed is set when a revert could not put the user plane back: the session enforces
+	// parameters its UE was never told about, and no modification is started on it again. Only the
+	// restart of that user plane clears it: the restoration then installs the committed policy.
 	// The failure also marks the session SmStatePfcpRelease, but that mark cannot be relied on: a
 	// revert started by a NAS or NGAP handler runs beside the transaction that started it, whose
 	// state machine sets the state it returns after the handler, and so can set Active over the mark.
 	// Read and written under SMLock; not persisted.
 	RevertFailed bool `json:"-" yaml:"-" bson:"-"`
+
+	// FailedRevert is the revert RevertFailed is about, set and cleared with it. The tunnels still hold
+	// the rules it was to withdraw, so a restoration applies it to them before it installs them again.
+	// Read and written under SMLock; not persisted: a session read back from the datastore is released
+	// when its user plane restarts, never re-installed from its tunnels (SessionsAnchoredOn).
+	FailedRevert *qos.PolicyUpdate `json:"-" yaml:"-" bson:"-"`
 
 	// RanAnswerPending is true from the moment a modification is sent towards the radio until its
 	// response or failure is acted on, or until the modification is abandoned. It is what tells a

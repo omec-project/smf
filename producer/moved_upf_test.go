@@ -97,6 +97,16 @@ func TestAModificationFollowsAUPFThatMoved(t *testing.T) {
 	}
 }
 
+// The log says which of the two a deferred session waits for.
+func TestADeferredSessionsLogNamesWhatItWaitsFor(t *testing.T) {
+	smContext := &smf_context.SMContext{}
+	exchange := deferredFor(smContext)
+	smContext.RevertOwed.Store(true)
+	if revert := deferredFor(smContext); revert == exchange {
+		t.Errorf("a revert that is owed is logged as %q, like any other exchange", revert)
+	}
+}
+
 // sessionOnUPFs is a session established on associated UPFs at ips, on one path in that order. Each UPF
 // has a socket of its own at its address, returned in the same order, and holds the session under its
 // index in ips plus one as SEID.
