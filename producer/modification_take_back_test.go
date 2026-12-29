@@ -304,3 +304,40 @@ func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
 		})
 	}
 }
+
+// The identifiers of a rule taken back are returned whether or not the UPF is associated. A restarted UPF
+// refuses the modification while it is yet to re-associate, and the rule's PDRs leave the tunnels then
+// like at any other time: nothing would return their identifiers later.
+func TestARuleTakenBackFromAnUnassociatedUPFReturnsItsIdentifiers(t *testing.T) {
+	originalPfcp := sendPfcpSessionModifyReq
+	t.Cleanup(func() { sendPfcpSessionModifyReq = originalPfcp })
+
+	s := newTwoRuleSession(t, false)
+	s.withPfcpContext()
+	upf := s.anchor().UPF
+	var added []*smf_context.PDR
+	sendPfcpSessionModifyReq = func(*smf_context.SMContext, *pfcpParam) error {
+		for _, tunnel := range []*smf_context.GTPTunnel{s.anchor().UpLinkTunnel, s.anchor().DownLinkTunnel} {
+			if pdr := tunnel.PDR[addedRuleID]; pdr != nil {
+				added = append(added, pdr)
+			}
+		}
+		upf.UPFStatus = smf_context.NotAssociated // its restart is noticed while the request is out
+		return modificationFailures[0].failure
+	}
+
+	if err := ApplyModification(s.sm, qos.BuildSmPolicyUpdate(&s.sm.SmPolicyData, s.withAddedRule())); err == nil {
+		t.Fatal("a refused modification was reported as applied")
+	}
+	if len(added) != 2 {
+		t.Fatalf("the modification built %d PDRs for the added rule, want its uplink and downlink PDRs", len(added))
+	}
+	for _, pdr := range added {
+		if upf.HoldsPDR(pdr.PDRID) {
+			t.Errorf("PDR %d of the rule taken back was not returned to the pool", pdr.PDRID)
+		}
+		if upf.HoldsFAR(pdr.FAR.FARID) {
+			t.Errorf("FAR %d of the rule taken back was not returned to the pool", pdr.FAR.FARID)
+		}
+	}
+}

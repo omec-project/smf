@@ -96,3 +96,67 @@ func TestAModificationFollowsAUPFThatMoved(t *testing.T) {
 		t.Errorf("the UPF received a %s for SEID %#x, want a modification of the session it holds", got.MessageTypeName(), got.SEID())
 	}
 }
+
+// sessionOnUPFs is a session established on associated UPFs at ips, on one path in that order. Each UPF
+// has a socket of its own at its address, returned in the same order, and holds the session under its
+// index in ips plus one as SEID.
+func sessionOnUPFs(t *testing.T, ips ...string) (*smf_context.SMContext, []*net.UDPConn) {
+	t.Helper()
+	path := smf_context.NewDataPath()
+	path.Activated, path.IsDefaultPath = true, true
+	var last *smf_context.DataPathNode
+	var upfConns []*net.UDPConn
+	for _, ip := range ips {
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(ip), Port: 0})
+		if err != nil {
+			t.Skipf("no loopback address %s for a UPF: %v", ip, err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		upfConns = append(upfConns, conn)
+
+		node := smf_context.NewDataPathNode()
+		node.UPF = smf_context.NewUPF(smf_context.NewNodeID(ip), nil)
+		t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID) })
+		node.UPF.UPFStatus = smf_context.AssociatedSetUpSuccess
+		node.UPF.Port = uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+		if last == nil {
+			path.FirstDPNode = node
+		} else {
+			last.AddNext(node)
+			node.AddPrev(last)
+		}
+		last = node
+	}
+	smContext := smf_context.NewSMContext("imsi-208930000000195", 1)
+	t.Cleanup(func() { smf_context.RemoveSMContext(smContext.Ref) })
+	smContext.Tunnel = smf_context.NewUPTunnel()
+	smContext.Tunnel.AddDataPath(path)
+	smContext.AllocateLocalSEIDForDataPath(path)
+	for i, ip := range ips {
+		smContext.PFCPContext[ip].RemoteSEID = uint64(i + 1)
+	}
+	return smContext, upfConns
+}
+
+// The release of a session deletes it from every UPF of its path, not only the first. The deletions are
+// read off the wire: a UPF is recorded as awaited before anything is sent to it.
+func TestAReleaseDeletesTheSessionFromEveryUPFOfThePath(t *testing.T) {
+	disableUpfAdapter(t)
+	startSmfPfcpSocket(t)
+	ips := []string{"127.0.0.1", "127.0.0.2"}
+	smContext, upfConns := sessionOnUPFs(t, ips...)
+	// Nothing answers the deletions: their timeouts look the session up, so they end before it is removed.
+	t.Cleanup(udp.WaitForAllTransactions)
+
+	releaseTunnel(smContext)
+	for i, ip := range ips {
+		if !smContext.HasPendingUPF(ip) {
+			t.Errorf("no deletion is awaited from UPF[%s]", ip)
+		}
+		got, want := readPfcp(t, upfConns[i]), uint64(i+1)
+		if got.MessageType() != message.MsgTypeSessionDeletionRequest || got.SEID() != want {
+			t.Errorf("UPF[%s] received a %s for SEID %#x, want a deletion of the session it holds under %#x",
+				ip, got.MessageTypeName(), got.SEID(), want)
+		}
+	}
+}
