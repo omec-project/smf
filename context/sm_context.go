@@ -400,10 +400,13 @@ type SMContext struct {
 	// failure when it is set; the verdict already queued, or still to be queued, is left untouched.
 	// Cleared with createInFlight.
 	createLegLost bool
-	// NodeID(string form) to PFCP Session Context
+	// PFCPContext holds the session's PFCP sessions by the UPF each is held on (NodeID.Key), and any superseded
+	// ones it was stored with, by keys no UPF has (restorePFCPSessions). Entries are added
+	// under both SMLock and seidToPFCPCtxLock (addPFCPSession), so holding either is enough to look one up:
+	// PFCPSessionOn takes the second, for the senders that run without SMLock.
 	PFCPContext map[string]*PFCPSessionContext `json:"-" yaml:"pfcpContext" bson:"-"`
-	// seidToPFCPCtx indexes PFCPContext by each entry's local SEID, giving the entry's stable key
-	// (the UPF address resolved when it was allocated) and NodeID without iterating PFCPContext.
+	// seidToPFCPCtx indexes PFCPContext by each entry's local SEID, giving the entry's NodeID
+	// without iterating PFCPContext. Superseded entries are not in it.
 	// GetPFCPContextKeyByLocalSEID/GetNodeIDByLocalSEID read it, and they run from handlers that do
 	// NOT hold SMLock -- the establishment send-error handler on the transaction goroutine, and the
 	// modification/deletion response handlers -- while AllocateLocalSEIDForDataPath inserts
@@ -413,8 +416,8 @@ type SMContext struct {
 	// lookups read this index under seidToPFCPCtxLock instead. Taking SMLock in them would deadlock
 	// the establishment response handler, which already holds it. Rebuilt wherever PFCPContext is
 	// (AllocateLocalSEIDForDataPath and the DB restore path), exactly as PendingUPF is.
-	seidToPFCPCtx     map[uint64]seidPFCPRef `json:"-" yaml:"-" bson:"-"`
-	seidToPFCPCtxLock sync.RWMutex           `json:"-" yaml:"-" bson:"-"`
+	seidToPFCPCtx     map[uint64]NodeID `json:"-" yaml:"-" bson:"-"`
+	seidToPFCPCtxLock sync.RWMutex      `json:"-" yaml:"-" bson:"-"`
 	// TxnBus per subscriber
 	TxnBus transaction.TxnBus `json:"-" yaml:"txnBus" bson:"-"` // ignore
 	// SMTxnBusLock sync.Mutex         `json:"smTxnBusLock,omitempty" yaml:"smTxnBusLock" bson:"smTxnBusLock,omitempty"` // ignore
@@ -578,14 +581,14 @@ func (smContext *SMContext) ResetPendingUPF(entries PendingUPF) {
 	smContext.EstablishmentFailed = false
 }
 
-// AddPendingUPF marks nodeIP as awaiting a PFCP response, creating PendingUPF first if nil.
-func (smContext *SMContext) AddPendingUPF(nodeIP string) {
+// AddPendingUPF marks the UPF with this NodeID.Key as awaiting a PFCP response, creating PendingUPF first if nil.
+func (smContext *SMContext) AddPendingUPF(upfKey string) {
 	smContext.PendingUPFLock.Lock()
 	defer smContext.PendingUPFLock.Unlock()
 	if smContext.PendingUPF == nil {
 		smContext.PendingUPF = make(PendingUPF)
 	}
-	smContext.PendingUPF[nodeIP] = true
+	smContext.PendingUPF[upfKey] = true
 }
 
 // MergePendingUPF adds every entry of entries into PendingUPF without clearing what is already
@@ -602,21 +605,21 @@ func (smContext *SMContext) MergePendingUPF(entries PendingUPF) {
 	maps.Copy(smContext.PendingUPF, entries)
 }
 
-// DeletePendingUPF removes nodeIP and reports whether PendingUPF is now empty, as one atomic
+// DeletePendingUPF removes upfKey and reports whether PendingUPF is now empty, as one atomic
 // operation: splitting the delete and the emptiness check across two lock acquisitions would let
 // a concurrent writer's entry land in between and be missed by the check.
-func (smContext *SMContext) DeletePendingUPF(nodeIP string) (empty bool) {
+func (smContext *SMContext) DeletePendingUPF(upfKey string) (empty bool) {
 	smContext.PendingUPFLock.Lock()
 	defer smContext.PendingUPFLock.Unlock()
-	delete(smContext.PendingUPF, nodeIP)
+	delete(smContext.PendingUPF, upfKey)
 	return smContext.PendingUPF.IsEmpty()
 }
 
-// HasPendingUPF reports whether nodeIP is already recorded in PendingUPF.
-func (smContext *SMContext) HasPendingUPF(nodeIP string) bool {
+// HasPendingUPF reports whether upfKey is already recorded in PendingUPF.
+func (smContext *SMContext) HasPendingUPF(upfKey string) bool {
 	smContext.PendingUPFLock.Lock()
 	defer smContext.PendingUPFLock.Unlock()
-	_, exist := smContext.PendingUPF[nodeIP]
+	_, exist := smContext.PendingUPF[upfKey]
 	return exist
 }
 
@@ -693,7 +696,7 @@ func (smContext *SMContext) endCreate() {
 // EstablishmentFailed latch it drains alongside must therefore be touched only through this (and the
 // sibling PendingUPF helpers), never the field directly.
 //
-// upfIP is the UPF that just responded and accepted is its verdict. tracked reports whether that
+// upfKey is the UPF that just responded and accepted is its verdict. tracked reports whether that
 // UPF belonged to the pending batch; only those responses count toward the create verdict, so a
 // response from an unrelated PSA/ULCL branch addition (BPManager.PendingUPF, a separate map)
 // returns tracked=false and changes nothing. When the response was tracked and draining it empties
@@ -704,14 +707,14 @@ func (smContext *SMContext) endCreate() {
 // The channel send that delivers the verdict is deliberately left to the caller: PendingUPFLock is
 // never held across a blocking channel operation, so the caller performs the (non-blocking) send
 // after this returns.
-func (smContext *SMContext) AggregateEstablishmentResponse(upfIP string, accepted bool) (tracked, signal bool, verdict PFCPSessionResponseStatus) {
+func (smContext *SMContext) AggregateEstablishmentResponse(upfKey string, accepted bool) (tracked, signal bool, verdict PFCPSessionResponseStatus) {
 	smContext.PendingUPFLock.Lock()
 	defer smContext.PendingUPFLock.Unlock()
 
-	if _, pending := smContext.PendingUPF[upfIP]; !pending {
+	if _, pending := smContext.PendingUPF[upfKey]; !pending {
 		return false, false, verdict
 	}
-	delete(smContext.PendingUPF, upfIP)
+	delete(smContext.PendingUPF, upfKey)
 	if !accepted {
 		smContext.EstablishmentFailed = true
 	}
@@ -860,9 +863,8 @@ var ReleaseRestored func(smContext *SMContext)
 // SessionsAnchoredOn returns the SM contexts that hold a PFCP session on the given node.
 //
 // There is no index from a user-plane node to the sessions anchored on it, so this ranges the
-// pool. The PFCP context of each session is keyed by the node's address, which is the same key
-// the session establishment path uses, so membership is a lookup rather than a walk of the data
-// path.
+// pool. The PFCP context of each session is keyed by the node's identity, so membership is a
+// lookup rather than a walk of the data path.
 //
 // The result is a snapshot. Sessions established after it are already correct on a node that has
 // just restarted and must not be re-installed, and sessions released after it must not be
@@ -892,7 +894,7 @@ var ReleaseRestored func(smContext *SMContext)
 // were allocated by an earlier start of the SMF, and this one has them reserved only if it could
 // read the stored sessions at startup.
 func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*SMContext, couldNotExamine []string, stillEstablishing int) {
-	nodeIP := nodeID.ResolveNodeIdToIp().String()
+	node := nodeID.Key()
 
 	anchored := make([]*SMContext, 0)
 	unexaminable := make([]string, 0)
@@ -920,7 +922,7 @@ func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*
 			unexaminable = append(unexaminable, smContext.Ref)
 			return true
 		}
-		pfcpContext, onThisNode := smContext.PFCPContext[nodeIP]
+		pfcpContext, onThisNode := smContext.PFCPSessionOn(nodeID)
 		// A session the node has never acknowledged is not a session it was holding. The entry is
 		// created when the rules are allocated and RemoteSEID is filled in only when the
 		// establishment response arrives, so a zero that restoration did not write means an
@@ -966,7 +968,7 @@ func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*
 		createInFlight := onThisNode && smContext.NoteRestartDuringCreate(lostAcceptedLeg)
 		if createInFlight && lostAcceptedLeg {
 			smContext.SubPfcpLog.Warnf("UPF[%s] restarted after accepting this session's create, which has not finished; "+
-				"failing the create instead of completing it without that node's rules", nodeIP)
+				"failing the create instead of completing it without that node's rules", node)
 		}
 		identifier, pduSessionID, ref := smContext.Identifier, smContext.PDUSessionID, smContext.Ref
 		wasRestored := smContext.restoredFromStore
@@ -1013,12 +1015,12 @@ func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*
 	logger.CtxLog.Infof("sessions anchored on %s: %d of %d scanned (%d could not be examined and may be "+
 		"on any node, %d superseded by a later session for the same subscriber, %d still being established, "+
 		"%d already established on the restarted node; %d of those found were restored from the datastore and are to be released)",
-		nodeIP, len(anchored), scanned, len(unexaminable), superseded, establishing, recreated, restored)
+		node, len(anchored), scanned, len(unexaminable), superseded, establishing, recreated, restored)
 	if len(anchored) == 0 && len(otherKeys) > 0 {
 		// Separates an empty pool from a lookup that did not match: if sessions are anchored under
-		// some other key, the node identity resolved differently here than when they were created.
+		// some other key, the node is configured under another identity here than when they were created.
 		logger.CtxLog.Warnf("no session matched %s, but the pool holds sessions anchored under %v",
-			nodeIP, otherKeys)
+			node, otherKeys)
 	}
 	return anchored, unexaminable, establishing
 }
@@ -1343,41 +1345,37 @@ func (smContext *SMContext) PCFSelection() error {
 	return nil
 }
 
-// seidPFCPRef is a PFCPContext entry's stable identity: its map key (the UPF address resolved when
-// the entry was allocated) and NodeID. Held in SMContext.seidToPFCPCtx so a local SEID can be
-// resolved to either without iterating PFCPContext. See that field's comment.
-type seidPFCPRef struct {
-	key    string
-	nodeID NodeID
-}
-
-// recordPFCPCtxRef indexes the PFCPContext entry at key (local SEID localSEID, UPF nodeID) so the
-// SEID-keyed lookups below find it without iterating PFCPContext. Called wherever a PFCPContext entry
-// is created (AllocateLocalSEIDForDataPath and the DB restore path), under seidToPFCPCtxLock so it is
-// safe against the unlocked response/send-error handlers that read the index.
-func (smContext *SMContext) recordPFCPCtxRef(localSEID uint64, key string, nodeID NodeID) {
+// addPFCPSession adds pfcpContext to PFCPContext, and to the local-SEID index the SEID-keyed lookups below
+// read. Both under seidToPFCPCtxLock, so that it is safe against the send paths and the response and
+// send-error handlers that read them without SMLock. The caller holds SMLock.
+func (smContext *SMContext) addPFCPSession(pfcpContext *PFCPSessionContext) {
 	smContext.seidToPFCPCtxLock.Lock()
 	defer smContext.seidToPFCPCtxLock.Unlock()
 	if smContext.seidToPFCPCtx == nil {
-		smContext.seidToPFCPCtx = make(map[uint64]seidPFCPRef)
+		smContext.seidToPFCPCtx = make(map[uint64]NodeID)
 	}
-	smContext.seidToPFCPCtx[localSEID] = seidPFCPRef{key: key, nodeID: nodeID}
+	smContext.PFCPContext[pfcpContext.NodeID.Key()] = pfcpContext
+	smContext.seidToPFCPCtx[pfcpContext.LocalSEID] = pfcpContext.NodeID
+}
+
+// PFCPSessionOn returns the PFCP session held on nodeID, and whether there is one. It is safe to call with
+// or without SMLock.
+func (smContext *SMContext) PFCPSessionOn(nodeID NodeID) (*PFCPSessionContext, bool) {
+	smContext.seidToPFCPCtxLock.RLock()
+	defer smContext.seidToPFCPCtxLock.RUnlock()
+	pfcpContext, held := smContext.PFCPContext[nodeID.Key()]
+	return pfcpContext, held
 }
 
 func (smContext *SMContext) GetNodeIDByLocalSEID(seid uint64) (nodeID NodeID) {
 	smContext.seidToPFCPCtxLock.RLock()
 	defer smContext.seidToPFCPCtxLock.RUnlock()
-	return smContext.seidToPFCPCtx[seid].nodeID
+	return smContext.seidToPFCPCtx[seid]
 }
 
 // GetPFCPContextKeyByLocalSEID returns the PFCPContext map key for the session whose local SEID is
-// seid, and whether such an entry exists. The key is the UPF address resolved once when the session
-// was allocated (AllocateLocalSEIDForDataPath) -- the same string the send paths look the PFCPContext
-// entry up by and that SendPFCPRules/AddPendingUPF record in PendingUPF. A PFCP response or send
-// failure must correlate back to PendingUPF through this stored key rather than by re-resolving the
-// NodeID: for an FQDN UPF the periodic DNS refresh (see ResolveNodeIdToIp) can move the address while
-// a request is in flight, and a re-resolved key would miss PendingUPF, leaving the awaited batch
-// pending forever and the create/modify/release FSM blocked on SBIPFCPCommunicationChan.
+// seid, and whether such an entry exists. It is the key SendPFCPRules/AddPendingUPF record in PendingUPF,
+// by which a PFCP response or send failure is counted off it.
 //
 // Reads the seidToPFCPCtx index under seidToPFCPCtxLock rather than iterating PFCPContext: it is
 // called from handlers that do not hold SMLock, and a concurrent insert into PFCPContext would make
@@ -1385,8 +1383,11 @@ func (smContext *SMContext) GetNodeIDByLocalSEID(seid uint64) (nodeID NodeID) {
 func (smContext *SMContext) GetPFCPContextKeyByLocalSEID(seid uint64) (key string, ok bool) {
 	smContext.seidToPFCPCtxLock.RLock()
 	defer smContext.seidToPFCPCtxLock.RUnlock()
-	ref, ok := smContext.seidToPFCPCtx[seid]
-	return ref.key, ok
+	nodeID, ok := smContext.seidToPFCPCtx[seid]
+	if !ok {
+		return "", false
+	}
+	return nodeID.Key(), true
 }
 
 // RemoteSEIDByLocalSEID returns the SEID the user-plane function assigned to the session
@@ -1410,21 +1411,17 @@ func (smContext *SMContext) RemoteSEIDByLocalSEID(seid uint64) (uint64, bool) {
 func (smContext *SMContext) AllocateLocalSEIDForDataPath(dataPath *DataPath) {
 	logger.PduSessLog.Debugln("in AllocateLocalSEIDForDataPath")
 	for curDataPathNode := dataPath.FirstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
-		NodeIDtoIP := curDataPathNode.UPF.NodeID.ResolveNodeIdToIp().String()
-		logger.PduSessLog.Debugln("NodeIDtoIP:", NodeIDtoIP)
-		if _, exist := smContext.PFCPContext[NodeIDtoIP]; !exist {
+		nodeID := curDataPathNode.UPF.NodeID
+		if _, held := smContext.PFCPSessionOn(nodeID); !held {
 			allocatedSEID, err := AllocateLocalSEID()
 			if err != nil {
 				logger.PduSessLog.Errorf("allocateLocalSEID failed, %v", err)
 			}
-			smContext.PFCPContext[NodeIDtoIP] = &PFCPSessionContext{
+			smContext.addPFCPSession(&PFCPSessionContext{
 				PDRs:      make(map[uint16]*PDR),
-				NodeID:    curDataPathNode.UPF.NodeID,
+				NodeID:    nodeID,
 				LocalSEID: allocatedSEID,
-			}
-			// Index the new entry by its local SEID so the SEID-keyed lookups need not iterate
-			// PFCPContext (seidToPFCPCtx's declaration explains why that iteration is unsafe).
-			smContext.recordPFCPCtxRef(allocatedSEID, NodeIDtoIP, curDataPathNode.UPF.NodeID)
+			})
 
 			seidSMContextMap.Store(allocatedSEID, smContext)
 
@@ -1438,52 +1435,23 @@ func (smContext *SMContext) AllocateLocalSEIDForDataPath(dataPath *DataPath) {
 
 func (smContext *SMContext) PutPDRtoPFCPSession(nodeID NodeID, pdrList map[string]*PDR) error {
 	// TODO: Iterate over PDRS
-	NodeIDtoIP := nodeID.ResolveNodeIdToIp().String()
-	if pfcpSessCtx, exist := smContext.PFCPContext[NodeIDtoIP]; exist {
-		for name, pdr := range pdrList {
-			pfcpSessCtx.PDRs[pdrList[name].PDRID] = pdr
-		}
-	} else {
-		return fmt.Errorf("error, can't find PFCPContext[%s] to put PDR(%v)", NodeIDtoIP, pdrList)
+	pfcpSessCtx, held := smContext.PFCPSessionOn(nodeID)
+	if !held {
+		return fmt.Errorf("error, can't find PFCPContext[%s] to put PDR(%v)", nodeID.Key(), pdrList)
+	}
+	for _, pdr := range pdrList {
+		pfcpSessCtx.PDRs[pdr.PDRID] = pdr
 	}
 	return nil
-}
-
-// PFCPContextKeyForNode returns the PFCPContext key of the session held on nodeID, and whether there
-// is one. The entry is matched on the NodeID it was created with, not on the node's address as it
-// resolves now: the key is the address resolved once, when the session was allocated, and an FQDN
-// UPF's address can move under the periodic DNS refresh (see ResolveNodeIdToIp) while the session is
-// still held. A key built from a fresh resolution then names no entry, and indexing the map with it
-// yields nil. The resolved address is the fallback, for an entry whose NodeID was not recorded.
-//
-// Iterates PFCPContext, so the caller holds SMLock, as it must to read the map at all.
-func (smContext *SMContext) PFCPContextKeyForNode(nodeID NodeID) (string, bool) {
-	for key, pfcpSessCtx := range smContext.PFCPContext {
-		if pfcpSessCtx != nil && pfcpSessCtx.NodeID.Equal(nodeID) {
-			return key, true
-		}
-	}
-
-	// Cached, not resolved: the caller holds SMLock, and resolving an FQDN missing from the cache is a
-	// DNS lookup with no timeout. An entry this function is asked for was keyed by an address already
-	// resolved once, so a name the cache does not hold has no entry to find by it.
-	key := nodeID.ResolveNodeIdToIpCached().String()
-	if pfcpSessCtx := smContext.PFCPContext[key]; pfcpSessCtx != nil {
-		return key, true
-	}
-
-	return "", false
 }
 
 // RemovePDRfromPFCPSession forgets pdr in the session held on nodeID. A node holding no session is
 // not an error: it is what a teardown finds when the session never reached the node, or when the
 // context has already been dropped.
 func (smContext *SMContext) RemovePDRfromPFCPSession(nodeID NodeID, pdr *PDR) {
-	key, ok := smContext.PFCPContextKeyForNode(nodeID)
-	if !ok {
-		return
+	if pfcpSessCtx, held := smContext.PFCPSessionOn(nodeID); held {
+		delete(pfcpSessCtx.PDRs, pdr.PDRID)
 	}
-	delete(smContext.PFCPContext[key].PDRs, pdr.PDRID)
 }
 
 // QueuePFCPVerdict puts verdict on SBIPFCPCommunicationChan for the exchange waiting on it, and

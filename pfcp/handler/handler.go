@@ -501,9 +501,7 @@ func HandlePfcpSessionSetDeletionResponse(msg *udp.Message) {
 // without it leaves an entry no later response or timeout can clear, and the create FSM's blocking
 // receive on SBIPFCPCommunicationChan never completes.
 //
-// upfKey is the stable PFCPContext key for this response's session (GetPFCPContextKeyByLocalSEID),
-// not a re-resolution of the NodeID: PendingUPF records that key, and an FQDN whose address the DNS
-// refresh moved while the request was in flight would make a re-resolved key miss the batch. An empty
+// upfKey is the PFCPContext key for this response's session (GetPFCPContextKeyByLocalSEID). An empty
 // key (no PFCPContext entry, e.g. the branch was already torn down) is nothing to drain.
 //
 // It gates on SmStatePfcpCreatePending because smContext.PendingUPF is shared with the awaited
@@ -719,7 +717,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 		// UPF's response would produce the one record describing the session with
 		// nothing to join it to. Before the verdict is signalled, so the record
 		// precedes anything the SBI side does once the session is up.
-		if ANUPF.UPF.NodeID.ResolveNodeIdToIp().Equal(nodeID.ResolveNodeIdToIp()) {
+		if ANUPF.UPF.NodeID.Equal(*nodeID) {
 			lawfulintercept.ReportEstablishment(smContext)
 		}
 		smContext.SubPfcpLog.Infoln("PFCP Session Establishment accepted")
@@ -762,7 +760,7 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 	if smf_context.SMF_Self().ULCLSupport && smContext.BPManager != nil {
 		if smContext.BPManager.BPStatus == smf_context.AddingPSA {
 			smContext.SubPfcpLog.Infoln("keep Adding PSAndULCL")
-			producer.AddPDUSessionAnchorAndULCL(smContext, *rspNodeID)
+			producer.AddPDUSessionAnchorAndULCL(smContext, *nodeID)
 			smContext.BPManager.BPStatus = smf_context.AddingPSA
 		}
 	}
@@ -830,10 +828,7 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
 		if awaited && (smContext.CurrentState() == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load()) {
-			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
-			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
-			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
-			// awaited modify blocked on SBIPFCPCommunicationChan. An absent entry is nothing to drain.
+			// An absent entry is nothing to drain.
 			upfKey, known := smContext.GetPFCPContextKeyByLocalSEID(SEID)
 			// DeletePendingUPF: see SMContext.PendingUPFLock's declaration.
 			pendingEmpty := known && smContext.DeletePendingUPF(upfKey)
@@ -906,10 +901,7 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 
 	if causeValue == ie.CauseRequestAccepted {
 		if smContext.CurrentState() == smf_context.SmStatePfcpRelease {
-			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
-			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
-			// the deletion is in flight, and a re-resolved key would miss PendingUPF and leave the
-			// awaited release blocked on SBIPFCPCommunicationChan. An absent entry is nothing to drain.
+			// An absent entry is nothing to drain.
 			upfKey, known := smContext.GetPFCPContextKeyByLocalSEID(SEID)
 			// DeletePendingUPF: releaseTunnel rebuilds this same map under SMLock, which this
 			// handler cannot take (see SMContext.PendingUPFLock's declaration).

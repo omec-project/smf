@@ -113,11 +113,11 @@ func (h *hooks) release(_ smfctx.NodeID, nodeIP string, recovery time.Time) bool
 	return !h.cannotRelease
 }
 
-func (h *hooks) abandon(nodeIP string, recovery time.Time) {
+func (h *hooks) abandon(node smfctx.NodeID, recovery time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.abandoned = append(h.abandoned, recovery)
-	h.abandonAt = append(h.abandonAt, nodeIP)
+	h.abandonAt = append(h.abandonAt, node.Key())
 }
 
 func (h *hooks) gate() func(smfctx.NodeID, time.Time) {
@@ -585,24 +585,22 @@ func TestWithholdingStopsTheRestorationOfAnEarlierRestart(t *testing.T) {
 	claim(s, namedUPF)
 	h := newHooks(s, namedUPF)
 
-	// A node known by a name that resolved to trigNodeA when it was last seen, and resolves to
-	// nothing now. The earlier restoration was recorded under that address.
+	// A node whose name resolves to nothing now.
 	node := smfctx.NodeID{NodeIdType: 0xff, NodeIdValue: []byte("upf-gone-quiet")}
-	s.triggers.noteAddress(node, trigNodeA)
 	recovery := recoveryAt(0)
 	h.gate()(node, recovery)
 
 	h.mu.Lock()
 	abandoned, at := append([]time.Time(nil), h.abandoned...), append([]string(nil), h.abandonAt...)
 	h.mu.Unlock()
-	if len(abandoned) != 1 || !abandoned[0].Equal(recovery) || at[0] != trigNodeA {
-		t.Errorf("withholding asked for restorations other than %v's to be abandoned at %v, %v; want one, at %s",
-			recovery, at, abandoned, trigNodeA)
+	if len(abandoned) != 1 || !abandoned[0].Equal(recovery) || at[0] != node.Key() {
+		t.Errorf("withholding asked for restorations other than %v's to be abandoned on %v, %v; want one, on %s",
+			recovery, at, abandoned, node.Key())
 	}
 }
 
-// TestTheGateRemembersTheAddressANodeWasSeenAt: the address a release or an abandon is keyed by
-// is the one the gate saw the node at, since its name may not resolve by then.
+// TestTheGateRemembersTheAddressANodeWasSeenAt: the address a release is given is the one
+// the gate saw the node at, since its name may not resolve by then.
 func TestTheGateRemembersTheAddressANodeWasSeenAt(t *testing.T) {
 	s := gateSubsystem(t, trigNodeB)
 	h := newHooks(s, trigNodeB)
@@ -648,9 +646,8 @@ func TestTheRetryCountsOnlyARoundThatStartsAfterTheWithhold(t *testing.T) {
 	h.await(t, "the restoration after a round that started after the withhold")
 }
 
-// TestAReleaseUsesTheAddressTheNodeLastHad: a node's sessions are keyed by the address it had.
-// When its name stops resolving that is still the address to release them by, and the one an
-// earlier restoration was recorded under.
+// TestAReleaseUsesTheAddressTheNodeLastHad: when a node's name stops resolving, its release is still
+// given the address it had.
 func TestAReleaseUsesTheAddressTheNodeLastHad(t *testing.T) {
 	previous := maxUndecidableRounds
 	maxUndecidableRounds = 1

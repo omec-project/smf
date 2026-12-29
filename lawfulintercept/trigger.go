@@ -252,8 +252,7 @@ type triggerRegistry struct {
 	// restartLocks order everything done about one node's restarts: settling its record,
 	// withholding, restoring and releasing it.
 	restartLocks map[string]*sync.Mutex
-	// addresses is each node's last known address. A restoration and a node's sessions are keyed
-	// by the address the node had, which may not resolve when the node restarts.
+	// addresses is each node's last known address, since its name may not resolve when it restarts.
 	addresses map[string]string
 
 	// stop, stopOnce and wg are the registry's lifecycle. Its background work — the
@@ -669,8 +668,8 @@ func (r *triggerRegistry) drainWarrant(warrant types.XID) {
 // another UPF's warrant. Returning "no match" instead means the warrant is reported
 // to the LIPF as having no triggering endpoint, which is true and actionable.
 // It performs no I/O. Both sides of the comparison are already resolved by the time
-// it runs: the session's address was resolved by sessionUPFs to key the PFCP
-// context, and the configured names are resolved on this registry's own goroutine
+// it runs: the session's address was resolved by sessionUPFs, and the configured
+// names are resolved on this registry's own goroutine
 // (see refreshResolved). That is what took a name lookup off the session lock. The
 // caller holds r.mu.
 func (r *triggerRegistry) matchEndpoint(session upfSession) (string, *upfEndpoint, bool) {
@@ -1206,12 +1205,12 @@ func (s *subsystem) servedByCurrentIncarnation(sc *smfctx.SMContext, nodeID stri
 			if node.UPF == nil {
 				continue
 			}
-			// Keyed and matched as sessionUPFs keys and plan matches.
-			addr := node.UPF.NodeID.ResolveNodeIdToIp().String()
-			pfcpCtx := sc.PFCPContext[addr]
-			if pfcpCtx == nil || pfcpCtx.RemoteSEID == 0 {
+			pfcpCtx, held := sc.PFCPSessionOn(node.UPF.NodeID)
+			if !held || pfcpCtx.RemoteSEID == 0 {
 				continue
 			}
+			// Matched as plan matches.
+			addr := node.UPF.NodeID.ResolveNodeIdToIp().String()
 			s.triggers.mu.Lock()
 			key, _, ok := s.triggers.matchEndpoint(upfSession{node: node.UPF.NodeID, addr: addr})
 			s.triggers.mu.Unlock()
@@ -1367,9 +1366,8 @@ type upfSession struct {
 	// node is the serving UPF's N4 NodeID as the session carries it, passed on
 	// unresolved so matchEndpoint can compare identities before addresses.
 	node smfctx.NodeID
-	// addr is that node's address, as sessionUPFs has *already* resolved it to key
-	// the session's PFCP context. Carried rather than re-derived, because deriving
-	// it again is a name lookup — and matchEndpoint ran on the PDU-session
+	// addr is that node's address, as sessionUPFs has *already* resolved it. Carried
+	// rather than re-derived, because deriving it again is a name lookup — and matchEndpoint ran on the PDU-session
 	// establishment path of the subscriber being intercepted, holding that session's
 	// lock and the registry's, with no timeout on the lookup. Every other exchange
 	// on this path is deliberately off-goroutine for exactly that reason; this one
@@ -1399,29 +1397,22 @@ func sessionUPFs(sc *smfctx.SMContext) []upfSession {
 			if node.UPF == nil {
 				continue
 			}
-			// The PFCP context is keyed by the resolved address because that is how the
-			// SMF keys it everywhere (context/sm_context.go), so this lookup — and the
-			// dedupe that goes with it — has to use the same form. Only the value
-			// handed onward is the unresolved NodeID: matching a UPF to its triggering
-			// endpoint is this package's business, and doing it on an address frozen
-			// anywhere is the defect this avoids.
-			key := node.UPF.NodeID.ResolveNodeIdToIp().String()
+			key := node.UPF.NodeID.Key()
 			if seen[key] {
 				continue
 			}
-			pfcpCtx, ok := sc.PFCPContext[key]
-			if !ok || pfcpCtx == nil || pfcpCtx.RemoteSEID == 0 {
+			pfcpCtx, held := sc.PFCPSessionOn(node.UPF.NodeID)
+			if !held || pfcpCtx.RemoteSEID == 0 {
 				// The PFCP session is not established on this UPF yet, so it has no
 				// SEID to match on. Nothing to trigger — the establishment response
 				// for that UPF will bring us back here.
 				continue
 			}
 			seen[key] = true
-			// key is that address, already resolved for the PFCP context lookup above.
-			// Passing it on is what keeps matchEndpoint from resolving the same name a
-			// second time, on this goroutine, under this session's lock.
+			// The address is resolved here, once, and passed on, which keeps matchEndpoint from
+			// resolving the same name a second time, on this goroutine, under this session's lock.
 			out = append(out, upfSession{
-				node: node.UPF.NodeID, addr: key, seid: pfcpCtx.RemoteSEID,
+				node: node.UPF.NodeID, addr: node.UPF.NodeID.ResolveNodeIdToIp().String(), seid: pfcpCtx.RemoteSEID,
 				acknowledgedAt: pfcpCtx.AcknowledgedAtRecovery,
 			})
 		}

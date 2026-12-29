@@ -156,6 +156,7 @@ func TestHandlePfcpSessionEstablishmentResponse(t *testing.T) {
 
 	smContext.PFCPContext = map[string]*context.PFCPSessionContext{
 		nodeID.ResolveNodeIdToIp().String(): {
+			NodeID:     *nodeID,
 			RemoteSEID: 12345,
 		},
 	}

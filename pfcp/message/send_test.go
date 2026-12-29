@@ -195,7 +195,7 @@ func TestSendPfcpSessionEstablishmentRequestUpNodeExists(t *testing.T) {
 		Conn: conn,
 	})
 
-	err = message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeIDStr, pdrList, farList, barList, qerList, 8803)
+	err = message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, pdrList, farList, barList, qerList, 8803)
 	if err != nil {
 		t.Errorf("error sending PFCP Session Establishment Request: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestSendPfcpSessionEstablishmentRequestUpNodeDoesNotExist(t *testing.T) {
 		Conn: conn,
 	})
 
-	err = message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeIDStr, pdrList, farList, barList, qerList, 8804)
+	err = message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, pdrList, farList, barList, qerList, 8804)
 	if err == nil {
 		t.Errorf("expected error sending PFCP Session Establishment Request")
 	}
@@ -910,8 +910,7 @@ func TestARequestThatNeverWentOutLeavesNoPendingEntry(t *testing.T) {
 	// No server, so udp.SendPfcp refuses after the entry has been made.
 	setTestServer(t, nil)
 
-	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeID.ResolveNodeIdToIp().String(),
-		nil, nil, nil, nil, 8808); err == nil {
+	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, nil, nil, nil, nil, 8808); err == nil {
 		t.Fatal("an establishment the socket refused was reported as sent")
 	}
 
@@ -949,8 +948,7 @@ func TestAnEstablishmentTheUserPlaneNeverAnswersLeavesNoPendingEntry(t *testing.
 
 	before := pendingRequestsFor(upNodeID)
 
-	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeID.ResolveNodeIdToIp().String(),
-		nil, nil, nil, nil, port); err != nil {
+	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
@@ -979,8 +977,7 @@ func TestAnUnansweredEstablishmentFailsTheCreateBatch(t *testing.T) {
 
 	before := pendingRequestsFor(upNodeID)
 
-	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upfKey,
-		nil, nil, nil, nil, port); err != nil {
+	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, nil, nil, nil, nil, port); err != nil {
 		t.Fatalf("the request was not sent: %v", err)
 	}
 
@@ -1007,11 +1004,9 @@ func TestAnUnansweredEstablishmentFailsTheCreateBatch(t *testing.T) {
 	}
 }
 
-// A PFCPContext lookup can fail before a local SEID is ever known -- e.g. an FQDN UPF whose address
-// changed between SendPFCPRules registering the create batch (producer/datapath.go) and this call
-// re-resolving the NodeID. That UPF can still be a tracked PendingUPF entry, so the failure must fold
-// into the batch by the dispatch-time NodeID string instead of answering the waiter directly: a direct
-// answer would let a multi-UPF create resume while another UPF's establishment request is still
+// A PFCPContext lookup can fail before a local SEID is ever known. That UPF can still be a tracked
+// PendingUPF entry, so the failure must fold into the batch by the node's key instead of answering the
+// waiter directly: a direct answer would let a multi-UPF create resume while another UPF's establishment request is still
 // outstanding. This fails if the deferred failure path regresses to always answering the waiter
 // directly whenever no local SEID is known.
 func TestMissingPFCPContextFoldsIntoCreateBatch(t *testing.T) {
@@ -1031,7 +1026,7 @@ func TestMissingPFCPContextFoldsIntoCreateBatch(t *testing.T) {
 	// A second, still-outstanding UPF of the same create batch.
 	smContext.ResetPendingUPF(context.PendingUPF{upNodeIDStr: true, "127.0.0.2": true})
 
-	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, upNodeIDStr, nil, nil, nil, nil, 8810); err == nil {
+	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, nil, nil, nil, nil, 8810); err == nil {
 		t.Fatal("expected an error sending the PFCP Session Establishment Request")
 	}
 
@@ -1045,6 +1040,35 @@ func TestMissingPFCPContextFoldsIntoCreateBatch(t *testing.T) {
 		t.Error("the failed UPF was not folded out of the batch")
 	}
 	if !smContext.HasPendingUPF("127.0.0.2") {
+		t.Error("the still-outstanding UPF was dropped from the batch")
+	}
+}
+
+// A UPF whose entry has gone from the batch has been counted already, so a failure to send to it must not
+// answer the waiter directly either: the rest of the batch is still outstanding, and its verdict will.
+func TestAFailureOfAUPFAlreadyCountedDoesNotAnswerTheCreate(t *testing.T) {
+	initTestSmfConfig()
+	// No server, so udp.SendPfcp refuses.
+	setTestServer(t, nil)
+
+	const upNodeIDStr, outstanding = "127.0.0.1", "127.0.0.2"
+	upNodeID := *context.NewNodeID(upNodeIDStr)
+	smContext := context.NewSMContext("imsi-208930000000781", 1)
+	t.Cleanup(func() { context.RemoveSMContext(smContext.Ref) })
+	smContext.PFCPContext[upNodeIDStr] = &context.PFCPSessionContext{NodeID: upNodeID, LocalSEID: 781}
+	smContext.SMContextState = context.SmStatePfcpCreatePending
+	smContext.ResetPendingUPF(context.PendingUPF{outstanding: true})
+
+	if err := message.SendPfcpSessionEstablishmentRequest(upNodeID, smContext, nil, nil, nil, nil, 8811); err == nil {
+		t.Fatal("an establishment the socket refused was reported as sent")
+	}
+
+	select {
+	case verdict := <-smContext.SBIPFCPCommunicationChan:
+		t.Errorf("a verdict %v was queued while another UPF of the batch is still pending", verdict)
+	default:
+	}
+	if !smContext.HasPendingUPF(outstanding) {
 		t.Error("the still-outstanding UPF was dropped from the batch")
 	}
 }

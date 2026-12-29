@@ -259,13 +259,13 @@ func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
 				s.sm.StopT3591()
 			})
 			s.sm.PFCPContext[upfNodeIP].RemoteSEID = 7
-			s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{RemoteSEID: 8}
+			s.sm.PFCPContext[otherNodeIP] = &smf_context.PFCPSessionContext{NodeID: *smf_context.NewNodeID(otherNodeIP), RemoteSEID: 8}
 
 			sends := 0
 			sendPfcpSessionModifyReq = func(sm *smf_context.SMContext, _ *pfcpParam) error {
 				// The restart may be of either node: restoring one sends the other a modification.
 				for nodeIP, seid := range map[string]uint64{upfNodeIP: 7, otherNodeIP: 8} {
-					if got := reissue(sm, nodeIP); got != reissueDeferred {
+					if got := reissue(sm, *smf_context.NewNodeID(nodeIP)); got != reissueDeferred {
 						t.Errorf("restoring %s while request %d is out gave outcome %d, want it deferred", nodeIP, sends+1, got)
 					}
 					if got := sm.PFCPContext[nodeIP].RemoteSEID; got != seid {
@@ -298,7 +298,7 @@ func TestARestorationWaitsForAPolicyUpdatesExchange(t *testing.T) {
 			// Whether the session is restored is what is asked here; with no activated path, nothing is
 			// posted to the network.
 			s.sm.Tunnel.DataPathPool[1].Activated = false
-			if got := reissue(s.sm, upfNodeIP); got != reissueSent {
+			if got := reissue(s.sm, *smf_context.NewNodeID(upfNodeIP)); got != reissueSent {
 				t.Errorf("restoring the anchor after the exchange gave outcome %d, want it sent", got)
 			}
 		})

@@ -38,16 +38,15 @@ const (
 type RestartHooks struct {
 	// Restore re-installs the sessions anchored on a restarted node. It starts its own work.
 	Restore func(smfctx.NodeID, time.Time)
-	// Abandon stops a restoration in progress for the node at the given address that is repairing
-	// a restart other than the one given.
-	Abandon func(nodeIP string, recovery time.Time)
+	// Abandon stops a restoration in progress for the node that is repairing a restart other than the
+	// one given.
+	Abandon func(node smfctx.NodeID, recovery time.Time)
 	// Release releases the sessions anchored on the node at the given address instead of restoring
 	// them, and reports whether it could identify them at all. It starts its own work.
 	//
-	// Both take the node's last known address from the gate rather than resolving it, because
-	// they run under the node's restart lock — which a restart path holding UpfLock may be
-	// waiting for — and because the name may not resolve now while its sessions are still keyed
-	// by the address it had.
+	// It takes the node's last known address from the gate rather than resolving it, because it
+	// runs under the node's restart lock — which a restart path holding UpfLock may be waiting
+	// for — and because the name may not resolve now.
 	Release func(node smfctx.NodeID, nodeIP string, recovery time.Time) bool
 }
 
@@ -122,10 +121,7 @@ func (s *subsystem) withhold(node smfctx.NodeID, recovery time.Time, seen uint64
 	}
 	// A restoration still running for an earlier restart of this node is re-installing sessions
 	// onto the incarnation that has just restarted, with this restart's claims still standing.
-	// It was recorded under the address the node had then.
-	if nodeIP := s.triggers.lastAddress(node); nodeIP != "" {
-		hooks.Abandon(nodeIP, recovery)
-	}
+	hooks.Abandon(node, recovery)
 
 	// Taken here, before the hook returns, so a refresh that starts after this is one the retry
 	// counts however late it is scheduled.

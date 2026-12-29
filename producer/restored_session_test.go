@@ -256,7 +256,7 @@ func TestAFailedRestoredReleaseIsCountedBesideTheSessionsThatCouldNotBeExamined(
 	// the whole of this one.
 	busy := sessionOn(t, "imsi-208930000000114", 1, nodeIP)
 	t.Cleanup(func() { smf_context.RemoveSMContext(busy.Ref) })
-	rememberAnchored(nodeIP, []*smf_context.SMContext{busy})
+	rememberAnchored(*smf_context.NewNodeID(nodeIP), []*smf_context.SMContext{busy})
 	t.Cleanup(func() { sessionsLastSeenOn.Delete(nodeIP) })
 	busy.SMLock.Lock()
 	defer busy.SMLock.Unlock()

@@ -297,7 +297,6 @@ func SendPfcpAssociationReleaseResponse(upNodeID smf_context.NodeID, cause uint8
 func SendPfcpSessionEstablishmentRequest(
 	upNodeID smf_context.NodeID,
 	ctx *smf_context.SMContext,
-	ip string,
 	pdrList []*smf_context.PDR,
 	farList []*smf_context.FAR,
 	barList []*smf_context.BAR,
@@ -316,35 +315,21 @@ func SendPfcpSessionEstablishmentRequest(
 	// would then be stranded, its UPF session never deleted. This mirrors establishmentSendErrorHandler,
 	// which folds an asynchronous (transaction-timeout) failure into the same batch.
 	//
-	// A PFCPContext lookup failure (no local SEID) still has the dispatch-time NodeID string, which
-	// is the same key SendPFCPRules registered this UPF under in PendingUPF (producer/datapath.go),
-	// so that failure is folded into the batch by that key too -- an FQDN UPF whose address changes
-	// between context allocation and dispatch must not let a multi-UPF create resume early by
-	// answering the waiter directly while other requests are still outstanding. Only a call with no
-	// tracked batch at all (e.g. this key is not pending) falls back to answering the waiter
-	// directly.
-	var localSEID uint64
-	var haveLocalSEID bool
+	// So is a failure to find the session's PFCP context, in case the UPF is in the batch. Without one, a
+	// UPF that is in no batch answers the waiter directly. With one, it does not: SendPFCPRules registers
+	// every UPF it sends an establishment to, so an absent entry has been counted off already, and the
+	// batch's own verdict answers the waiter.
+	pfcpContext, held := ctx.PFCPSessionOn(upNodeID)
 	defer func() {
-		if err == nil {
-			return
-		}
-		if haveLocalSEID {
-			foldEstablishmentFailureIntoBatch(ctx, localSEID)
-			return
-		}
-		if foldEstablishmentFailureIntoBatchByKey(ctx, ip) {
+		if err == nil || foldEstablishmentFailureIntoBatchByKey(ctx, upNodeID.Key()) || held {
 			return
 		}
 		answerTheWaitingSession(ctx, awaitingEstablishment, smf_context.SessionEstablishFailed)
 	}()
-
-	pfcpContext, ok := ctx.PFCPContext[ip]
-	if !ok {
+	if !held {
 		return fmt.Errorf("PFCP Context not found for NodeID[%v]", upNodeID)
 	}
-	localSEID = pfcpContext.LocalSEID
-	haveLocalSEID = true
+	localSEID := pfcpContext.LocalSEID
 
 	nodeIDIPAddress := smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp()
 
@@ -361,10 +346,7 @@ func SendPfcpSessionEstablishmentRequest(
 		return err
 	}
 	logger.PfcpLog.Debugf("in SendPfcpSessionEstablishmentRequest pfcpMsg.CPFSEID.Seid %v\n", pfcpMsg.SEID())
-	// The caller's already-resolved address, not a fresh ResolveNodeIdToIp() here: a second,
-	// independent resolution of an FQDN UPF could land on a different IP than the one keying
-	// pfcpContext/PendingUPF above if a DNS refresh falls between the two.
-	upIP := net.ParseIP(ip)
+	upIP := upNodeID.ResolveNodeIdToIp()
 
 	upaddr := &net.UDPAddr{
 		IP:   upIP,
@@ -515,10 +497,9 @@ func sendPfcpSessionModificationRequest(
 	awaited bool,
 ) error {
 	seqNum := getSeqNumber()
-	upNodeIDStr := upNodeID.ResolveNodeIdToIp().String()
-	pfcpContext, ok := ctx.PFCPContext[upNodeIDStr]
+	pfcpContext, ok := ctx.PFCPSessionOn(upNodeID)
 	if !ok {
-		return fmt.Errorf("%w: PFCP Context not found for NodeID[%s]", ErrModificationNotSent, upNodeIDStr)
+		return fmt.Errorf("%w: PFCP Context not found for NodeID[%s]", ErrModificationNotSent, upNodeID.Key())
 	}
 
 	// The builder marks every rule it is handed as applied while it builds, so a request that then
@@ -538,9 +519,6 @@ func sendPfcpSessionModificationRequest(
 		Port: int(upfPort),
 	}
 
-	// The local SEID is taken from the context validated above, not re-indexed by a freshly resolved
-	// IP: for an FQDN UPF the periodic DNS refresh can move the address between resolutions, and
-	// PFCPContext keyed by the new address returns nil -- dereferencing it for LocalSEID would panic.
 	localSEID := pfcpContext.LocalSEID
 	// What the answer is handed with, on either datapath: whether it is the one the caller waits on
 	// goes with it.
@@ -654,14 +632,10 @@ func SendPfcpSessionDeletionRequest(upNodeID smf_context.NodeID, ctx *smf_contex
 	}()
 
 	seqNum := getSeqNumber()
-	// Found by the NodeID the session was allocated under, not by a fresh resolution of it: an FQDN
-	// UPF's address can have moved since, and a key built from the new address names no entry.
-	upNodeIDStr := upNodeID.ResolveNodeIdToIp().String()
-	pfcpKey, ok := ctx.PFCPContextKeyForNode(upNodeID)
+	pfcpContext, ok := ctx.PFCPSessionOn(upNodeID)
 	if !ok {
-		return fmt.Errorf("PFCP Context not found for NodeID[%s]", upNodeIDStr)
+		return fmt.Errorf("PFCP Context not found for NodeID[%s]", upNodeID.Key())
 	}
-	pfcpContext := ctx.PFCPContext[pfcpKey]
 	pfcpMsg := BuildPfcpSessionDeletionRequest(seqNum, pfcpContext.LocalSEID, pfcpContext.RemoteSEID, smf_context.SMF_Self().CPNodeID.ResolveNodeIdToIp())
 
 	upaddr := &net.UDPAddr{
@@ -854,9 +828,9 @@ func foldEstablishmentFailureIntoBatch(smContext *smf_context.SMContext, localSE
 }
 
 // foldEstablishmentFailureIntoBatchByKey is the shared implementation behind foldEstablishmentFailureIntoBatch,
-// keyed directly by a UPF's PendingUPF entry (the dispatch-time NodeID string SendPFCPRules registered it
-// under, see producer/datapath.go) rather than by resolving one from a local SEID. The deferred failure
-// path of SendPfcpSessionEstablishmentRequest uses this directly when a PFCPContext lookup fails before a
+// keyed directly by a UPF's PendingUPF entry (the NodeID.Key SendPFCPRules registered it under, see
+// producer/datapath.go) rather than by resolving one from a local SEID. The deferred failure
+// path of SendPfcpSessionEstablishmentRequest uses this directly, as a PFCPContext lookup can fail before a
 // local SEID is known: that UPF can still be a tracked batch entry, and folding the failure in here keeps
 // a multi-UPF create from resuming early by answering the waiter directly while other requests are still
 // outstanding. tracked reports whether upfKey belonged to the pending batch, so the caller can fall back

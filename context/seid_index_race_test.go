@@ -28,12 +28,11 @@ func TestSeidKeyedLookupsAreRaceFreeAgainstPFCPContextInserts(t *testing.T) {
 		for i := 1; i <= inserts; i++ {
 			seid := uint64(i)
 			key := fmt.Sprintf("10.0.0.%d", i)
-			smContext.PFCPContext[key] = &PFCPSessionContext{LocalSEID: seid, NodeID: *NewNodeID(key)}
-			smContext.recordPFCPCtxRef(seid, key, *NewNodeID(key))
+			smContext.addPFCPSession(&PFCPSessionContext{LocalSEID: seid, NodeID: *NewNodeID(key)})
 		}
 	})
 
-	// Readers hammer both SEID-keyed lookups without SMLock, as the unlocked handlers do.
+	// Readers hammer the lookups without SMLock, as the unlocked handlers and send paths do.
 	for range 4 {
 		wg.Go(func() {
 			for i := 1; i <= inserts; i++ {
@@ -42,6 +41,9 @@ func TestSeidKeyedLookupsAreRaceFreeAgainstPFCPContextInserts(t *testing.T) {
 					t.Errorf("seid %d indexed with an empty key", seid)
 				}
 				_ = smContext.GetNodeIDByLocalSEID(seid)
+				if held, ok := smContext.PFCPSessionOn(*NewNodeID(fmt.Sprintf("10.0.0.%d", i))); ok && held.LocalSEID != seid {
+					t.Errorf("node %d's session is %d", i, held.LocalSEID)
+				}
 			}
 		})
 	}

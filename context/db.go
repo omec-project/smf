@@ -8,6 +8,7 @@
 package context
 
 import (
+	"cmp"
 	gocontext "context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -176,6 +178,74 @@ func (smContext *SMContext) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// restorePFCPSessions rebuilds PFCPContext, and the local-SEID index with it, from the stored sessions.
+//
+// They are not kept under the keys they were stored by: an earlier SMF stored the address the UPF had then.
+// It allocated a second session on a UPF whose address moved, so a document can hold several for one UPF.
+// One of them becomes the session held on that UPF. The others stay in PFCPContext under keys no UPF has,
+// so that the session's removal still deletes the records of their SEIDs, but are left out of the index: an
+// answer to one of them must not be taken for an answer to the session held.
+//
+// The context is still being decoded, so nothing else can be reading it.
+func (smContext *SMContext) restorePFCPSessions(stored PFCPContextInDB) {
+	smContext.PFCPContext = make(map[string]*PFCPSessionContext, len(stored))
+	sessions := make([]*PFCPSessionContext, 0, len(stored))
+	storedByUPF := make(map[*PFCPSessionContext]bool, len(stored))
+	for key, pfcpCtxInDB := range stored {
+		localSeid, err := strconv.ParseUint(pfcpCtxInDB.LocalSEID, 16, 64)
+		if err != nil {
+			logger.DataRepoLog.Errorf("localSEID unmarshal error: %v", err)
+		}
+		remoteSeid, err := strconv.ParseUint(pfcpCtxInDB.RemoteSEID, 16, 64)
+		if err != nil {
+			logger.DataRepoLog.Errorf("remoteSEID unmarshal error: %v", err)
+		}
+		session := &PFCPSessionContext{
+			NodeID:                 pfcpCtxInDB.NodeID,
+			PDRs:                   pfcpCtxInDB.PDRs,
+			LocalSEID:              localSeid,
+			RemoteSEID:             remoteSeid,
+			AcknowledgedAtRecovery: pfcpCtxInDB.AcknowledgedAtRecovery,
+		}
+		sessions = append(sessions, session)
+		storedByUPF[session] = key == session.NodeID.Key()
+	}
+
+	// The session to hold on a UPF sorts first: one already chosen by an earlier restore, then one the UPF
+	// acknowledged, then the one its latest incarnation did. The SEID only makes the choice repeatable.
+	slices.SortFunc(sessions, func(a, b *PFCPSessionContext) int {
+		return cmp.Or(
+			trueFirst(storedByUPF[a], storedByUPF[b]),
+			trueFirst(a.RemoteSEID != 0, b.RemoteSEID != 0),
+			b.AcknowledgedAtRecovery.Compare(a.AcknowledgedAtRecovery),
+			cmp.Compare(b.LocalSEID, a.LocalSEID),
+		)
+	})
+	for _, session := range sessions {
+		current, held := smContext.PFCPSessionOn(session.NodeID)
+		if !held {
+			smContext.addPFCPSession(session)
+			continue
+		}
+		upfKey := session.NodeID.Key()
+		logger.DataRepoLog.Warnf("SMContext[%s] was stored with more than one PFCP session on UPF[%s]; using local SEID[%d], not [%d]",
+			smContext.Ref, upfKey, current.LocalSEID, session.LocalSEID)
+		smContext.PFCPContext[fmt.Sprintf("%s superseded SEID %s", upfKey, SeidConv(session.LocalSEID))] = session
+	}
+}
+
+// trueFirst orders true before false.
+func trueFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
+	}
+}
+
 // UnmarshalJSON customized unmarshaller for sm context
 func (smContext *SMContext) UnmarshalJSON(data []byte) error {
 	logger.DataRepoLog.Debugln("db - in UnmarshalJSON")
@@ -193,27 +263,7 @@ func (smContext *SMContext) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	// recover smContext.PFCPContext
-	smContext.PFCPContext = make(map[string]*PFCPSessionContext)
-	for key, pfcpCtxInDB := range aux.PFCPContextVal {
-		smContext.PFCPContext[key] = &PFCPSessionContext{}
-		smContext.PFCPContext[key].NodeID = pfcpCtxInDB.NodeID
-		smContext.PFCPContext[key].PDRs = pfcpCtxInDB.PDRs
-		localSeid, err := strconv.ParseUint(pfcpCtxInDB.LocalSEID, 16, 64)
-		if err != nil {
-			logger.DataRepoLog.Errorf("localSEID unmarshal error: %v", err)
-		}
-		smContext.PFCPContext[key].LocalSEID = localSeid
-		remoteSeid, err := strconv.ParseUint(pfcpCtxInDB.RemoteSEID, 16, 64)
-		if err != nil {
-			logger.DataRepoLog.Errorf("remoteSEID unmarshal error: %v", err)
-		}
-		smContext.PFCPContext[key].RemoteSEID = remoteSeid
-		smContext.PFCPContext[key].AcknowledgedAtRecovery = pfcpCtxInDB.AcknowledgedAtRecovery
-		// Rebuild the local-SEID index alongside PFCPContext so the SEID-keyed lookups work on a
-		// restored context without iterating the map (see SMContext.seidToPFCPCtx).
-		smContext.recordPFCPCtxRef(localSeid, key, pfcpCtxInDB.NodeID)
-	}
+	smContext.restorePFCPSessions(aux.PFCPContextVal)
 
 	var dataPathInDBIf any
 	var FirstDPNodeIf any

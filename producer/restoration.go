@@ -73,7 +73,7 @@ func init() {
 	context.ReleaseRestoredSession = ReleaseRestoredSession
 }
 
-var restorationsInProgress sync.Map // UPF node IP -> *restorationRun
+var restorationsInProgress sync.Map // UPF NodeID.Key -> *restorationRun
 
 // restorationGoroutines counts the background goroutines RestoreSessionsOnUPF has spawned and
 // not yet returned from. Tests use it to wait for a restoration to actually finish, rather than
@@ -87,22 +87,22 @@ var restorationGoroutines sync.WaitGroup
 // that session belongs to this node or another one. Counting every unexaminable session against the
 // node being restored makes a UPF with nothing anchored on it report sessions it does not have.
 // Intersecting with what was last seen here gives a number that can be defended.
-var sessionsLastSeenOn sync.Map // UPF node IP -> map[string]struct{} of SMContext refs
+var sessionsLastSeenOn sync.Map // UPF NodeID.Key -> map[string]struct{} of SMContext refs
 
-func rememberAnchored(nodeIP string, anchored []*context.SMContext) {
+func rememberAnchored(nodeID context.NodeID, anchored []*context.SMContext) {
 	refs := make(map[string]struct{}, len(anchored))
 	for _, smContext := range anchored {
 		refs[smContext.Ref] = struct{}{}
 	}
-	sessionsLastSeenOn.Store(nodeIP, refs)
+	sessionsLastSeenOn.Store(nodeID.Key(), refs)
 }
 
 // rememberAlso adds sessions a sweep found anchored on the node to those last seen there, keeping
 // the rest. A sweep that found nothing to re-install has not examined the sessions whose locks it
 // could not take, and what was last seen of those is what attributes them to this node.
-func rememberAlso(nodeIP string, found []*context.SMContext) {
+func rememberAlso(nodeID context.NodeID, found []*context.SMContext) {
 	refs := make(map[string]struct{}, len(found))
-	if value, ok := sessionsLastSeenOn.Load(nodeIP); ok {
+	if value, ok := sessionsLastSeenOn.Load(nodeID.Key()); ok {
 		if seen, ok := value.(map[string]struct{}); ok {
 			maps.Copy(refs, seen)
 		}
@@ -110,14 +110,14 @@ func rememberAlso(nodeIP string, found []*context.SMContext) {
 	for _, smContext := range found {
 		refs[smContext.Ref] = struct{}{}
 	}
-	sessionsLastSeenOn.Store(nodeIP, refs)
+	sessionsLastSeenOn.Store(nodeID.Key(), refs)
 }
 
 // attributableTo counts how many of the sessions that could not be examined were last seen anchored
 // on this node. Sessions never seen here are left out: they are somebody else's problem, and naming
 // them here would be a guess.
-func attributableTo(nodeIP string, unexaminable []string) int {
-	value, ok := sessionsLastSeenOn.Load(nodeIP)
+func attributableTo(nodeID context.NodeID, unexaminable []string) int {
+	value, ok := sessionsLastSeenOn.Load(nodeID.Key())
 	if !ok {
 		return 0
 	}
@@ -181,7 +181,7 @@ func RestoreSessionsOnUPF(nodeID context.NodeID, recovery time.Time) {
 	nodeIP := nodeID.ResolveNodeIdToIp().String()
 
 	run := &restorationRun{recovery: recovery}
-	if previous, loaded := restorationsInProgress.LoadOrStore(nodeIP, run); loaded {
+	if previous, loaded := restorationsInProgress.LoadOrStore(nodeID.Key(), run); loaded {
 		prior, ok := previous.(*restorationRun)
 		// One restart, observed twice. A liveness response and the re-association that follows it
 		// carry the same recovery state seconds apart, and both are meant to reach this function --
@@ -208,12 +208,12 @@ func RestoreSessionsOnUPF(nodeID context.NodeID, recovery time.Time) {
 			prior.supersede()
 		}
 		run.displacedAPriorRun = true
-		restorationsInProgress.Store(nodeIP, run)
+		restorationsInProgress.Store(nodeID.Key(), run)
 		logger.PfcpLog.Warnf("UPF[%s] restarted again during a restoration; the one in progress is abandoned", nodeIP)
 	}
 
 	restorationGoroutines.Go(func() {
-		defer restorationsInProgress.CompareAndDelete(nodeIP, run)
+		defer restorationsInProgress.CompareAndDelete(nodeID.Key(), run)
 		// A panic here must not escape: this repairs one restarted UPF on a background goroutine,
 		// and an unrecovered panic in any goroutine takes down the whole process -- turning one UPF's
 		// restart into an SMF restart that loses every session on every UPF, not just this one.
@@ -259,7 +259,7 @@ func enumerateWithRetry(nodeID context.NodeID, nodeIP string, run *restorationRu
 				} else {
 					logger.PfcpLog.Errorf("UPF[%s] found nothing to re-install on %d attempt(s) and %d session(s) could "+
 						"not be examined; %d of those were last seen anchored here",
-						nodeIP, attempt+1, len(unexaminable), attributableTo(nodeIP, unexaminable))
+						nodeIP, attempt+1, len(unexaminable), attributableTo(nodeID, unexaminable))
 				}
 			}
 			return anchored, unexaminable, establishing
@@ -280,7 +280,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 	anchored, fromStore := splitRestoredFromStore(anchored)
 	if len(anchored) == 0 {
 		if len(fromStore) > 0 {
-			rememberAlso(nodeIP, fromStore)
+			rememberAlso(nodeID, fromStore)
 		}
 		notReleased := releaseRestoredFromStore(fromStore, nodeIP)
 		// Two different outcomes, and only one of them is good news. A node with nothing anchored on
@@ -290,7 +290,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 		// that reads healthy over a service that is not. Seen on a cluster at 20 sessions, where the
 		// error naming the locked sweep and the line claiming there was nothing to do were logged
 		// one after the other, and the metric agreed with the wrong one.
-		if stranded := attributableTo(nodeIP, unexaminable); stranded > 0 {
+		if stranded := attributableTo(nodeID, unexaminable); stranded > 0 {
 			logger.PfcpLog.Errorf("UPF[%s] restarted and %d session(s) last seen anchored on it could not be "+
 				"examined within %s; they are left unrestored, not absent (%d session(s) were unexaminable "+
 				"in total, the rest belong elsewhere)", nodeIP, stranded, enumerationWindow, len(unexaminable))
@@ -324,7 +324,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 		return
 	}
 	logger.PfcpLog.Infof("UPF[%s] restarted; restoring %d session(s)", nodeIP, len(anchored))
-	rememberAnchored(nodeIP, slices.Concat(anchored, fromStore))
+	rememberAnchored(nodeID, slices.Concat(anchored, fromStore))
 
 	// Every anchored session is currently not carrying traffic; the gauge falls as they come back,
 	// so it reads as the outstanding backlog while a restoration is running and as the sessions
@@ -362,7 +362,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 		deferred := 0
 		for _, smContext := range batch {
 			_, waited := waitUntil[smContext]
-			switch outcome := reissue(smContext, nodeIP); {
+			switch outcome := reissue(smContext, nodeID); {
 			case outcome == reissueSent:
 				sent = append(sent, smContext)
 			case outcome == reissueDeferred, waited && outcome == reissueBusy:
@@ -395,7 +395,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 			continue
 		}
 
-		settled := settleWave(sent, nodeIP)
+		settled := settleWave(sent, nodeID)
 		restored += settled.answered
 		unknown += settled.unknown
 		gone += settled.gone
@@ -528,7 +528,7 @@ const (
 // The liveness re-check is deliberate: the snapshot bounds which sessions are candidates, and this
 // decides whether each one still should be. A session released between the two must not be
 // resurrected.
-func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
+func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome {
 	// Taken with a bounded attempt, not held for. Live subscriber signalling holds this lock too,
 	// and a repair that queues ahead of it delays the subscriber for no benefit -- the session can
 	// as easily be restored on the next sweep. This bounds how long restoration waits; sending
@@ -546,7 +546,7 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	}
 	defer release()
 
-	pfcpContext, stillAnchored := smContext.PFCPContext[nodeIP]
+	pfcpContext, stillAnchored := smContext.PFCPSessionOn(nodeID)
 	if !stillAnchored {
 		return reissueSkipped
 	}
@@ -614,9 +614,9 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 
 	pfcpContext.RemoteSEID = 0
 	pfcpContext.ClearedByRestoration = true
-	markRulesUncreated(smContext, nodeIP)
-	nameTheUeAddressInUse(smContext, nodeIP)
-	pinUplinkTunnelsToTheirExistingTeids(smContext, nodeIP)
+	markRulesUncreated(smContext, nodeID)
+	nameTheUeAddressInUse(smContext, nodeID)
+	pinUplinkTunnelsToTheirExistingTeids(smContext, nodeID)
 
 	// Sent under the lock, as the establishment path does. SendPFCPRules reads the tunnel, the data
 	// path and the PFCP context, all of which other code mutates under this lock, so releasing first
@@ -629,6 +629,11 @@ func reissue(smContext *context.SMContext, nodeIP string) reissueOutcome {
 	// disabled.
 	SendPFCPRules(smContext)
 	return reissueSent
+}
+
+// isOn reports whether node is on the UPF configured as nodeID.
+func isOn(node *context.DataPathNode, nodeID context.NodeID) bool {
+	return node != nil && node.UPF != nil && node.UPF.NodeID.Equal(nodeID)
 }
 
 // tryLockFor acquires the lock if it can be had within d, and reports whether it did.
@@ -672,10 +677,10 @@ func tryLockFor(mu *sync.Mutex, d time.Duration) bool {
 // only the uplink leaves downlink matching an address the UE does not have, so traffic reaches the
 // subscriber's session and no reply ever comes back -- which reads exactly like the uplink still
 // being broken.
-func nameTheUeAddressInUse(smContext *context.SMContext, nodeIP string) {
+func nameTheUeAddressInUse(smContext *context.SMContext, nodeID context.NodeID) {
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil || node.UPF.NodeID.ResolveNodeIdToIp().String() != nodeIP {
+			if !isOn(node, nodeID) {
 				continue
 			}
 			for _, tunnel := range []*context.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
@@ -692,11 +697,11 @@ func nameTheUeAddressInUse(smContext *context.SMContext, nodeIP string) {
 	}
 }
 
-func markRulesUncreated(smContext *context.SMContext, nodeIP string) {
+func markRulesUncreated(smContext *context.SMContext, nodeID context.NodeID) {
 	rules := 0
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil || node.UPF.NodeID.ResolveNodeIdToIp().String() != nodeIP {
+			if !isOn(node, nodeID) {
 				continue
 			}
 			for _, tunnel := range []*context.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
@@ -724,7 +729,7 @@ func markRulesUncreated(smContext *context.SMContext, nodeIP string) {
 		}
 	}
 	smContext.SubPfcpLog.Infof("marked %d rule(s) for UPF[%s] as not yet installed, so the "+
-		"re-establishment carries all of them", rules, nodeIP)
+		"re-establishment carries all of them", rules, nodeID.Key())
 }
 
 // pinUplinkTunnelsToTheirExistingTeids makes the re-installed uplink PDRs name the tunnel the RAN is
@@ -739,11 +744,11 @@ func markRulesUncreated(smContext *context.SMContext, nodeIP string) {
 // A restarted UPF holds no tunnels, so the one it used before is free for it to be given back. This
 // is the same reasoning as carrying the rule identifiers over: the value means something to the UPF
 // only while it holds the rule that names it.
-func pinUplinkTunnelsToTheirExistingTeids(smContext *context.SMContext, nodeIP string) {
+func pinUplinkTunnelsToTheirExistingTeids(smContext *context.SMContext, nodeID context.NodeID) {
 	pinned, skipped := 0, 0
 	for _, dataPath := range smContext.Tunnel.DataPathPool {
 		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
-			if node.UPF == nil || node.UPF.NodeID.ResolveNodeIdToIp().String() != nodeIP {
+			if !isOn(node, nodeID) {
 				continue
 			}
 			if node.UpLinkTunnel == nil || node.UpLinkTunnel.TEID == 0 {
@@ -759,7 +764,7 @@ func pinUplinkTunnelsToTheirExistingTeids(smContext *context.SMContext, nodeIP s
 				smContext.SubPfcpLog.Warnf("uplink tunnel NOT pinned for UPF[%s]: no N3 address "+
 					"(session type %d, %d N3 interface(s)); the UPF will choose a new TEID and the RAN "+
 					"will keep sending on the old one",
-					nodeIP, smContext.SelectedPDUSessionType, n3InterfaceCount(node.UPF))
+					nodeID.Key(), smContext.SelectedPDUSessionType, n3InterfaceCount(node.UPF))
 				skipped++
 				continue
 			}
@@ -782,13 +787,13 @@ func pinUplinkTunnelsToTheirExistingTeids(smContext *context.SMContext, nodeIP s
 			pinned += nodePinned
 			if nodePinned > 0 {
 				smContext.SubPfcpLog.Infof("uplink tunnel pinned for UPF[%s]: TEID %#x at %s, %d rule(s)",
-					nodeIP, node.UpLinkTunnel.TEID, access, nodePinned)
+					nodeID.Key(), node.UpLinkTunnel.TEID, access, nodePinned)
 			}
 		}
 	}
 	if pinned == 0 && skipped == 0 {
 		smContext.SubPfcpLog.Warnf("uplink tunnel NOT pinned for UPF[%s]: no uplink rule on this node "+
-			"carried a tunnel to preserve", nodeIP)
+			"carried a tunnel to preserve", nodeID.Key())
 	}
 }
 
@@ -869,7 +874,7 @@ const (
 	waveGone                          // no longer anchored on this node; not this run's business
 )
 
-func outcomeOf(smContext *context.SMContext, nodeIP string) waveOutcome {
+func outcomeOf(smContext *context.SMContext, nodeID context.NodeID) waveOutcome {
 	// TryLock, for the same reason the enumeration uses it: SMLock is held across network calls in
 	// this codebase, so a blocking acquire here is an unbounded wait inside the wave loop. It hung a
 	// run at 50 sessions on a cluster.
@@ -878,7 +883,7 @@ func outcomeOf(smContext *context.SMContext, nodeIP string) waveOutcome {
 	}
 	defer smContext.SMLock.Unlock()
 
-	pfcpContext, onThisNode := smContext.PFCPContext[nodeIP]
+	pfcpContext, onThisNode := smContext.PFCPSessionOn(nodeID)
 	switch {
 	case !onThisNode:
 		return waveGone
@@ -902,7 +907,7 @@ type waveResult struct {
 // Only sessions this wave issued are passed in. A session reissue skipped was never sent anything,
 // so the node's silence about it says nothing -- and it must never reach the unanswered set, which
 // is what gets released.
-func settleWave(issued []*context.SMContext, nodeIP string) waveResult {
+func settleWave(issued []*context.SMContext, nodeID context.NodeID) waveResult {
 	deadline := time.Now().Add(restorationSettleTimeout)
 	result := waveResult{unanswered: make([]*context.SMContext, 0)}
 	pending := issued
@@ -910,7 +915,7 @@ func settleWave(issued []*context.SMContext, nodeIP string) waveResult {
 	for {
 		stillPending := make([]*context.SMContext, 0, len(pending))
 		for _, smContext := range pending {
-			switch outcomeOf(smContext, nodeIP) {
+			switch outcomeOf(smContext, nodeID) {
 			case waveAnswered:
 				result.answered++
 			case waveGone:
@@ -929,7 +934,7 @@ func settleWave(issued []*context.SMContext, nodeIP string) waveResult {
 	// Classify once more at the deadline so a session whose lock freed at the last moment is judged
 	// on what it says rather than on the fact that it was busy earlier.
 	for _, smContext := range pending {
-		switch outcomeOf(smContext, nodeIP) {
+		switch outcomeOf(smContext, nodeID) {
 		case waveAnswered:
 			result.answered++
 		case waveGone:

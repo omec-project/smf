@@ -116,9 +116,7 @@ func collectHoFARsForPFCPModify(tunnel *context.UPTunnel, param *pfcpParam) cont
 			}
 			param.pdrList = append(param.pdrList, DLPDR)
 			param.farList = append(param.farList, DLPDR.FAR)
-			if _, exist := pendingUPF[ANUPF.GetNodeIP()]; !exist {
-				pendingUPF[ANUPF.GetNodeIP()] = true
-			}
+			pendingUPF[ANUPF.UPF.NodeID.Key()] = true
 		}
 	}
 	return pendingUPF
@@ -784,7 +782,7 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 						if DLPDR.FAR.ForwardingParameters != nil {
 							DLPDR.FAR.ForwardingParameters.OuterHeaderCreation = nil
 						}
-						smContext.AddPendingUPF(ANUPF.GetNodeIP())
+						smContext.AddPendingUPF(ANUPF.UPF.NodeID.Key())
 						farList = append(farList, DLPDR.FAR)
 					}
 				}
@@ -1043,7 +1041,7 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 					pdrList = append(pdrList, DLPDR)
 					farList = append(farList, DLPDR.FAR)
 
-					smContext.AddPendingUPF(ANUPF.GetNodeIP())
+					smContext.AddPendingUPF(ANUPF.UPF.NodeID.Key())
 				}
 			}
 		}
@@ -1212,7 +1210,7 @@ func HandleUpdateN2Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 					pdrList = append(pdrList, DLPDR)
 					farList = append(farList, DLPDR.FAR)
 
-					smContext.AddPendingUPF(ANUPF.GetNodeIP())
+					smContext.AddPendingUPF(ANUPF.UPF.NodeID.Key())
 				}
 			}
 		}

@@ -14,17 +14,14 @@ import (
 	"github.com/omec-project/smf/metrics"
 )
 
-// AbandonRestorationOnUPF stops a restoration in progress for the node at nodeIP that is
+// AbandonRestorationOnUPF stops a restoration in progress for nodeID that is
 // repairing a restart other than the one at recovery.
 //
 // A restoration is otherwise superseded only by the next one RestoreSessionsOnUPF starts. When the
 // next restart's restoration is held back instead, the run for the previous restart goes on
 // re-installing sessions onto an incarnation it knows nothing about.
-//
-// The address is the caller's, not resolved here: it is the one the run was recorded under, and
-// the node's name may not resolve now.
-func AbandonRestorationOnUPF(nodeIP string, recovery time.Time) {
-	value, ok := restorationsInProgress.Load(nodeIP)
+func AbandonRestorationOnUPF(nodeID context.NodeID, recovery time.Time) {
+	value, ok := restorationsInProgress.Load(nodeID.Key())
 	if !ok {
 		return
 	}
@@ -45,10 +42,8 @@ func AbandonRestorationOnUPF(nodeIP string, recovery time.Time) {
 // It takes part in the same one-run-per-node bookkeeping as the restoration, so a restoration for a
 // later restart stops it, and it stops a restoration for an earlier one.
 //
-// Sessions are found by the address they were anchored under, which the caller supplies: the
-// node's name may not resolve now, and its last known address is the one its sessions are keyed
-// by. With no address at all there is nothing to find, and that is reported rather than counted
-// as a release of nothing. Runs asynchronously, as RestoreSessionsOnUPF does.
+// The address is the caller's, since the node's name may not resolve now. With none known, that is
+// reported and nothing is released. Runs asynchronously, as RestoreSessionsOnUPF does.
 func ReleaseSessionsOnUPF(nodeID context.NodeID, nodeIP string, recovery time.Time) bool {
 	if ip := net.ParseIP(nodeIP); ip == nil || ip.IsUnspecified() {
 		logger.PfcpLog.Errorf("UPF[%s] restarted and no address is known for it; the sessions anchored "+
@@ -57,24 +52,23 @@ func ReleaseSessionsOnUPF(nodeID context.NodeID, nodeIP string, recovery time.Ti
 	}
 
 	run := &restorationRun{recovery: recovery}
-	if previous, loaded := restorationsInProgress.LoadOrStore(nodeIP, run); loaded {
+	if previous, loaded := restorationsInProgress.LoadOrStore(nodeID.Key(), run); loaded {
 		if prior, ok := previous.(*restorationRun); ok {
 			prior.supersede()
 		}
 		run.displacedAPriorRun = true
-		restorationsInProgress.Store(nodeIP, run)
+		restorationsInProgress.Store(nodeID.Key(), run)
 	}
 
 	restorationGoroutines.Go(func() {
-		defer restorationsInProgress.CompareAndDelete(nodeIP, run)
+		defer restorationsInProgress.CompareAndDelete(nodeID.Key(), run)
 		defer func() {
 			if r := recover(); r != nil {
 				logger.PfcpLog.Errorf("UPF[%s] release of unrestored sessions panicked and was abandoned: %v\n%s",
 					nodeIP, r, debug.Stack())
 			}
 		}()
-		// Enumerated by the address, which is all SessionsAnchoredOn reads the node for.
-		releaseAnchored(*context.NewNodeID(nodeIP), nodeIP, run)
+		releaseAnchored(nodeID, nodeIP, run)
 	})
 
 	return true
@@ -85,7 +79,7 @@ func releaseAnchored(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 	smfID := context.SMF_Self().NfInstanceID
 	if len(anchored) == 0 {
 		logger.PfcpLog.Infof("UPF[%s] restarted with no sessions anchored on it; nothing to release", nodeIP)
-		metrics.SetUpfUnrestoredSessions(smfID, nodeIP, attributableTo(nodeIP, unexaminable))
+		metrics.SetUpfUnrestoredSessions(smfID, nodeIP, attributableTo(nodeID, unexaminable))
 		return
 	}
 	logger.PfcpLog.Errorf("UPF[%s] restarted and its %d session(s) are being released rather than restored",
@@ -135,7 +129,7 @@ func releaseAnchored(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 		logger.PfcpLog.Infof("UPF[%s] %d session(s) were released or replaced meanwhile", nodeIP, gone)
 	}
 	metrics.AddUpfRestorationStats(smfID, nodeIP, "released", released)
-	metrics.SetUpfUnrestoredSessions(smfID, nodeIP, notReleased+attributableTo(nodeIP, unexaminable))
+	metrics.SetUpfUnrestoredSessions(smfID, nodeIP, notReleased+attributableTo(nodeID, unexaminable))
 }
 
 // beforeWithheldRelease is called by a release that replaces a withheld restoration, after it last
