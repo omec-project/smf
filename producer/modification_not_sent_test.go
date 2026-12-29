@@ -50,7 +50,8 @@ func sessionWhoseModificationEnds(t *testing.T, outcome modificationOutcome) *sm
 	t.Cleanup(func() { sendModificationRequest = send })
 
 	node := smf_context.NewDataPathNode()
-	node.UPF = &smf_context.UPF{NodeID: *smf_context.NewNodeID("127.0.0.1")}
+	node.UPF = smf_context.NewUPF(smf_context.NewNodeID("127.0.0.1"), nil)
+	t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID) })
 	node.DownLinkTunnel.PDR["default"] = &smf_context.PDR{FAR: &smf_context.FAR{}}
 
 	path := smf_context.NewDataPath()

@@ -96,3 +96,47 @@ func TestAModificationFollowsAUPFThatMoved(t *testing.T) {
 		t.Errorf("the UPF received a %s for SEID %#x, want a modification of the session it holds", got.MessageTypeName(), got.SEID())
 	}
 }
+
+// sessionOnUPFs is a session established on associated UPFs at ips, on one path in that order.
+func sessionOnUPFs(t *testing.T, ips ...string) *smf_context.SMContext {
+	t.Helper()
+	path := smf_context.NewDataPath()
+	path.Activated, path.IsDefaultPath = true, true
+	var last *smf_context.DataPathNode
+	for _, ip := range ips {
+		node := smf_context.NewDataPathNode()
+		node.UPF = smf_context.NewUPF(smf_context.NewNodeID(ip), nil)
+		t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID) })
+		node.UPF.UPFStatus = smf_context.AssociatedSetUpSuccess
+		if last == nil {
+			path.FirstDPNode = node
+		} else {
+			last.AddNext(node)
+			node.AddPrev(last)
+		}
+		last = node
+	}
+	smContext := smf_context.NewSMContext("imsi-208930000000195", 1)
+	t.Cleanup(func() { smf_context.RemoveSMContext(smContext.Ref) })
+	smContext.Tunnel = smf_context.NewUPTunnel()
+	smContext.Tunnel.AddDataPath(path)
+	smContext.AllocateLocalSEIDForDataPath(path)
+	for _, ip := range ips {
+		smContext.PFCPContext[ip].RemoteSEID = 7
+	}
+	return smContext
+}
+
+// The release of a session deletes it from every UPF of its path, not only the first.
+func TestAReleaseDeletesTheSessionFromEveryUPFOfThePath(t *testing.T) {
+	disableUpfAdapter(t)
+	ips := []string{"10.0.3.51", "10.0.3.52"}
+	smContext := sessionOnUPFs(t, ips...)
+
+	releaseTunnel(smContext)
+	for _, ip := range ips {
+		if !smContext.HasPendingUPF(ip) {
+			t.Errorf("no deletion is awaited from UPF[%s]", ip)
+		}
+	}
+}

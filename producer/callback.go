@@ -1809,13 +1809,9 @@ func forgetRemovedRules(smContext *smfContext.SMContext, pfcpParam *pfcpParam, f
 					if !freeIDs {
 						continue
 					}
-					if err := node.UPF.RemovePDR(pdr); err != nil {
-						smContext.SubPduSessLog.Warnf("returning PDR %d to the pool: %v", pdr.PDRID, err)
-					}
+					node.UPF.RemovePDR(pdr)
 					if pdr.FAR != nil && removedFAR[pdr.FAR] {
-						if err := node.UPF.RemoveFAR(pdr.FAR); err != nil {
-							smContext.SubPduSessLog.Warnf("returning FAR %d to the pool: %v", pdr.FAR.FARID, err)
-						}
+						node.UPF.RemoveFAR(pdr.FAR)
 					}
 				}
 			}

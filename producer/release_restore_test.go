@@ -78,7 +78,9 @@ func releasableSession(t *testing.T) *smf_context.SMContext {
 	sc.SMPolicyClient = Npcf_SMPolicyControl.NewAPIClient(cfg)
 
 	node := smf_context.NewDataPathNode()
-	node.UPF = &smf_context.UPF{NodeID: *smf_context.NewNodeID("10.0.1.5"), Port: 8805}
+	node.UPF = smf_context.NewUPF(smf_context.NewNodeID("10.0.1.5"), nil)
+	node.UPF.Port = 8805
+	t.Cleanup(func() { smf_context.RemoveUPFNodeByNodeID(node.UPF.NodeID) })
 	node.UpLinkTunnel.PDR["default"] = &smf_context.PDR{FAR: &smf_context.FAR{}}
 	sc.Tunnel = &smf_context.UPTunnel{DataPathPool: smf_context.DataPathPool{
 		1: &smf_context.DataPath{FirstDPNode: node, IsDefaultPath: true},
