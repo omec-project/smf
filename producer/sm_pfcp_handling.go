@@ -77,6 +77,10 @@ func SendPfcpSessionModifyReq(smContext *smf_context.SMContext, pfcpParam *pfcpP
 	case smf_context.SessionUpdateNotSent:
 		smContext.SubCtxLog.Debugln("PDUSessionSMContextUpdate, PFCP Session Modification not sent")
 		return fmt.Errorf("pfcp modification failure: %w", pfcp_message.ErrModificationNotSent)
+	default:
+		// Not an answer to this request: a release that reached the session meanwhile ends the wait with
+		// its own verdict. What the user plane made of the modification is not known.
+		return fmt.Errorf("pfcp modification failure: the wait for the answer was ended by verdict %v", PFCPResponseStatus)
 	}
 
 	return nil

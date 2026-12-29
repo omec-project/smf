@@ -146,8 +146,11 @@ func HandleSMPolicyUpdateNotify(eventData any) error {
 	// it start in the gap, and the two procedures would run at once.
 	if err := applyModificationLocked(smContext, policyUpdates); err != nil {
 		txn.Err = err
-		if errors.Is(err, ErrPfcpModifyFailed) {
+		switch {
+		case errors.Is(err, ErrPfcpModifyFailed):
 			txn.Rsp = policyNotifyErrRsp(err.Error())
+		case errors.Is(err, errSessionNotModifiable):
+			txn.Rsp = policyNotifyReleasingRsp(err.Error())
 		}
 		return err
 	}
@@ -1067,9 +1070,22 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	smContext.RuleExchangeOut = true
 	smContext.SMLock.Unlock()
 
-	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
+	err := sendPfcpSessionModifyReq(smContext, pfcpParam)
+
+	// A restoration can release the session while the request is out (markReleasedAndBuild), whatever the
+	// answer. Its tunnel, policy association and context went with it: nothing is to be put back or
+	// reported, and a Command sent now would reach the UE beside the Release Command.
+	smContext.SMLock.Lock()
+	if smContext.SMContextState == smfContext.SmStateRelease {
+		smContext.RuleExchangeOut = false
+		smContext.NwModificationPending = false
+		smContext.NwModificationUnsent = false
+		smContext.SMLock.Unlock()
+		return fmt.Errorf("%w: it was released while the user plane was being modified", errSessionNotModifiable)
+	}
+
+	if err != nil {
 		smContext.SubCtxLog.Errorf("PFCP session modify error: %v", err)
-		smContext.SMLock.Lock()
 		smContext.RuleExchangeOut = false
 		undoRequalified(pfcpParam)
 		takeBackUnapplied(smContext, pfcpParam, err)
@@ -1097,7 +1113,6 @@ func applyModificationLocked(smContext *smfContext.SMContext, update *qos.Policy
 	logger.PduSessLog.Infof("PFCP modify successful for UE [%s], PDU Session ID [%d]",
 		smContext.Supi, smContext.PDUSessionID)
 
-	smContext.SMLock.Lock()
 	smContext.RuleExchangeOut = false
 	// A session read back from the datastore can be withdrawing a rule an earlier start of the SMF
 	// allocated, whose identifiers this one may have given to a live session since; they are left
@@ -1536,6 +1551,11 @@ func restoreUserPlane(smContext *smfContext.SMContext, abandoned *qos.PolicyUpda
 	if err := sendPfcpSessionModifyReq(smContext, pfcpParam); err != nil {
 		smContext.SMLock.Lock()
 		smContext.RuleExchangeOut = false
+		if smContext.SMContextState == smfContext.SmStateRelease {
+			smContext.SMLock.Unlock()
+			smContext.SubPduSessLog.Infof("the session was released while its revert was out; nothing is left to put back")
+			return true
+		}
 		undoRequalified(pfcpParam)
 		// The rules the revert brings back are not at the user plane if it refused the revert or was
 		// never sent it; one that went unanswered may have created them.

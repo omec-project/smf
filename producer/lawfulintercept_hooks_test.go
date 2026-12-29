@@ -95,7 +95,7 @@ func TestARestorationReleaseReportsAndUntasks(t *testing.T) {
 	calls := captureLI(t)
 	sc := teardownSession(t)
 
-	n1n2Request, err := markReleasedAndBuild(sc, nil)
+	n1n2Request, _, err := markReleasedAndBuild(sc, nil)
 	if n1n2Request != nil {
 		util.CleanupMultipartTempFiles(n1n2Request)
 	}

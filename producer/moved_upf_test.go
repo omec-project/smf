@@ -160,3 +160,37 @@ func TestAReleaseDeletesTheSessionFromEveryUPFOfThePath(t *testing.T) {
 		}
 	}
 }
+
+// A session a restarted UPF would not take back is deleted from the UPFs that still hold it, and not from
+// the restarted one: the SEID it had there can be another session's.
+func TestAnUnrestorableSessionIsDeletedFromTheUPFsThatHoldIt(t *testing.T) {
+	disableUpfAdapter(t)
+	startSmfPfcpSocket(t)
+	ips := []string{"127.0.0.1", "127.0.0.2"} // the first restarts
+	smContext, upfConns := sessionOnUPFs(t, ips...)
+	smContext.PDUAddress = &smf_context.UeIpAddr{Ip: net.IPv4(10, 60, 0, 11), UpfProvided: true}
+	started := time.Now().Add(-time.Hour)
+	restarted := smContext.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
+	for node := restarted; node != nil; node = node.Next() {
+		node.UPF.RecoveryTimeStamp.RecoveryTimeStamp = started
+		smContext.PFCPContext[node.UPF.NodeID.Key()].AcknowledgedAtRecovery = started
+	}
+	restarted.UPF.RecoveryTimeStamp.RecoveryTimeStamp = time.Now()
+
+	if err := releaseOneSession(smContext, nil); err != nil {
+		t.Logf("telling the peers: %v", err)
+	}
+	if got := readPfcp(t, upfConns[1]); got.MessageType() != message.MsgTypeSessionDeletionRequest || got.SEID() != 2 {
+		t.Errorf("the UPF that still holds the session received a %s for SEID %#x, want its deletion", got.MessageTypeName(), got.SEID())
+	}
+	// The path's deletions are sent in order, so one for the restarted UPF would have been sent first.
+	if err := upfConns[0].SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := upfConns[0].ReadFromUDP(make([]byte, 4096)); err == nil {
+		t.Errorf("the restarted UPF was sent %d bytes, want nothing for the SEID it had before", n)
+	}
+	if smContext.HasPendingUPF(ips[0]) {
+		t.Error("a deletion is awaited from the restarted UPF")
+	}
+}

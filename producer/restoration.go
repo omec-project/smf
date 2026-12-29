@@ -1023,9 +1023,12 @@ var errRunSuperseded = errors.New("the run releasing the session was superseded 
 // pool and can panic on a malformed context, and releaseOneSession recovers -- so an un-deferred
 // unlock leaks the lock silently, and every later sweep then finds the session unexaminable. That
 // is not hypothetical: it happened while making this very change, and the sweep tests caught it.
-func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*models.N1N2MessageTransferRequest, error) {
+//
+// It returns the user planes the session is still to be deleted from (sendDeletions), also when the build
+// failed. The caller sends those once the lock is released.
+func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*models.N1N2MessageTransferRequest, []deletionTarget, error) {
 	if !tryLockFor(&smContext.SMLock, lockAcquireTimeout) {
-		return nil, errSessionBusy
+		return nil, nil, errSessionBusy
 	}
 	defer smContext.SMLock.Unlock()
 
@@ -1033,7 +1036,7 @@ func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*m
 	// it: a run superseded while it waited for this lock finds a session the later run has re-issued,
 	// which nothing below tells from one still to be released. A nil run is not asked.
 	if run != nil && run.isSuperseded() {
-		return nil, errRunSuperseded
+		return nil, nil, errRunSuperseded
 	}
 
 	// Both callers release sessions a sweep listed before the restoration waves, after the waves. One
@@ -1042,7 +1045,7 @@ func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*m
 	// replaced it. LocalPurged is kept, though both purge paths set SmStateRelease with it under this
 	// lock, as reissue keeps it: against a state written back over SmStateRelease.
 	if smContext.SMContextState == context.SmStateRelease || smContext.LocalPurged.Load() || smContext.SupersededByAnother() {
-		return nil, errSessionGone
+		return nil, nil, errSessionGone
 	}
 	// Nor one whose release already awaits the UE's answer under T3592's supervision: T3592 ends it,
 	// with the UE's Release Complete or a local release, and a one-off Command here would replace the
@@ -1050,7 +1053,7 @@ func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*m
 	// once sent. A release T3592 does not supervise -- disabled by configuration -- has nothing to
 	// end it, and is released here as any other.
 	if enabled, _ := context.EffectiveT3592(t3592Config()); smContext.NwReleasePending && enabled {
-		return nil, errSessionReleasing
+		return nil, nil, errSessionReleasing
 	}
 
 	// Lawful Interception IRI-POI: the session ends here, whether the restarted UPF would not take
@@ -1065,7 +1068,20 @@ func markReleasedAndBuild(smContext *context.SMContext, run *restorationRun) (*m
 	// RemoveSMContext, because this function already holds smContext.SMLock above and the lock
 	// is not reentrant.
 	context.RemoveSMContextLocked(smContext)
-	return buildReleaseCommandForUE(smContext)
+	n1n2Request, err := buildReleaseCommandForUE(smContext)
+
+	// The rules' identifiers go back to their UPFs' pools, which nothing does once the context is gone, and
+	// the session is deleted from the UPFs that still hold it. Not from the restarted one, which lost it and
+	// may have given its SEID to another session.
+	targets, _ := takeDownTunnel(smContext, true)
+
+	// A modification or revert whose request is out waits for an answer that no longer finds the session,
+	// which has left the SEID index. Its wait is ended here, and its sender finds the session released.
+	if smContext.RuleExchangeOut {
+		smContext.QueuePFCPVerdict(context.SessionReleaseSuccess)
+	}
+
+	return n1n2Request, targets, err
 }
 
 // deleteSmPolicy terminates the policy association with SMLock held, as the ordinary release path
@@ -1082,7 +1098,12 @@ func deleteSmPolicy(smContext *context.SMContext) error {
 }
 
 func releaseUnrestorableSession(smContext *context.SMContext, run *restorationRun) error {
-	n1n2Request, buildErr := markReleasedAndBuild(smContext, run)
+	n1n2Request, targets, buildErr := markReleasedAndBuild(smContext, run)
+
+	// Last, and whatever happens to the rest: the tunnel is gone from the session, so nothing deletes it from
+	// those user planes later. Not under SMLock, which the UE's next establishment of the session takes, and
+	// not ahead of the peers, whom a user plane that does not answer would keep waiting.
+	defer func() { sendDeletions(smContext, targets) }()
 
 	// Cleaned up whether or not the build succeeded: a build that failed part-way has already staged
 	// the payloads it got through, and the request is returned for exactly that reason.
