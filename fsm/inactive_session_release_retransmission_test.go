@@ -201,10 +201,9 @@ func releaseRequestTxn(t *testing.T, sm *smf_context.SMContext, pduSessionID int
 }
 
 // singleUpfTunnel builds the minimal UPTunnel releaseTunnel can walk without a network: one
-// DataPathNode with real (non-nil) UpLink/DownLinkTunnel structs (NewDataPathNode, required or
-// DeactivateTunnelAndPDR nil-derefs on them) but empty PDR maps, so deactivation has nothing to
-// do and no PFCP session deletion is actually sent (GetUPFID fails harmlessly: this UPF is not
-// registered in the global UserPlaneInformation pool).
+// DataPathNode with UpLink/DownLinkTunnel structs (NewDataPathNode) but empty PDR maps, so
+// deactivation has nothing to do and no PFCP session deletion is actually sent (GetUPFID fails
+// harmlessly: this UPF is not registered in the global UserPlaneInformation pool).
 func singleUpfTunnel(nodeIP string) *smf_context.UPTunnel {
 	node := smf_context.NewDataPathNode()
 	node.UPF = &smf_context.UPF{NodeID: *smf_context.NewNodeID(nodeIP)}

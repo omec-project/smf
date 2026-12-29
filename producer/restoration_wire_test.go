@@ -206,7 +206,7 @@ func readPfcp(t *testing.T, conn *net.UDPConn) message.Message {
 	buf := make([]byte, 4096)
 	n, _, err := conn.ReadFromUDP(buf)
 	if err != nil {
-		t.Fatalf("the restarted UPF received nothing: %v", err)
+		t.Fatalf("the UPF at %s received nothing: %v", conn.LocalAddr(), err)
 	}
 	msg, err := message.Parse(buf[:n])
 	if err != nil {
