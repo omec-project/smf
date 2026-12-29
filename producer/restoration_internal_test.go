@@ -702,9 +702,10 @@ func TestReissueLeavesTheVerdictOfAnAwaitedModification(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		await func(*context.SMContext)
+		want  reissueOutcome
 	}{
-		{"modification", func(sm *context.SMContext) { sm.SMContextState = context.SmStatePfcpModify }},
-		{"revert", func(sm *context.SMContext) { sm.RevertOwed.Store(true) }},
+		{"modification", func(sm *context.SMContext) { sm.SMContextState = context.SmStatePfcpModify }, reissueSent},
+		{"revert", func(sm *context.SMContext) { sm.RevertOwed.Store(true) }, reissueDeferred},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			nodeIP := "10.30.0.61"

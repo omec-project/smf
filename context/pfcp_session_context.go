@@ -48,6 +48,54 @@ type PFCPSessionContext struct {
 	AcknowledgedAtRecovery time.Time
 }
 
+// PendingWithdrawal is rules that UPF was sent and is to remove. Their identifiers stay allocated until it
+// has: given to another rule of the session, they would name both.
+//
+// It is stored with the session: a UPF that retains its sessions when a restarted SMF associates with it
+// again still holds the rules (TS 29.244 clause 6.2.6.2.2).
+type PendingWithdrawal struct {
+	// UPF is nil in a record read back from the datastore until HeldBy finds it by NodeID.
+	UPF    *UPF   `json:"-"`
+	NodeID NodeID `json:"nodeID"`
+	PDRs   []*PDR `json:"pdrs"`
+	FARs   []*FAR `json:"fars"`
+	QERs   []*QER `json:"qers"`
+
+	// Unasked is true until the UPF has first been asked, or found unreachable. No modification of the
+	// session starts before then. Attempts is how many requests have been sent, and RetryWaiting is true
+	// while a timer is to queue the next. None is stored: no timer survives a restart, which starts the
+	// attempts afresh, and GetSMContext sets Unasked again as it has the withdrawal resumed.
+	Unasked      bool `json:"-"`
+	Attempts     int  `json:"-"`
+	RetryWaiting bool `json:"-"`
+}
+
+// HeldBy returns the UPF that holds the rules, or nil if this SMF does not know it.
+func (withdrawal *PendingWithdrawal) HeldBy() *UPF {
+	if withdrawal.UPF == nil {
+		withdrawal.UPF = RetrieveUPFNodeByNodeID(withdrawal.NodeID)
+	}
+	return withdrawal.UPF
+}
+
+// ReturnIdentifiers returns the identifiers of the withdrawn rules to their UPF's pools, once the UPF no
+// longer holds them. Those of a record read back from the datastore are not in the pools of this process,
+// which leave them alone.
+func (withdrawal *PendingWithdrawal) ReturnIdentifiers() {
+	if withdrawal.UPF == nil {
+		return
+	}
+	for _, pdr := range withdrawal.PDRs {
+		withdrawal.UPF.RemovePDR(pdr)
+	}
+	for _, far := range withdrawal.FARs {
+		withdrawal.UPF.RemoveFAR(far)
+	}
+	for _, qer := range withdrawal.QERs {
+		withdrawal.UPF.RemoveQER(qer)
+	}
+}
+
 func (pfcpSessionContext *PFCPSessionContext) String() string {
 	var str strings.Builder
 	for pdrID, pdr := range pfcpSessionContext.PDRs {

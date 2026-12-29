@@ -17,6 +17,7 @@ import (
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
 	"github.com/omec-project/smf/context"
+	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/util"
@@ -59,9 +60,9 @@ var associationWaitTimeout = 60 * time.Second
 var enumerationWindow = 30 * time.Second
 
 // ruleExchangeWaitTimeout bounds how long a run comes back to a session whose policy update has a
-// PFCP request out, from when it first found it so. The native transport ends such an exchange within
-// its retries, about ten seconds, so there the bound is met only by an exchange that is stuck. The
-// adapter's POST has a 30 s timeout of its own, so there a hung POST can meet it.
+// PFCP request out, or a revert owed, from when it first found it so. The native transport ends such an
+// exchange within its retries, about ten seconds, so there the bound is met only by an exchange that is
+// stuck. The adapter's POST has a 30 s timeout of its own, so there a hung POST can meet it.
 var ruleExchangeWaitTimeout = 30 * time.Second
 
 // lockAcquireTimeout bounds how long restoration waits for one session's lock. Long enough to ride
@@ -370,7 +371,7 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 				// noticed once. One found busy when the run comes back is still waited for: an accepted
 				// update goes on to hold the lock while its Command is handed to the AMF.
 				if !waited {
-					smContext.SubPfcpLog.Infof("a policy update's PFCP exchange is out; restoring the session once it is over")
+					smContext.SubPfcpLog.Infof("%s; restoring the session once it is over", deferredFor(smContext))
 					waitUntil[smContext] = time.Now().Add(ruleExchangeWaitTimeout)
 				}
 				if time.Now().Before(waitUntil[smContext]) {
@@ -378,9 +379,14 @@ func restoreSessions(nodeID context.NodeID, nodeIP string, run *restorationRun) 
 					deferred++
 					continue
 				}
-				smContext.SubPfcpLog.Errorf("a policy update kept the session from being restored for %s; it is "+
-					"left unrestored on UPF[%s]", ruleExchangeWaitTimeout, nodeIP)
+				smContext.SubPfcpLog.Errorf("%s, and has kept the session from being restored for %s; it is "+
+					"left unrestored on UPF[%s]", deferredFor(smContext), ruleExchangeWaitTimeout, nodeIP)
 				unknown++
+			case outcome == reissueUnsettled:
+				// The node holds none of its rules, and is not to be sent them. Released with the
+				// sessions this run could not restore, rather than left with no user plane. That
+				// release sends this node no PFCP deletion: its old SEID could name another session by now.
+				unrestored = append(unrestored, smContext)
 			case unsupervisedRelease(smContext):
 				// Not restored, and with no T3592 to end it: released with the sessions this run
 				// could not restore, rather than left in the pool with no user plane.
@@ -515,11 +521,20 @@ func unsupervisedRelease(smContext *context.SMContext) bool {
 type reissueOutcome int
 
 const (
-	reissueSkipped  reissueOutcome = iota // not to be restored
-	reissueBusy                           // its lock was not to be had; only a deferred session is tried again
-	reissueSent                           // its establishment was sent
-	reissueDeferred                       // a policy update's PFCP exchange is out; to be tried again after it
+	reissueSkipped   reissueOutcome = iota // not to be restored
+	reissueBusy                            // its lock was not to be had; only a deferred session is tried again
+	reissueSent                            // its establishment was sent
+	reissueDeferred                        // a PFCP exchange is out, or a revert owed; to be tried again after it
+	reissueUnsettled                       // it cannot be re-established as its UE was told; to be released
 )
+
+// deferredFor says what a deferred session is waiting for, for the log.
+func deferredFor(smContext *context.SMContext) string {
+	if smContext.RevertOwed.Load() {
+		return "a revert of its last modification is owed"
+	}
+	return "a PFCP exchange is out"
+}
 
 // reissue clears the remote session identifier for this node and re-runs the ordinary activation.
 // Clearing it is what makes that path send an establishment rather than a modification, which is
@@ -545,6 +560,7 @@ func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome
 		}
 	}
 	defer release()
+	settled := false
 
 	pfcpContext, stillAnchored := smContext.PFCPSessionOn(nodeID)
 	if !stillAnchored {
@@ -580,8 +596,36 @@ func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome
 	// establishment, or the modification SendPFCPRules sends the session's other user planes, could
 	// install rules that the answer then takes back: the user plane would enforce them with the SMF
 	// holding no record to withdraw them by. The run tries the session again once the exchange is over.
-	if smContext.RuleExchangeOut {
+	//
+	// Nor while a revert is owed, which it is from the abandonment, before the revert is built: the
+	// abandoned rules are still in the tunnels, so the establishment would install them again. A revert
+	// addressed to this node then fails, since the node no longer knows the session (TS 29.244 clause
+	// 6.3.3.3), and is settled below.
+	if smContext.RuleExchangeOut || smContext.RevertOwed.Load() {
 		return reissueDeferred
+	}
+
+	// The node lost the rules it was still to remove, too.
+	pending := len(smContext.PendingWithdrawals)
+	forgetWithdrawalsLocked(smContext, func(withdrawal *context.PendingWithdrawal) bool {
+		return withdrawal.NodeID.Equal(nodeID)
+	})
+	forgotten := len(smContext.PendingWithdrawals) < pending
+
+	// A revert that failed on this node, before its restart or because of it, left the abandoned rules in
+	// its tunnels. Settling it resets PendingUPF, so not under a modification that is awaited.
+	//
+	// One that failed on another node is no reason to wait: this node's tunnels hold the committed policy
+	// (takeOffOtherNodesLocked), and no later run would come back for the session.
+	if revertFailedOn(smContext, nodeID) {
+		if smContext.CurrentState() == context.SmStatePfcpModify {
+			return reissueDeferred
+		}
+		if err := settleFailedRevertLocked(smContext); err != nil {
+			smContext.SubPfcpLog.Errorf("the revert that failed on UPF[%s] could not be applied, and the session is not restored with the parameters it was to undo: %v", nodeID.Key(), err)
+			return reissueUnsettled
+		}
+		settled = true
 	}
 
 	// Take back the response to the last establishment this restoration issued, in case one slipped
@@ -601,10 +645,10 @@ func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome
 	// Sessions still being established (RemoteSEID==0 and not ClearedByRestoration) are excluded from
 	// enumeration, so we should not steal a response that a first-time establishment is awaiting.
 	//
-	// Nor while a modification or a revert is awaited. A verdict is queued only for the request a
-	// session waits on, so what the channel holds then is that request's answer, queued before its
-	// waiter has read it: taken here, the waiter waits for good.
-	if smContext.CurrentState() != context.SmStatePfcpModify && !smContext.RevertOwed.Load() {
+	// Nor while a modification is awaited. A verdict is queued only for the request a session waits on,
+	// so what the channel holds then is that request's answer, queued before its waiter has read it:
+	// taken here, the waiter waits for good. A session awaiting a revert was deferred above.
+	if smContext.CurrentState() != context.SmStatePfcpModify {
 		select {
 		case <-smContext.SBIPFCPCommunicationChan:
 			smContext.SubPfcpLog.Debugf("discarded an unconsumed PFCP response from an earlier restoration")
@@ -628,7 +672,26 @@ func reissue(smContext *context.SMContext, nodeID context.NodeID) reissueOutcome
 	// can happen outside the lock, and it cannot be reached in a deployment that has the adapter
 	// disabled.
 	SendPFCPRules(smContext)
+
+	// The stored copy is the one the failed revert left, with the abandoned rules and possibly in the state
+	// that handles no release, or still names the withdrawals forgotten above. This is no transaction, which
+	// would store the session when it ends. On a goroutine of its own, since the store waits for the lock
+	// held here, and the run waits for none.
+	if (settled || forgotten) && factory.SmfConfig.Configuration.EnableDbStore {
+		restorationGoroutines.Go(func() { storeSmContext(smContext) })
+	}
 	return reissueSent
+}
+
+// revertFailedOn reports whether a revert failed on nodeID: the first node of the default path, which is
+// the one a modification is sent to (SendPfcpSessionModifyReq). A path no longer activated is one being
+// released, and is not re-installed. The caller holds SMLock.
+func revertFailedOn(smContext *context.SMContext, nodeID context.NodeID) bool {
+	if smContext.FailedRevert == nil {
+		return false
+	}
+	defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
+	return defaultPath != nil && defaultPath.Activated && isOn(defaultPath.FirstDPNode, nodeID)
 }
 
 // isOn reports whether node is on the UPF configured as nodeID.

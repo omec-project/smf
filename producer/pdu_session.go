@@ -1035,6 +1035,8 @@ func takeDownTunnel(smContext *smf_context.SMContext, onlyHolders bool) (targets
 	// goes through the locked helper rather than the field directly.
 	smContext.ResetPendingUPF(pendingUPF)
 	smContext.Tunnel = nil
+	// Deleting the session from a UPF removes these with it.
+	forgetWithdrawalsLocked(smContext, func(*smf_context.PendingWithdrawal) bool { return true })
 
 	return targets, true
 }

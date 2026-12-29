@@ -1999,6 +1999,87 @@ func TestStoredRefsWithReleasePending(t *testing.T) {
 	}
 }
 
+// The sessions whose withdrawals are resumed at start are those this instance stored with any. The write
+// path merges a document into the stored one, so a session left without any is written as such.
+func TestStoredRefsWithWithdrawalsPending(t *testing.T) {
+	db := withStore(t)
+	sm := &context.SMContext{
+		Ref: "urn:uuid:withdrawal", WithdrawalOwner: releaseOwnerUnderTest,
+		PendingWithdrawals: []*context.PendingWithdrawal{{NodeID: *context.NewNodeID("10.0.0.88"), PDRs: []*context.PDR{{PDRID: 3}}}},
+	}
+	for _, want := range [][]string{{sm.Ref}, {}} {
+		context.StoreSmContextInDB(sm)
+		refs, err := context.StoredRefsWithWithdrawalsPending(releaseOwnerUnderTest)
+		if err != nil {
+			t.Fatalf("StoredRefsWithWithdrawalsPending returned %v", err)
+		}
+		if !slices.Equal(refs, want) {
+			t.Errorf("with %d withdrawals pending, refs = %v, want %v", len(sm.PendingWithdrawals), refs, want)
+		}
+		doc, err := db.RestfulAPIGetOne(context.SmContextDataColl, bson.M{refKey: sm.Ref})
+		if err != nil {
+			t.Fatalf("RestfulAPIGetOne returned %v", err)
+		}
+		if stored, _ := doc["pendingWithdrawals"].([]any); len(stored) != len(sm.PendingWithdrawals) {
+			t.Errorf("%d withdrawals are stored, want %d", len(stored), len(sm.PendingWithdrawals))
+		}
+		sm.PendingWithdrawals, sm.WithdrawalOwner = nil, ""
+	}
+}
+
+// A session read back with a withdrawal pending holds modifications off until the UPF has been asked, from
+// before anything can find it, whichever instance recorded the withdrawal. One that has ended is stored as
+// such by the task that ended it, so that a later restart does not repeat it.
+func TestReadingASessionBackResumesItsWithdrawals(t *testing.T) {
+	db := withStore(t)
+	upf := context.NewUPF(context.NewNodeID("10.99.0.88"), nil)
+	t.Cleanup(func() { context.RemoveUPFNodeByNodeID(upf.NodeID) })
+	// Associated without having retained its sessions, so that it no longer holds the rules.
+	upf.UPFStatus = context.AssociatedSetUpSuccess
+	const supi = "imsi-208930018809088"
+	session := stored(t, db, supi, storedOpts{seid: 9588, upf: upf})
+	t.Cleanup(func() { context.RemoveSMContext(session.Ref) })
+	byRef := bson.M{refKey: session.Ref}
+	if _, err := db.RestfulAPIPost(context.SmContextDataColl, byRef, map[string]any{
+		"withdrawalOwner":    "another-instance",
+		"pendingWithdrawals": []*context.PendingWithdrawal{{NodeID: upf.NodeID, PDRs: []*context.PDR{{PDRID: 3}}}},
+	}); err != nil {
+		t.Fatalf("RestfulAPIPost returned %v", err)
+	}
+
+	resume := context.WithdrawRestored
+	t.Cleanup(func() { context.WithdrawRestored = resume })
+	resumed := 0
+	context.WithdrawRestored = func(sm *context.SMContext) {
+		resumed++
+		if len(sm.PendingWithdrawals) != 1 || !sm.PendingWithdrawals[0].Unasked {
+			t.Error("the session was published without holding modifications off for the withdrawal")
+		}
+		resume(sm)
+	}
+	restored := context.GetSMContext(session.Ref)
+	if restored == nil || resumed != 1 {
+		t.Fatalf("the withdrawal of the session read back was resumed %d times, want once", resumed)
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		doc, err := db.RestfulAPIGetOne(context.SmContextDataColl, byRef)
+		if err != nil {
+			t.Fatalf("RestfulAPIGetOne returned %v", err)
+		}
+		pending, _ := doc["pendingWithdrawals"].([]any)
+		restored.SMTxnBusLock.Lock()
+		idle := restored.ActiveTxn == nil
+		restored.SMTxnBusLock.Unlock()
+		if len(pending) == 0 && doc["withdrawalOwner"] == "" && idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d withdrawals are still stored, as %v's, after the last one ended", len(pending), doc["withdrawalOwner"])
+		}
+	}
+}
+
 // The owner identity is HOSTNAME, or the system's host name where the environment does not set it.
 func TestReleaseOwnerIDFallsBackToTheSystemHostName(t *testing.T) {
 	t.Setenv("HOSTNAME", releaseOwnerUnderTest)

@@ -357,10 +357,12 @@ func (smf *SMF) Start() {
 	udp.Run(pfcp.Dispatch)
 	time.Sleep(1000 * time.Millisecond)
 
-	// After the PFCP server runs: a release that T3592 aborts deletes the session on its user plane.
+	// After the PFCP server runs: a release that T3592 aborts deletes the session on its user plane, and a
+	// withdrawal removes rules there.
 	// In the background, since a session's first Command can wait on AMF discovery.
 	if factory.SmfConfig.Configuration.EnableDbStore {
 		go producer.ResumeStoredReleases()
+		go producer.ResumeStoredWithdrawals()
 	}
 
 	HTTPAddr := fmt.Sprintf("%s:%d", smfSelf.BindingIPv4, smfSelf.SBIPort)
