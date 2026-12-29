@@ -1042,10 +1042,16 @@ func takeDownTunnel(smContext *smf_context.SMContext, onlyHolders bool) (targets
 // sendDeletions deletes the session from the UPFs takeDownTunnel returned. It does not need SMLock, and a
 // caller that can release it first should: through the UPF adapter each request is an HTTP exchange, bounded
 // only by its 30 s timeout.
+//
+// A deletion that fails is logged and not returned, as it is no failure of the release: the session has ended
+// here, and what it leaves is stale rules on a UPF still running, not a session to release again. The send
+// counts it in the N4 message statistics. Over UDP the failure is not known here at all: the request is
+// retransmitted, and given up on, after the send has returned (TS 29.244 clause 6.4).
 func sendDeletions(smContext *smf_context.SMContext, targets []deletionTarget) {
 	for _, target := range targets {
 		if err := pfcp_message.SendPfcpSessionDeletionRequest(target.nodeID, smContext, target.port); err != nil {
-			smContext.SubPduSessLog.Errorf("releaseTunnel, send PFCP session deletion request failed: %v", err)
+			smContext.SubPduSessLog.Errorf("PFCP session deletion request to UPF[%s] failed; the UPF may still hold the session's rules: %v",
+				target.nodeID.Key(), err)
 		}
 	}
 }
