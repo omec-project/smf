@@ -7,11 +7,16 @@
 package context
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/omec-project/nas/v2/nasConvert"
 	"github.com/omec-project/nas/v2/nasMessage"
 )
+
+// ErrUnknownPDUSessionType refuses a PDU session type that is not an IP one, which the SMF does not
+// support: the UE is given 5GSM cause #28 (TS 24.501 clause 6.4.1.4.1).
+var ErrUnknownPDUSessionType = errors.New("unknown PDU session type")
 
 func (smContext *SMContext) HandlePDUSessionEstablishmentRequest(req *nasMessage.PDUSessionEstablishmentRequest) error {
 	// Retrieve PDUSessionID
@@ -24,19 +29,22 @@ func (smContext *SMContext) HandlePDUSessionEstablishmentRequest(req *nasMessage
 	if req.PDUSessionType != nil {
 		requestedPDUSessionType := req.GetPDUSessionTypeValue()
 		if err := smContext.isAllowedPDUSessionType(requestedPDUSessionType); err != nil {
+			if requestedPDUSessionType == nasMessage.PDUSessionTypeEthernet || requestedPDUSessionType == nasMessage.PDUSessionTypeUnstructured {
+				err = fmt.Errorf("%w: %w", ErrUnknownPDUSessionType, err)
+			}
 			smContext.SubCtxLog.Errorf("%s", err)
 			return err
 		}
 	} else {
 		// Set to default supported PDU Session Type
 		switch SMF_Self().SupportedPDUSessionType {
-		case "IPv4":
+		case IPV4:
 			smContext.SelectedPDUSessionType = nasMessage.PDUSessionTypeIPv4
-		case "IPv6":
+		case IPV6:
 			smContext.SelectedPDUSessionType = nasMessage.PDUSessionTypeIPv6
-		case "IPv4v6":
+		case IPV4V6:
 			smContext.SelectedPDUSessionType = nasMessage.PDUSessionTypeIPv4IPv6
-		case "Ethernet":
+		case ETHERNET:
 			smContext.SelectedPDUSessionType = nasMessage.PDUSessionTypeEthernet
 		default:
 			smContext.SelectedPDUSessionType = nasMessage.PDUSessionTypeIPv4

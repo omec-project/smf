@@ -1529,23 +1529,28 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 
 	supportedPDUSessionType := SMF_Self().SupportedPDUSessionType
 	switch supportedPDUSessionType {
-	case "IPv4":
+	case IPV4:
 		if !allowIPv4 {
 			return fmt.Errorf("no SupportedPDUSessionType[%q] in DNN[%s] configuration", supportedPDUSessionType, smContext.Dnn)
 		}
-	case "IPv6":
+	case IPV6:
 		if !allowIPv6 {
 			return fmt.Errorf("no SupportedPDUSessionType[%q] in DNN[%s] configuration", supportedPDUSessionType, smContext.Dnn)
 		}
-	case "IPv4v6":
+	case IPV4V6:
 		if !allowIPv4 && !allowIPv6 {
 			return fmt.Errorf("no SupportedPDUSessionType[%q] in DNN[%s] configuration", supportedPDUSessionType, smContext.Dnn)
 		}
-	case "Ethernet":
+	case ETHERNET:
 		if !allowEthernet {
 			return fmt.Errorf("no SupportedPDUSessionType[%q] in DNN[%s] configuration", supportedPDUSessionType, smContext.Dnn)
 		}
 	}
+
+	// What the subscription allows is offered only as far as the SMF supports it.
+	allowIPv4 = allowIPv4 && (supportedPDUSessionType == IPV4 || supportedPDUSessionType == IPV4V6)
+	allowIPv6 = allowIPv6 && (supportedPDUSessionType == IPV6 || supportedPDUSessionType == IPV4V6)
+	allowEthernet = allowEthernet && supportedPDUSessionType == ETHERNET
 
 	smContext.EstAcceptCause5gSMValue = 0
 	switch nasconv.PDUSessionTypeToModels(requestedPDUSessionType) {
@@ -1553,13 +1558,13 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 		if allowIPv4 {
 			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV4)
 		} else {
-			return fmt.Errorf("PduSessionType_IPV4 is not allowed in DNN[%s] configuration", smContext.Dnn)
+			return fmt.Errorf("PduSessionType_IPV4 is not supported or not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
 	case models.PDUSESSIONTYPE_IPV6:
 		if allowIPv6 {
 			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV6)
 		} else {
-			return fmt.Errorf("PduSessionType_IPV6 is not allowed in DNN[%s] configuration", smContext.Dnn)
+			return fmt.Errorf("PduSessionType_IPV6 is not supported or not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
 	case models.PDUSESSIONTYPE_IPV4_V6:
 		if allowIPv4 && allowIPv6 {
@@ -1571,13 +1576,13 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV6)
 			smContext.EstAcceptCause5gSMValue = nasMessage.Cause5GSMPDUSessionTypeIPv6OnlyAllowed
 		} else {
-			return fmt.Errorf("PduSessionType_IPV4_V6 is not allowed in DNN[%s] configuration", smContext.Dnn)
+			return fmt.Errorf("PduSessionType_IPV4_V6 is not supported or not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
 	case models.PDUSESSIONTYPE_ETHERNET:
 		if allowEthernet {
 			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_ETHERNET)
 		} else {
-			return fmt.Errorf("PduSessionType_ETHERNET is not allowed in DNN[%s] configuration", smContext.Dnn)
+			return fmt.Errorf("PduSessionType_ETHERNET is not supported or not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
 	case models.PDUSESSIONTYPE_UNSTRUCTURED:
 		smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_UNSTRUCTURED)

@@ -940,7 +940,7 @@ func TestUnsuccessfulProcedureCauseMatchesTheReject(t *testing.T) {
 	keys := []string{
 		"DnnNotSupported", "UDMDiscoveryFailure", "IpAllocError",
 		"SubscriptionDataFetchError", "SubscriptionDataLenError",
-		"PDUSessionTypeIPv4OnlyAllowed", "PCFDiscoveryFailure", "PCFPolicyCreateFailure",
+		"PDUSessionTypeIPv4OnlyAllowed", "UnknownPDUSessionType", "PCFDiscoveryFailure", "PCFPolicyCreateFailure",
 		"UPFDataPathError", "InsufficientResourceSliceDnn", "AMFDiscoveryFailure",
 		"InvalidPDUSessionIdentity",
 	}

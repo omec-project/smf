@@ -49,7 +49,7 @@ var (
 		"The request cannot be provided due to failure in applying SM policy.", utils.CauseRequestRejected)
 	SMContextNotFound          = NewExtProblemDetailsNotFound("Resource Not Found", "SMContext Ref is not found")
 	PduSessionTypeNotSupported = NewExtProblemDetailsWithCause("PduSession Type Not Supported", http.StatusForbidden,
-		"Unstructured PDU Type is not Supported.", utils.CauseRequestRejected)
+		"The requested PDU session type is not supported.", utils.CauseRequestRejected)
 )
 
 var ErrorType = map[string]models.ExtProblemDetails{
@@ -66,6 +66,7 @@ var ErrorType = map[string]models.ExtProblemDetails{
 	"ApplySMPolicyFailure":          ApplySMPolicyFailure,
 	"AMFDiscoveryFailure":           AMFDiscoveryFailure,
 	"PDUSessionTypeIPv4OnlyAllowed": PduSessionTypeNotSupported,
+	"UnknownPDUSessionType":         PduSessionTypeNotSupported,
 }
 
 // NewExtProblemDetails creates an ExtProblemDetails with basic fields
@@ -120,6 +121,7 @@ var ErrorCause = map[string]uint8{
 	"ApplySMPolicyFailure":          nasMessage.Cause5GSMRequestRejectedUnspecified,
 	"AMFDiscoveryFailure":           nasMessage.Cause5GSMRequestRejectedUnspecified,
 	"PDUSessionTypeIPv4OnlyAllowed": nasMessage.Cause5GSMPDUSessionTypeIPv4OnlyAllowed,
+	"UnknownPDUSessionType":         nasMessage.Cause5GSMUnknownPDUSessionType,
 	"InvalidPDUSessionIdentity":     nasMessage.Cause5GSMInvalidPDUSessionIdentity,
 	// Refusing a UE-requested PDU session modification. #32 is chosen over a generic rejection
 	// because TS 24.501 subclause 6.4.2.4.3 item a makes the UE back off on its own for #32 and

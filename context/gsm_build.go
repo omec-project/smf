@@ -133,8 +133,9 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 			}
 		}
 
-		// IPv6 DNS
-		if smContext.ProtocolConfigurationOptions.DNSIPv6Request {
+		// IPv6 DNS. Sessions are IPv4-only for now and no IPv6 DNS server is configured, so the
+		// request goes unanswered until DNS.IPv6Addr is set.
+		if smContext.ProtocolConfigurationOptions.DNSIPv6Request && smContext.DNNInfo.DNS.IPv6Addr != nil {
 			err := protocolConfigurationOptions.AddDNSServerIPv6Address(smContext.DNNInfo.DNS.IPv6Addr)
 			if err != nil {
 				smContext.SubGsmLog.Warnln("error while adding DNS IPv6 Addr:", err)
