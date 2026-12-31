@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/omec-project/openapi/v2/nfConfigApi"
 	nrfCache "github.com/omec-project/openapi/v2/nrfcache"
 	"github.com/omec-project/openapi/v2/nrfclient"
+	"github.com/omec-project/openapi/v2/utils"
 	smfContext "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
@@ -461,9 +463,10 @@ func SendNFDiscoveryServingAMF(smContext *smfContext.SMContext) (*models.Problem
 }
 
 // SendN1N2TransferWithRediscovery sends an N1N2MessageTransfer request using the
-// SMContext's CommunicationClient. If the request fails (including timeout), it
-// queries NRF directly (bypassing the cache) and tries every other AMF candidate
-// until one succeeds. This handles the case where NRF has multiple stale
+// SMContext's CommunicationClient. If the request gets no HTTP answer (including a
+// timeout), or the AMF does not have the UE's context, it queries NRF directly (bypassing
+// the cache) and tries the AMF candidates in turn until one accepts the transfer or
+// refuses it. A candidate that does not have the UE's context is passed over. This handles the case where NRF has multiple stale
 // registrations left behind by prior AMF pod restarts.
 func SendN1N2TransferWithRediscovery(ctx context.Context, smContext *smfContext.SMContext,
 	n1n2Request *models.N1N2MessageTransferRequest,
@@ -473,9 +476,9 @@ func SendN1N2TransferWithRediscovery(ctx context.Context, smContext *smfContext.
 }
 
 // SendN1N2TransferCountingSends is SendN1N2TransferWithRediscovery, reporting as well how many
-// transfers it sent. More than one means a transfer that got no HTTP answer was retried against
-// another AMF, and the one that got no answer may still have been delivered: the UE can then hold
-// two copies of the same message.
+// transfers it sent. More than one means a transfer that got no HTTP answer, or that reached an AMF
+// without the UE's context, was retried. One that got no answer may still have been delivered: the UE
+// can then hold two copies of the same message.
 func SendN1N2TransferCountingSends(ctx context.Context, smContext *smfContext.SMContext,
 	n1n2Request *models.N1N2MessageTransferRequest,
 ) (*models.N1N2MessageTransferRspData, int, error) {
@@ -514,9 +517,10 @@ func SendN1N2TransferCountingSends(ctx context.Context, smContext *smfContext.SM
 		committed = true
 		return rspData, 1, nil
 	}
-	// Only re-discover on transport-level failures (no HTTP response). An HTTP error
-	// from a reachable AMF, or a cancelled caller context, must not trigger retries
-	// against other AMFs (would risk duplicate N1/N2 delivery / ignore cancellation).
+	// Only re-discover on transport-level failures (no HTTP response) and when the AMF does
+	// not have the UE. Any other HTTP error from a reachable AMF, or a cancelled caller
+	// context, must not trigger retries against other AMFs (would risk duplicate N1/N2
+	// delivery / ignore cancellation).
 	if !shouldRediscoverAMF(ctx, err) {
 		return rspData, 1, err
 	}
@@ -534,14 +538,26 @@ func SendN1N2TransferCountingSends(ctx context.Context, smContext *smfContext.SM
 		return nil, 1, fmt.Errorf("N1N2Transfer failed and AMF re-discovery failed: %w", errors.Join(err, discErr))
 	}
 
+	// An AMF that answered that it does not have the UE would answer the same again.
+	endpointWithoutUe := ""
+	if isUeContextNotFound(err) {
+		endpointWithoutUe = amfCommunicationEndpoint(&smContext.AMFProfile)
+	}
+
 	attempted := 0
 	for _, candidate := range orderAmfCandidates(candidates, smContext.ServingNfId) {
 		if ctx.Err() != nil {
 			return nil, 1 + attempted, fmt.Errorf("N1N2Transfer aborted during AMF re-discovery: %w", ctx.Err())
 		}
+		if endpointWithoutUe != "" && amfCommunicationEndpoint(&candidate) == endpointWithoutUe {
+			continue
+		}
 		if useErr := useAmfProfile(smContext, candidate); useErr != nil {
 			smContext.SubPduSessLog.Warnf("AMF candidate %s unusable: %v", candidate.GetNfInstanceId(), useErr)
 			continue
+		}
+		if reopenErr := reopenN1N2Payloads(n1n2Request); reopenErr != nil {
+			return nil, 1 + attempted, fmt.Errorf("N1N2Transfer retry aborted: %w", reopenErr)
 		}
 		attempted++
 		smContext.SubPduSessLog.Infof("AMF re-discovery retry %d: trying NfInstanceId %s", attempted, candidate.GetNfInstanceId())
@@ -552,6 +568,11 @@ func SendN1N2TransferCountingSends(ctx context.Context, smContext *smfContext.SM
 			return rspData, 1 + attempted, nil
 		}
 		smContext.SubPduSessLog.Warnf("AMF re-discovery retry %d failed: %v", attempted, err)
+		// As for the first attempt, an HTTP error other than an unknown UE is the AMF's decision
+		// and ends the search. A done context is reported by the loop.
+		if ctx.Err() == nil && !shouldRediscoverAMF(ctx, err) {
+			return rspData, 1 + attempted, err
+		}
 	}
 
 	if attempted == 0 {
@@ -561,14 +582,19 @@ func SendN1N2TransferCountingSends(ctx context.Context, smContext *smfContext.SM
 }
 
 // shouldRediscoverAMF reports whether an N1N2MessageTransfer error warrants AMF
-// re-discovery and retry. Only transport-level failures (connection refused, TLS,
-// or our own per-attempt timeout — i.e. no HTTP response was received) qualify.
-// A cancelled/expired caller context, or an HTTP error returned by a reachable AMF
+// re-discovery and retry. Transport-level failures (connection refused, TLS, or our
+// own per-attempt timeout — i.e. no HTTP response was received) qualify, and so does
+// an AMF that does not have the UE's context: it delivered nothing, and another AMF
+// may have the UE.
+// A cancelled/expired caller context, or any other HTTP error returned by a reachable AMF
 // (surfaced as openapi.GenericOpenAPIError), must NOT trigger retries against other
 // AMFs: that would risk duplicate N1/N2 delivery and ignore the caller's intent.
 func shouldRediscoverAMF(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false // caller cancelled or deadline exceeded
+	}
+	if isUeContextNotFound(err) {
+		return true
 	}
 	// The generated client returns *openapi.GenericOpenAPIError; also check the value
 	// form defensively in case a code path returns it by value.
@@ -578,6 +604,44 @@ func shouldRediscoverAMF(ctx context.Context, err error) bool {
 		return false // the AMF responded with an HTTP error — it is reachable
 	}
 	return true
+}
+
+// isUeContextNotFound reports whether an AMF answered that it does not have the UE's context
+// (404 with cause CONTEXT_NOT_FOUND, TS 29.518 clause 6.1.3.5.3.1).
+func isUeContextNotFound(err error) bool {
+	problem, ok := openapi.ErrorModel[models.ProblemDetails](err)
+	return ok && problem.GetCause() == utils.CauseContextNotFound
+}
+
+// amfCommunicationEndpoint returns the ApiPrefix of the profile's Namf_Communication service, the
+// one its CommunicationClient is built with, or "" if it has none.
+func amfCommunicationEndpoint(profile *models.NFProfileDiscovery) string {
+	service, ok := util.FindServiceByName(util.NFProfileDiscoveryServices(profile), models.SERVICENAME_NAMF_COMM)
+	if !ok {
+		return ""
+	}
+	return service.GetApiPrefix()
+}
+
+// reopenN1N2Payloads gives the request fresh handles on its payload files. The generated client
+// reads each file to its end and closes it, and ignores a failure to read, so a second send of the
+// same request would carry empty payloads. The files themselves stay until the caller removes them.
+func reopenN1N2Payloads(n1n2Request *models.N1N2MessageTransferRequest) error {
+	if spent := n1n2Request.GetBinaryDataN1Message(); spent != nil {
+		file, err := os.Open(spent.Name())
+		if err != nil {
+			return fmt.Errorf("reopen the N1 payload: %w", err)
+		}
+		n1n2Request.SetBinaryDataN1Message(file)
+	}
+	if spent := n1n2Request.GetBinaryDataN2Information(); spent != nil {
+		file, err := os.Open(spent.Name())
+		if err != nil {
+			return fmt.Errorf("reopen the N2 payload: %w", err)
+		}
+		n1n2Request.SetBinaryDataN2Information(file)
+	}
+	return nil
 }
 
 // tryN1N2Transfer makes a single N1N2MessageTransfer call with a short timeout.

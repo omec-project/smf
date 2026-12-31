@@ -217,7 +217,7 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 	response.SetJsonData(*models.NewSmContextCreatedData())
 
 	// Check has PDU Session Establishment Request
-	logger.PduSessLog.Errorf("PDUSessionSMContextCreate, request: %+v", request)
+	logger.PduSessLog.Debugf("PDUSessionSMContextCreate, request: %+v", request)
 	if !request.HasBinaryDataN1SmMessage() {
 		smContext.SubPduSessLog.Errorln("PDUSessionSMContextCreate, missing N1 SM message payload")
 		txn.Rsp = formContextCreateErrRsp(http.StatusForbidden, smferrors.N1SmError)
