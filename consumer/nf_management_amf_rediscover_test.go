@@ -8,20 +8,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/omec-project/openapi/v2"
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/openapi/v2/utils"
 	smfContext "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/logger"
+	"github.com/omec-project/smf/util"
 )
 
-// ② re-discovery must fire only on transport-level failures, not on an HTTP error
-// from a reachable AMF, and not when the caller context is already done.
+// ② re-discovery must fire only on transport-level failures and on an AMF without the
+// UE's context, not on another HTTP error from a reachable AMF, and not when the caller context is already done.
 func TestShouldRediscoverAMF(t *testing.T) {
 	t.Run("transport error -> retry", func(t *testing.T) {
 		if !shouldRediscoverAMF(context.Background(), errors.New("dial tcp 10.0.0.1:29518: i/o timeout")) {
@@ -46,6 +50,12 @@ func TestShouldRediscoverAMF(t *testing.T) {
 		wrapped := fmt.Errorf("n1n2 transfer: %w", apiErr)
 		if shouldRediscoverAMF(context.Background(), wrapped) {
 			t.Error("expected no re-discovery for a wrapped *GenericOpenAPIError")
+		}
+	})
+	t.Run("AMF without the UE's context -> retry", func(t *testing.T) {
+		err := &openapi.GenericOpenAPIError{RawModel: *utils.ProblemDetailsContextNotFound("UE context not found")}
+		if !shouldRediscoverAMF(context.Background(), err) {
+			t.Error("expected re-discovery when the AMF does not have the UE's context")
 		}
 	})
 	t.Run("HTTP error from AMF (value) -> no retry", func(t *testing.T) {
@@ -167,24 +177,50 @@ func (c *amfCalls) got() []string {
 	return slices.Clone(c.ids)
 }
 
-// stubAMF is an AMF that accepts every N1N2MessageTransfer or, when dead, drops the connection
-// without an HTTP answer, as a transport failure does.
-func stubAMF(t *testing.T, calls *amfCalls, nfInstanceId string, dead bool) models.NFProfileDiscovery {
+// stubAMF is an AMF that records each N1N2MessageTransfer and hands it to answer.
+func stubAMF(t *testing.T, calls *amfCalls, nfInstanceId string, answer http.HandlerFunc) models.NFProfileDiscovery {
 	t.Helper()
-	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.add(nfInstanceId)
-		if dead {
-			panic(http.ErrAbortHandler)
-		}
-		var rsp models.N1N2MessageTransferRspData
-		rsp.SetCause(models.N1N2MESSAGETRANSFERCAUSE_ATTEMPTING_TO_REACH_UE)
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(&rsp); err != nil {
-			t.Errorf("encode N1N2MessageTransferRspData: %v", err)
-		}
+		answer(w, r)
 	}))
 	t.Cleanup(svr.Close)
 	return amfDiscoveryProfile(nfInstanceId, svr.URL)
+}
+
+// dropsConnection gives no HTTP answer, as a transport failure does.
+func dropsConnection(http.ResponseWriter, *http.Request) {
+	panic(http.ErrAbortHandler)
+}
+
+// accepts answers that the AMF is paging the UE.
+func accepts(w http.ResponseWriter, _ *http.Request) {
+	var rsp models.N1N2MessageTransferRspData
+	rsp.SetCause(models.N1N2MESSAGETRANSFERCAUSE_ATTEMPTING_TO_REACH_UE)
+	writeJSON(w, http.StatusAccepted, "application/json", &rsp)
+}
+
+// doesNotKnowTheUE answers as an AMF without the UE's context (TS 29.518 clause 6.1.7.3).
+func doesNotKnowTheUE(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusNotFound, "application/problem+json", utils.ProblemDetailsContextNotFound("UE context not found"))
+}
+
+// refuses answers as the AMF that serves the UE but rejects the transfer.
+func refuses(w http.ResponseWriter, _ *http.Request) {
+	var problem models.ProblemDetails
+	problem.SetStatus(http.StatusConflict)
+	problem.SetCause("TEMPORARY_REJECT_REGISTRATION_ONGOING")
+	var rsp models.N1N2MessageTransferError
+	rsp.SetError(problem)
+	writeJSON(w, http.StatusConflict, "application/json", &rsp)
+}
+
+func writeJSON(w http.ResponseWriter, status int, contentType string, body any) {
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		panic(err) // drops the connection, so the test sees a failed transfer
+	}
 }
 
 // stubNRF points the SMF at an NRF that answers discovery with the given AMFs.
@@ -231,9 +267,9 @@ func n1n2TransferRequest() *models.N1N2MessageTransferRequest {
 // then stays with that AMF.
 func TestSendN1N2TransferCountingSends_RetriesUntilAnAmfAnswers(t *testing.T) {
 	calls := &amfCalls{}
-	stale := stubAMF(t, calls, "amf-stale", true)
-	dead := stubAMF(t, calls, "amf-dead", true)
-	live := stubAMF(t, calls, "amf-live", false)
+	stale := stubAMF(t, calls, "amf-stale", dropsConnection)
+	dead := stubAMF(t, calls, "amf-dead", dropsConnection)
+	live := stubAMF(t, calls, "amf-live", accepts)
 	stubNRF(t, stale, dead, live)
 	smContext := smContextServedBy(t, stale)
 
@@ -259,8 +295,8 @@ func TestSendN1N2TransferCountingSends_RetriesUntilAnAmfAnswers(t *testing.T) {
 // When no AMF answers, the session is left with the AMF it started with, not the last one tried.
 func TestSendN1N2TransferCountingSends_RestoresTheServingAmfWhenAllFail(t *testing.T) {
 	calls := &amfCalls{}
-	serving := stubAMF(t, calls, "amf-serving", true)
-	dead := stubAMF(t, calls, "amf-dead", true)
+	serving := stubAMF(t, calls, "amf-serving", dropsConnection)
+	dead := stubAMF(t, calls, "amf-dead", dropsConnection)
 	// The serving AMF is no longer registered, so the last one tried is a different AMF.
 	stubNRF(t, dead)
 	smContext := smContextServedBy(t, serving)
@@ -282,5 +318,160 @@ func TestSendN1N2TransferCountingSends_RestoresTheServingAmfWhenAllFail(t *testi
 	}
 	if smContext.CommunicationClient != originalClient {
 		t.Error("CommunicationClient was not restored")
+	}
+}
+
+// An AMF that answers with an HTTP error has the transfer and has decided on it: no other AMF is
+// asked, and the session stays with the AMF it started with.
+func TestSendN1N2TransferCountingSends_StopsWhenACandidateRefuses(t *testing.T) {
+	calls := &amfCalls{}
+	stale := stubAMF(t, calls, "amf-stale", dropsConnection)
+	refusing := stubAMF(t, calls, "amf-refusing", refuses)
+	untried := stubAMF(t, calls, "amf-untried", accepts)
+	stubNRF(t, stale, refusing, untried)
+	smContext := smContextServedBy(t, stale)
+
+	_, sends, err := SendN1N2TransferCountingSends(t.Context(), smContext, n1n2TransferRequest())
+	if _, ok := errors.AsType[*openapi.GenericOpenAPIError](err); !ok {
+		t.Errorf("error = %v (%T), want the refusing AMF's HTTP error", err, err)
+	}
+	if want := ids([]models.NFProfileDiscovery{stale, refusing}); !slices.Equal(calls.got(), want) {
+		t.Errorf("AMFs tried = %v, want %v", calls.got(), want)
+	}
+	if sends != 2 {
+		t.Errorf("sends = %d, want 2", sends)
+	}
+	if want := stale.GetNfInstanceId(); smContext.ServingNfId != want {
+		t.Errorf("ServingNfId = %q, want %q", smContext.ServingNfId, want)
+	}
+}
+
+// A candidate that does not have the UE's context delivered nothing, and the AMF that does have it
+// may come later: the serving AMF, re-registered under its own id, is the last one tried.
+func TestSendN1N2TransferCountingSends_PassesOverAnAmfWithoutTheUE(t *testing.T) {
+	calls := &amfCalls{}
+	const servingID = "amf-reregistered"
+	oldEndpoint := stubAMF(t, calls, servingID, dropsConnection)
+	newEndpoint := stubAMF(t, calls, servingID, accepts)
+	unrelated := stubAMF(t, calls, "amf-unrelated", doesNotKnowTheUE)
+	stubNRF(t, newEndpoint, unrelated)
+	smContext := smContextServedBy(t, oldEndpoint)
+
+	_, sends, err := SendN1N2TransferCountingSends(t.Context(), smContext, n1n2TransferRequest())
+	if err != nil {
+		t.Fatalf("transfer failed: %v", err)
+	}
+	if want := ids([]models.NFProfileDiscovery{oldEndpoint, unrelated, newEndpoint}); !slices.Equal(calls.got(), want) {
+		t.Errorf("AMFs tried = %v, want %v", calls.got(), want)
+	}
+	if sends != 3 {
+		t.Errorf("sends = %d, want 3", sends)
+	}
+}
+
+// Every AMF tried is sent the N1 and N2 payloads, not only the first: the client reads each payload
+// file to its end and closes it.
+func TestSendN1N2TransferCountingSends_RetriesCarryThePayloads(t *testing.T) {
+	const n1Payload, n2Payload = "the-n1-payload", "the-n2-payload"
+	calls := &amfCalls{}
+	carriesPayloads := func(then http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read transfer: %v", err)
+			}
+			for _, payload := range []string{n1Payload, n2Payload} {
+				if !strings.Contains(string(body), payload) {
+					t.Errorf("transfer %d does not carry %q", len(calls.got()), payload)
+				}
+			}
+			then(w, r)
+		}
+	}
+	stale := stubAMF(t, calls, "amf-stale", carriesPayloads(dropsConnection))
+	dead := stubAMF(t, calls, "amf-dead", carriesPayloads(dropsConnection))
+	live := stubAMF(t, calls, "amf-live", carriesPayloads(accepts))
+	stubNRF(t, stale, dead, live)
+
+	request := n1n2TransferRequest()
+	t.Cleanup(func() { util.CleanupMultipartTempFiles(request) })
+	n1File, err := util.CreatePayloadTempFile([]byte(n1Payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.SetBinaryDataN1Message(n1File)
+	n2File, err := util.CreatePayloadTempFile([]byte(n2Payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.SetBinaryDataN2Information(n2File)
+
+	_, sends, err := SendN1N2TransferCountingSends(t.Context(), smContextServedBy(t, stale), request)
+	if err != nil {
+		t.Fatalf("transfer failed: %v", err)
+	}
+	if sends != 3 {
+		t.Errorf("sends = %d, want 3", sends)
+	}
+}
+
+// The serving AMF can be reachable and no longer have the UE. It delivered nothing, so the AMF that
+// has the UE is looked for as after a transport failure.
+func TestSendN1N2TransferCountingSends_LooksFurtherWhenTheServingAmfLostTheUE(t *testing.T) {
+	calls := &amfCalls{}
+	serving := stubAMF(t, calls, "amf-serving", doesNotKnowTheUE)
+	owner := stubAMF(t, calls, "amf-owner", accepts)
+	stubNRF(t, serving, owner)
+	smContext := smContextServedBy(t, serving)
+
+	_, sends, err := SendN1N2TransferCountingSends(t.Context(), smContext, n1n2TransferRequest())
+	if err != nil {
+		t.Fatalf("transfer failed: %v", err)
+	}
+	if want := ids([]models.NFProfileDiscovery{serving, owner}); !slices.Equal(calls.got(), want) {
+		t.Errorf("AMFs tried = %v, want %v", calls.got(), want)
+	}
+	if sends != 2 {
+		t.Errorf("sends = %d, want 2", sends)
+	}
+	if want := owner.GetNfInstanceId(); smContext.ServingNfId != want {
+		t.Errorf("ServingNfId = %q, want %q", smContext.ServingNfId, want)
+	}
+}
+
+// Without another AMF to ask, the one that does not have the UE is not asked a second time.
+func TestSendN1N2TransferCountingSends_DoesNotAskTheSameAmfForTheUETwice(t *testing.T) {
+	calls := &amfCalls{}
+	only := stubAMF(t, calls, "amf-only", doesNotKnowTheUE)
+	stubNRF(t, only)
+
+	_, sends, err := SendN1N2TransferCountingSends(t.Context(), smContextServedBy(t, only), n1n2TransferRequest())
+	if _, ok := errors.AsType[*openapi.GenericOpenAPIError](err); !ok {
+		t.Errorf("error = %v (%T), want one wrapping the AMF's HTTP error", err, err)
+	}
+	if want := ids([]models.NFProfileDiscovery{only}); !slices.Equal(calls.got(), want) {
+		t.Errorf("AMFs tried = %v, want %v", calls.got(), want)
+	}
+	if sends != 1 {
+		t.Errorf("sends = %d, want 1", sends)
+	}
+}
+
+// Any other HTTP error from the serving AMF is its decision, and no other AMF is asked.
+func TestSendN1N2TransferCountingSends_StopsWhenTheServingAmfRefuses(t *testing.T) {
+	calls := &amfCalls{}
+	serving := stubAMF(t, calls, "amf-serving", refuses)
+	untried := stubAMF(t, calls, "amf-untried", accepts)
+	stubNRF(t, serving, untried)
+
+	_, sends, err := SendN1N2TransferCountingSends(t.Context(), smContextServedBy(t, serving), n1n2TransferRequest())
+	if _, ok := errors.AsType[*openapi.GenericOpenAPIError](err); !ok {
+		t.Errorf("error = %v (%T), want the serving AMF's HTTP error", err, err)
+	}
+	if want := ids([]models.NFProfileDiscovery{serving}); !slices.Equal(calls.got(), want) {
+		t.Errorf("AMFs tried = %v, want %v", calls.got(), want)
+	}
+	if sends != 1 {
+		t.Errorf("sends = %d, want 1", sends)
 	}
 }
