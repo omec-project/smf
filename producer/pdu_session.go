@@ -372,13 +372,17 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 	establishmentRequest := m.PDUSessionEstablishmentRequest
 	if err := smContext.HandlePDUSessionEstablishmentRequest(establishmentRequest); err != nil {
 		smContext.SubPduSessLog.Errorf("PDUSessionSMContextCreate, invalid PDU session establishment request: %v", err)
-		txn.Rsp = rejectEstablishment(smContext, "PDUSessionTypeIPv4OnlyAllowed")
+		if errors.Is(err, smf_context.ErrUnknownPDUSessionType) {
+			txn.Rsp = rejectEstablishment(smContext, "UnknownPDUSessionType")
+		} else {
+			txn.Rsp = rejectEstablishment(smContext, "PDUSessionTypeIPv4OnlyAllowed")
+		}
 		return fmt.Errorf("invalid PDU session establishment request: %w", err)
 	}
 
 	if smContext.SelectedPDUSessionType == nasMessage.PDUSessionTypeUnstructured {
 		smContext.SubPduSessLog.Errorf("Unstructured PDU Session Not Supported")
-		txn.Rsp = rejectEstablishment(smContext, "PDUSessionTypeIPv4OnlyAllowed")
+		txn.Rsp = rejectEstablishment(smContext, "UnknownPDUSessionType")
 		return fmt.Errorf("unstructured PDU Session not supported")
 	}
 

@@ -31,7 +31,10 @@ func init() {
 }
 
 const (
-	IPV4 = "IPv4"
+	IPV4     = "IPv4"
+	IPV6     = "IPv6"
+	IPV4V6   = "IPv4v6"
+	ETHERNET = "Ethernet"
 )
 
 var DefaultPfcpPort uint16 = factory.DEFAULT_PFCP_PORT
